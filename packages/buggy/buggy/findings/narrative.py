@@ -7,7 +7,9 @@ holds prose only, and is added to the report under ``narrative``. Nothing the
 model returns is written to any other key, so finding IDs, severities, URLs,
 SHA-256 hashes and curl proofs stay as the verifier recorded them. Prose shaped
 like evidence (a URL, a SHA-256 hash, a curl command, a finding ID) is refused,
-so a reader never takes model text for proof.
+so a reader never takes model text for proof. A remediation example is code and
+may need a URL (an allowed origin, a CSP source): it may hold one on a
+placeholder host (``app.example.com``), never on a host in the report's scope.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from buggy.findings.report import Report
+from buggy_core.types.roe import MachineEnforcement, ScopeRule, evaluate_target
 
 #: ``(role, text)`` pairs, the message form a LangChain chat model accepts.
 Messages = list[tuple[str, str]]
@@ -33,9 +36,12 @@ MAX_IMPACT = 2000
 MAX_EXAMPLE = 4000
 #: The model's first reply and one more after it is told why the first was refused.
 ATTEMPTS = 2
-EVIDENCE_SHAPED = re.compile(
-    r"https?://|\b[0-9a-f]{64}\b|\bcurl\s|\bF-[0-9a-f]{12}\b", re.IGNORECASE
-)
+_PROOF = r"\b[0-9a-f]{64}\b|\bcurl\s|\bF-[0-9a-f]{12}\b"
+EVIDENCE_SHAPED = re.compile(rf"https?://|{_PROOF}", re.IGNORECASE)
+#: What a remediation example may not hold. Its URLs are checked by host instead.
+PROOF_SHAPED = re.compile(_PROOF, re.IGNORECASE)
+#: The host of each URL in a text, after any ``user@`` part. ``*`` is a CSP wildcard label.
+URL_HOST = re.compile(r"https?://(?:[^\s/?#]*@)?(\[[0-9a-f:.]+\]|[a-z0-9.*_-]+)", re.IGNORECASE)
 #: What the model learns of a proven finding. Requests, responses and proof are left out.
 FACTS = (
     "id",
@@ -70,7 +76,9 @@ Reply with one JSON object and nothing else:
   common framework and name it.
 
 Never write a URL, a hash, a finding ID or a curl command in the prose. Refer to a finding by its
-title, and to an endpoint by its path (/api/orders)."""
+title, and to an endpoint by its path (/api/orders). Only the code of a remediation_example may
+hold a URL, and only on a placeholder host such as app.example.com, never on a host of the
+tested system."""
 
 
 class NarrativeError(ValueError):
@@ -112,18 +120,30 @@ class Narrative:
         }
 
 
-def _prose(value: Any, where: str, limit: int) -> str:
+def _prose(value: Any, where: str, limit: int, refused: re.Pattern[str] = EVIDENCE_SHAPED) -> str:
     if not isinstance(value, str) or not value.strip():
         raise NarrativeError(f"{where} must be text")
     if len(value) > limit:
         raise NarrativeError(f"{where} is longer than {limit} characters")
-    shaped = EVIDENCE_SHAPED.search(value)
+    shaped = refused.search(value)
     if shaped:
         raise NarrativeError(
             f"{where} contains {shaped.group(0).strip()!r}, which reads as evidence; refer to "
             "findings by title and to endpoints by path"
         )
     return value.strip()
+
+
+def _example(value: Any, where: str, tested: MachineEnforcement) -> str:
+    """A remediation example: its URLs may name any host but one ``tested`` puts in scope."""
+    example = _prose(value, where, MAX_EXAMPLE, PROOF_SHAPED)
+    for host in URL_HOST.findall(example):
+        if evaluate_target(host.strip("[]"), tested).reason_code == "IN_SCOPE":
+            raise NarrativeError(
+                f"{where} has a URL on the tested host {host!r}, which reads as evidence; use a "
+                "placeholder host such as app.example.com"
+            )
+    return example
 
 
 def parse(reply: str, report: Report) -> Narrative:
@@ -139,6 +159,12 @@ def parse(reply: str, report: Report) -> Narrative:
         raise NarrativeError('the reply must hold exactly "executive_summary" and "findings"')
     summary = _prose(document["executive_summary"], "executive_summary", MAX_SUMMARY)
     wanted = [str(item.get("id")) for item in report.get("findings") or []]
+    # evaluate_target refuses a .gov or .edu host before it reads in_scope; here one that is
+    # in scope is a tested host like any other.
+    tested = MachineEnforcement(
+        in_scope=tuple(ScopeRule(str(entry)) for entry in report.get("scope") or []),
+        allow_sensitive_tlds=True,
+    )
     rows = document["findings"]
     if not isinstance(rows, list):
         raise NarrativeError('"findings" must be a list')
@@ -152,7 +178,7 @@ def parse(reply: str, report: Report) -> Narrative:
             raise NarrativeError(f"{where} names {fid!r}: not a proven finding, or named twice")
         written[fid] = FindingNarrative(
             _prose(row["business_impact"], f"{where}.business_impact", MAX_IMPACT),
-            _prose(row["remediation_example"], f"{where}.remediation_example", MAX_EXAMPLE),
+            _example(row["remediation_example"], f"{where}.remediation_example", tested),
         )
     missing = [fid for fid in wanted if fid not in written]
     if missing:

@@ -691,7 +691,9 @@ a response or a proof. Its reply is kept under `narrative` in `report.json`
 and every other field is left as the verifier wrote it. A reply that names a
 finding the report does not prove, leaves one out, adds any other field, or
 writes something shaped like evidence (a URL, a SHA-256 hash, a curl command,
-a finding ID) is refused; the model is asked once more, and if that reply is
+a finding ID) is refused. A remediation example is code, so it may hold a URL
+on a placeholder host (`app.example.com`), never on a host in the report's
+scope. A model whose reply is refused is asked once more, and if that reply is
 refused too, or the model cannot be reached, the reports stay as written and
 `hunt` says why. Every narrative section is labelled as written by a model,
 and its text is escaped like any other finding text
