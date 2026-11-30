@@ -28,6 +28,7 @@ pytestmark = pytest.mark.skipif(
 pytest.importorskip("playwright")
 
 from buggy.capture import browser  # noqa: E402
+from buggy.capture.browser import PageLoad  # noqa: E402
 from buggy.capture.gateway import CaptureGateway, Roots  # noqa: E402
 from buggy.capture.mcp_server import CaptureTools  # noqa: E402
 from buggy.capture.probes import run_probe  # noqa: E402
@@ -39,12 +40,20 @@ if find_chromium() is None:
 
 SINK = "<div id=out></div><script>{}</script>"
 QUERY = "new URLSearchParams(location.search).get('q')||''"
+OUT = "document.getElementById('out').textContent"
+LISTEN = (
+    "addEventListener('message', e => {{ {}document.getElementById('out').textContent = e.data }});"
+)
 PAGES = {
     "/xss": SINK.format(f"document.getElementById('out').innerHTML={QUERY};"),
     "/safe": SINK.format(f"document.getElementById('out').textContent={QUERY};"),
     "/hash": SINK.format(
         "document.getElementById('out').innerHTML=decodeURIComponent(location.hash.slice(1));"
     ),
+    "/listen": SINK.format(LISTEN.format("")),
+    "/listen-checked": SINK.format(LISTEN.format("if (e.origin !== location.origin) return; ")),
+    "/reveal": "<input id=q><button id=go onclick=\"document.getElementById('out')"
+    ".textContent='shown:'+document.getElementById('q').value\">go</button><div id=out></div>",
 }
 
 
@@ -126,6 +135,26 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNames
     outside.close()
 
 
+@pytest.fixture
+def sockets() -> Iterator[SimpleNamespace]:
+    """A WebSocket server that says which Origin and Cookie it saw and echoes what it gets."""
+    sync_server = pytest.importorskip("websockets.sync.server")
+    seen: list[str] = []
+
+    def handler(socket) -> None:
+        origin = socket.request.headers.get("Origin") or ""
+        seen.append(origin)
+        socket.send(f"origin:{origin}")
+        socket.send(f"cookie:{socket.request.headers.get('Cookie') or 'none'}")
+        for message in socket:
+            socket.send(f"echo:{message}")
+
+    server = sync_server.serve(handler, "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield SimpleNamespace(port=server.socket.getsockname()[1], seen=seen)
+    server.shutdown()
+
+
 def _check(env: SimpleNamespace, runs: list[dict]) -> list[dict]:
     plan = {"engagement": "acme", "plan_json": json.dumps({"runs": runs})}
     return browser._over_mcp("browser_check", plan)["runs"]  # noqa: SLF001
@@ -193,3 +222,49 @@ def test_finding_verify_re_proves_dom_xss_in_the_browser(env) -> None:
         assert outcome["finding"]["status"] == "exploit_verified", outcome
     finally:
         bench.close()
+
+
+def test_steps_fill_and_click_on_the_opened_page(env) -> None:
+    steps = [{"fill": "#q", "text": "abc"}, {"click": "#go"}]
+    (seen,) = _check(
+        env,
+        [{"label": "reveal", "url": f"{env.base}/reveal", "steps": steps, "expressions": [OUT]}],
+    )
+    assert seen["values"][OUT] == {"value": "shown:abc"}, seen
+
+
+def test_a_foreign_page_posts_into_the_window_it_opened(env) -> None:
+    def run(path: str) -> dict:
+        return {
+            "label": path.strip("/"),
+            "url": env.base + path,
+            "origin": "foreign",
+            "steps": [{"post_message": "from-elsewhere"}],
+            "expressions": [OUT],
+        }
+
+    trusting, checked = _check(env, [run("/listen"), run("/listen-checked")])
+    assert trusting["values"][OUT] == {"value": "from-elsewhere"}, trusting
+    assert checked["values"][OUT] == {"value": ""}, checked
+    urls = [e["url"] for seen in (trusting, checked) for e in seen["exchanges"]]
+    assert urls and all(url.startswith(env.base) for url in urls)
+
+
+def test_websockets_are_recorded_with_their_handshake_and_frames(env, sockets) -> None:
+    feed = f"ws://127.0.0.1:{sockets.port}/feed"
+    off_scope = f"ws://localhost:{sockets.port}/feed"
+    page = f"{env.base}/listen"
+    loads = [
+        PageLoad("own", page, steps=({"websocket": feed, "send": "ping"}, {"wait_ms": 500})),
+        PageLoad("foreign", page, origin="foreign", steps=({"websocket": feed}, {"wait_ms": 500})),
+        PageLoad("off", page, steps=({"websocket": off_scope}, {"wait_ms": 500})),
+    ]
+    own, foreign, off = browser.load(env.gateway, "acme", loads, probe="test")
+    ((socket,), (other,)) = own.sockets, foreign.sockets
+    assert socket.opened and socket.url == feed
+    assert socket.received.splitlines() == [f"origin:{env.base}", "cookie:none", "echo:ping"]
+    assert other.received.splitlines()[0] == "origin:http://foreign.buggy.invalid"
+    assert off.sockets == () and sockets.seen == [env.base, "http://foreign.buggy.invalid"]
+    capture = env.gateway.store.get("acme", own.capture_ids[-1])
+    assert capture is not None and (capture.url, capture.status) == (feed, 101)
+    assert capture.request_headers["Origin"] == env.base and capture.request_body == b"ping"

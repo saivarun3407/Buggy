@@ -103,6 +103,33 @@ def test_an_identity_session_goes_to_the_browser_and_never_back_out(env) -> None
     assert TOKEN not in shown["response_body"]
 
 
+def test_a_websocket_exchange_is_a_capture_and_a_socket_of_the_page(env, monkeypatch) -> None:
+    feed = "wss://app.acme.test/feed"
+
+    def check(tool: str, arguments: dict) -> dict:
+        (run,) = json.loads(arguments["plan_json"])["runs"]
+        assert (run["origin"], run["steps"]) == ("foreign", [{"websocket": feed}])
+        socket = {
+            "method": "GET",
+            "url": feed,
+            "resource": "websocket",
+            "request_headers": {"Origin": "http://foreign.buggy.invalid"},
+            "request_body": "",
+            "status": 101,
+            "response_headers": {},
+            "response_body": base64.b64encode(b"hello\ninbox:3").decode(),
+            "error": "",
+        }
+        return {"runs": [{**Browser.load(run), "exchanges": [socket]}]}
+
+    monkeypatch.setattr(browser, "_over_mcp", check)
+    load = PageLoad("page", PAGE, steps=({"websocket": feed},), origin="foreign")
+    (view,) = _load(env, load)
+    assert view.sockets == (browser.Socket(feed, True, "hello\ninbox:3"),)
+    capture = env.gateway.store.get("acme", view.capture_ids[0])
+    assert capture is not None and (capture.url, capture.status) == (feed, 101)
+
+
 def test_a_load_without_identity_carries_no_session(env) -> None:
     _load(env, PageLoad("page", PAGE))
     assert "cookies" not in env.browser.plans[0]["runs"][0]

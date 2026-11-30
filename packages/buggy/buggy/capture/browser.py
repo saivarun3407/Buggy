@@ -3,8 +3,8 @@
 A probe or recipe that needs JavaScript describes page loads (:class:`PageLoad`).
 :func:`load` attaches each load's test-account session, has the scoped browser
 run them (its ``browser_check`` tool: each load in a fresh context, every request
-scope-checked there) and records every page, XHR and fetch exchange as a capture
-through the gateway, the only writer of captures. What each page did comes back
+scope-checked there) and records every page, XHR, fetch and WebSocket exchange as
+a capture through the gateway, the only writer of captures. What each page did comes back
 as a :class:`PageView` for the caller to judge.
 
 The session reaches the browser from here, never from an agent: cookies are set
@@ -31,6 +31,20 @@ class PageLoad:
     url: str
     identity: str = ""
     expressions: tuple[str, ...] = ()
+    #: Steps after the load and the origin it is opened from
+    #: (``buggy.scoped_browser.session.CheckRun``).
+    steps: tuple[dict[str, Any], ...] = ()
+    origin: str = "target"
+
+
+@dataclass(frozen=True, slots=True)
+class Socket:
+    """A WebSocket a page opened whose handshake was answered."""
+
+    url: str
+    opened: bool
+    #: The text frames received, one per line.
+    received: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +60,7 @@ class PageView:
     capture_ids: tuple[str, ...]
     #: The capture of the page itself ("" when the browser recorded none).
     document_capture_id: str
+    sockets: tuple[Socket, ...] = ()
 
     @property
     def loaded(self) -> bool:
@@ -78,6 +93,8 @@ def load(
             "label": page.label,
             "url": page.url,
             "expressions": list(page.expressions),
+            "steps": list(page.steps),
+            "origin": page.origin,
         }
         if page.identity:
             # The gateway's own lookup: an unknown name or a failed login is a refusal.
@@ -123,7 +140,9 @@ def _view(
 ) -> PageView:
     ids: list[str] = []
     document = ""
+    sockets: list[Socket] = []
     for exchange in run.get("exchanges") or []:
+        response_body = base64.b64decode(exchange.get("response_body") or "")
         capture = gateway.record_observed(
             engagement,
             method=str(exchange.get("method") or "GET"),
@@ -132,7 +151,7 @@ def _view(
             request_body=base64.b64decode(exchange.get("request_body") or ""),
             status=exchange.get("status"),
             response_headers={str(k): str(v) for k, v in exchange["response_headers"].items()},
-            response_body=base64.b64decode(exchange.get("response_body") or ""),
+            response_body=response_body,
             error=str(exchange.get("error") or ""),
             probe=probe,
             identity=page.identity,
@@ -141,6 +160,9 @@ def _view(
         ids.append(capture.id)
         if not document and exchange.get("resource") == "document":
             document = capture.id
+        if exchange.get("resource") == "websocket":
+            received = response_body.decode("utf-8", "replace")
+            sockets.append(Socket(capture.url, capture.status == 101, received))
     return PageView(
         label=page.label,
         url=str(run.get("url") or page.url),
@@ -151,7 +173,8 @@ def _view(
         values=dict(run.get("values") or {}),
         capture_ids=tuple(ids),
         document_capture_id=document,
+        sockets=tuple(sockets),
     )
 
 
-__all__ = ["HOOK", "PageLoad", "PageView", "load", "open_as"]
+__all__ = ["HOOK", "PageLoad", "PageView", "Socket", "load", "open_as"]

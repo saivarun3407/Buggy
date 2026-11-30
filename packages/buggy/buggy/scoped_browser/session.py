@@ -47,10 +47,20 @@ CHECK_MAX_RUNS = 6
 CHECK_MAX_EXCHANGES = 40
 CHECK_MAX_BODY = 256 * 1024
 CHECK_RECORDED = frozenset({"document", "xhr", "fetch"})
-# Six loads at most, each up to 15 + 3 + 0.5 s, stay under the capture server's 180 s call.
+# Six loads of up to 15 + 3 + 1 s and 24 steps of up to 2 s stay under the capture
+# server's 180 s call.
 CHECK_LOAD_MS = 15000
 CHECK_IDLE_MS = 3000
 CHECK_SETTLE_SECONDS = 0.5
+CHECK_MAX_STEPS = 24
+CHECK_STEP_MS = 2000
+CHECK_STEP_KINDS = ("click", "fill", "post_message", "websocket", "wait_ms")
+CHECK_MAX_SOCKETS = 8
+CHECK_MAX_FRAMES = 50
+CHECK_MAX_FRAME = 4096
+#: Where a run with ``origin: "foreign"`` starts: a blank page the browser serves itself
+#: (``.invalid`` is reserved and never resolves), playing a site the attacker controls.
+FOREIGN_ORIGIN = "http://foreign.buggy.invalid"
 
 
 class BrowserError(RuntimeError):
@@ -79,13 +89,22 @@ class RequestLog:
 
 @dataclass(frozen=True, slots=True)
 class CheckRun:
-    """One page load of a check: where, as whom, and which expressions to read after."""
+    """One page load of a check: where, as whom, from where, what to do, what to read after.
+
+    ``origin`` is ``target`` (the URL is opened itself) or ``foreign`` (a page of
+    :data:`FOREIGN_ORIGIN` opens it in a window). Each step is one of ``{"click": sel}``,
+    ``{"fill": sel, "text": t}``, ``{"post_message": value}`` (from the foreign page to
+    the window), ``{"websocket": url, "send": t}`` (opened from the first page) or
+    ``{"wait_ms": n}``, run in order once the page has settled.
+    """
 
     label: str
     url: str
     expressions: tuple[str, ...] = ()
     headers: dict[str, str] = field(default_factory=dict)
     cookies: dict[str, str] = field(default_factory=dict)
+    origin: str = "target"
+    steps: tuple[dict[str, Any], ...] = ()
 
 
 def parse_check(plan_json: str) -> list[CheckRun]:
@@ -93,12 +112,27 @@ def parse_check(plan_json: str) -> list[CheckRun]:
     try:
         raw = json.loads(plan_json)["runs"]
         runs = [
-            CheckRun(**{**run, "expressions": tuple(run.get("expressions", ()))}) for run in raw
+            CheckRun(
+                **{
+                    **run,
+                    "expressions": tuple(run.get("expressions", ())),
+                    "steps": tuple(run.get("steps", ())),
+                }
+            )
+            for run in raw
         ]
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         raise BrowserError(f"not a check plan: {exc}") from exc
     if not 1 <= len(runs) <= CHECK_MAX_RUNS:
         raise BrowserError(f"a check plan has 1-{CHECK_MAX_RUNS} runs")
+    if sum(len(run.steps) for run in runs) > CHECK_MAX_STEPS:
+        raise BrowserError(f"a check plan has at most {CHECK_MAX_STEPS} steps")
+    for run in runs:
+        if run.origin not in ("target", "foreign"):
+            raise BrowserError(f"run {run.label}: origin is target or foreign")
+        for step in run.steps:
+            if not isinstance(step, dict) or len(set(step) & set(CHECK_STEP_KINDS)) != 1:
+                raise BrowserError(f"run {run.label}: each step is one of {CHECK_STEP_KINDS}")
     return runs
 
 
@@ -127,6 +161,7 @@ async def _record_exchange(request: Any, exchanges: list[dict[str, Any]]) -> Non
         request.resource_type not in CHECK_RECORDED
         or urlsplit(request.url).scheme not in ("http", "https")
         or "BLOCKED_BY_CLIENT" in failure  # refused by the scope check: it never left
+        or request.url.startswith(FOREIGN_ORIGIN)  # served by the browser itself
         or len(exchanges) >= CHECK_MAX_EXCHANGES
     ):
         return
@@ -166,6 +201,84 @@ async def _read(page: Any, expression: str) -> dict[str, Any]:
 async def _dismiss(dialog: Any, dialogs: list[str]) -> None:
     dialogs.append(str(dialog.message)[:500])
     await dialog.dismiss()
+
+
+async def _foreign_page(route: Any, _request: Any) -> None:
+    await route.fulfill(
+        status=200, content_type="text/html", body="<!doctype html><title>x</title>"
+    )
+
+
+async def _watch_sockets(context: Any, page: Any) -> dict[str, dict[str, Any]]:
+    """The WebSockets ``page`` opens, as Chromium itself saw them (not page script).
+
+    Per socket: the URL, the handshake as sent (``Origin`` and ``Cookie`` included) and
+    as answered, and the text of the frames each way, filled in as events arrive.
+    """
+    cdp = await context.new_cdp_session(page)
+    sockets: dict[str, dict[str, Any]] = {}
+
+    def created(event: dict[str, Any]) -> None:
+        if len(sockets) < CHECK_MAX_SOCKETS:
+            sockets[event["requestId"]] = {
+                "url": event["url"],
+                "request_headers": {},
+                "status": None,
+                "response_headers": {},
+                "sent": [],
+                "received": [],
+            }
+
+    def update(key: str, part: str) -> Callable[[dict[str, Any]], None]:
+        def on(event: dict[str, Any]) -> None:
+            socket = sockets.get(event["requestId"])
+            if socket is None:
+                return
+            message = event[part]
+            if key in ("sent", "received"):
+                if len(socket[key]) < CHECK_MAX_FRAMES:
+                    socket[key].append(str(message["payloadData"])[:CHECK_MAX_FRAME])
+            elif key == "status":
+                socket["status"], socket["response_headers"] = message["status"], message["headers"]
+            else:
+                socket[key] = message["headers"]
+
+        return on
+
+    cdp.on("Network.webSocketCreated", created)
+    cdp.on("Network.webSocketWillSendHandshakeRequest", update("request_headers", "request"))
+    cdp.on("Network.webSocketHandshakeResponseReceived", update("status", "response"))
+    cdp.on("Network.webSocketFrameSent", update("sent", "response"))
+    cdp.on("Network.webSocketFrameReceived", update("received", "response"))
+    await cdp.send("Network.enable")
+    return sockets
+
+
+def _socket_exchange(socket: dict[str, Any]) -> dict[str, Any]:
+    """A socket whose handshake was answered, as an exchange the capture server records.
+
+    The request body is the frames sent and the response body the frames received,
+    one per line.
+    """
+    return {
+        "method": "GET",
+        "url": socket["url"],
+        "resource": "websocket",
+        "request_headers": socket["request_headers"],
+        "request_body": base64.b64encode("\n".join(socket["sent"]).encode()).decode("ascii"),
+        "status": socket["status"],
+        "response_headers": socket["response_headers"],
+        "response_body": base64.b64encode("\n".join(socket["received"]).encode()).decode("ascii"),
+        "error": "",
+    }
+
+
+#: How a websocket step opens its socket (kept on the page so it stays open).
+OPEN_SOCKET = """({url, send}) => {
+  const socket = new WebSocket(url);
+  if (send !== null) socket.addEventListener("open", () => socket.send(send));
+  (window.__buggySockets = window.__buggySockets || []).push(socket);
+}"""
 
 
 def find_chromium() -> str | None:
@@ -278,7 +391,13 @@ class ScopedBrowser:
         from playwright.async_api import async_playwright  # noqa: PLC0415 - optional dependency
 
         self._playwright = await async_playwright().start()
-        args = ["--no-sandbox", "--disable-dev-shm-usage"]
+        # Every request and socket is scope-checked by _enforce. Chromium's own local
+        # network check would also refuse a foreign-origin run's socket to a lab target.
+        args = [
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-features=LocalNetworkAccessChecks",
+        ]
         try:
             self._browser = await self._playwright.chromium.launch(
                 headless=self._headless, args=args
@@ -470,8 +589,8 @@ class ScopedBrowser:
         For the capture server's probes and recipes. Every request is scope-checked as in
         browsing; nothing is judged here. Per run: the page's status, the marker calls to
         the hook (``buggy.capture.browser.HOOK``), dialogs, the value of each expression
-        once the page settled, and every page, XHR and fetch exchange, which the capture
-        server records as captures.
+        once the page settled and its steps ran, and every page, XHR, fetch and answered
+        WebSocket exchange, which the capture server records as captures.
         """
         runs = parse_check(plan_json)
         self._scope(engagement)
@@ -481,7 +600,6 @@ class ScopedBrowser:
 
     async def _check_run(self, engagement: str, run: CheckRun) -> dict[str, Any]:
         from playwright.async_api import Error as PlaywrightError  # noqa: PLC0415 - optional
-        from playwright.async_api import TimeoutError as PlaywrightTimeout  # noqa: PLC0415
 
         seen: dict[str, Any] = {
             "label": run.label,
@@ -500,6 +618,7 @@ class ScopedBrowser:
             return seen
         context = await self._browser.new_context(ignore_https_errors=True, service_workers="block")
         pending: list[asyncio.Future[Any]] = []
+        sockets: list[dict[str, dict[str, Any]]] = []
 
         def track(work: Awaitable[Any]) -> None:
             pending.append(asyncio.ensure_future(work))
@@ -518,14 +637,8 @@ class ScopedBrowser:
             )
             for event in ("requestfinished", "requestfailed"):
                 context.on(event, lambda r: track(_record_exchange(r, seen["exchanges"])))
-            page = await context.new_page()
-            page.on("dialog", lambda dialog: track(_dismiss(dialog, seen["dialogs"])))
-            response = await page.goto(run.url, wait_until="load", timeout=CHECK_LOAD_MS)
-            seen["status"] = response.status if response else None
-            # A page that keeps polling never goes idle; it is read as it is then.
-            with contextlib.suppress(PlaywrightTimeout):
-                await page.wait_for_load_state("networkidle", timeout=CHECK_IDLE_MS)
-            await self._pause(CHECK_SETTLE_SECONDS)
+            context.on("dialog", lambda dialog: track(_dismiss(dialog, seen["dialogs"])))
+            page, seen["status"] = await self._open_run(context, run, sockets)
             for expression in run.expressions:
                 seen["values"][expression] = await _read(page, expression)
             seen["url"] = page.url
@@ -541,7 +654,52 @@ class ScopedBrowser:
                 await context.close()
                 for late in pending:  # an event between the last drain and the close
                     late.cancel()
+        answered = [s for watched in sockets for s in watched.values() if s["status"] is not None]
+        seen["exchanges"] += [_socket_exchange(socket) for socket in answered]
         return seen
+
+    async def _open_run(
+        self, context: Any, run: CheckRun, sockets: list[dict[str, dict[str, Any]]]
+    ) -> tuple[Any, int | None]:
+        """Open the run's URL (in a window of a foreign page when asked), let it settle, run
+        its steps. Returns the opened page and its status; each page's sockets go to
+        ``sockets``."""
+        from playwright.async_api import TimeoutError as PlaywrightTimeout  # noqa: PLC0415
+
+        first = page = await context.new_page()
+        sockets.append(await _watch_sockets(context, first))
+        if run.origin == "foreign":
+            await context.route(f"{FOREIGN_ORIGIN}/**", _foreign_page)
+            await first.goto(f"{FOREIGN_ORIGIN}/", timeout=CHECK_LOAD_MS)
+            async with first.expect_popup(timeout=CHECK_STEP_MS) as popup:
+                await first.evaluate("() => { window.__buggyTarget = window.open('about:blank') }")
+            page = await popup.value
+            sockets.append(await _watch_sockets(context, page))
+        response = await page.goto(run.url, wait_until="load", timeout=CHECK_LOAD_MS)
+        # A page that keeps polling never goes idle; it is read as it is then.
+        with contextlib.suppress(PlaywrightTimeout):
+            await page.wait_for_load_state("networkidle", timeout=CHECK_IDLE_MS)
+        await self._pause(CHECK_SETTLE_SECONDS)
+        for step in run.steps:
+            await self._step(first, page, step)
+        if run.steps:
+            await self._pause(CHECK_SETTLE_SECONDS)
+        return page, response.status if response else None
+
+    async def _step(self, first: Any, page: Any, step: dict[str, Any]) -> None:
+        """One step on the opened page, or sent from the run's first page (the foreign one)."""
+        if "click" in step:
+            await page.click(step["click"], timeout=CHECK_STEP_MS)
+        elif "fill" in step:
+            await page.fill(step["fill"], str(step.get("text", "")), timeout=CHECK_STEP_MS)
+        elif "post_message" in step:
+            await first.evaluate(
+                "message => window.__buggyTarget.postMessage(message, '*')", step["post_message"]
+            )
+        elif "websocket" in step:
+            await first.evaluate(OPEN_SOCKET, {"url": step["websocket"], "send": step.get("send")})
+        else:
+            await self._pause(min(int(step["wait_ms"]), CHECK_STEP_MS) / 1000)
 
     # ── proof recording (offline) ───────────────────────────────────
 
