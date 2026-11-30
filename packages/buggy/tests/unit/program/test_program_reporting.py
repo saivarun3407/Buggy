@@ -12,6 +12,7 @@ import pytest
 
 from buggy.cli import approvals as approvals_cli
 from buggy.tools.reporting import tools as reporting
+from buggy.tools.reporting.corroboration_gate import Contradiction
 from buggy.tools.reporting.tools import gateway_verifier, record_finding, report_hackerone
 from buggy_core.types.kg import KnowledgeGraph, Node, NodeKind
 
@@ -52,19 +53,25 @@ def _finding(**overrides: Any) -> dict[str, Any]:
     return {**base, **overrides}
 
 
-def _record(finding: dict[str, Any], *, engagement: str, verifier=None) -> tuple[dict, dict]:
+def _record(
+    finding: dict[str, Any], *, engagement: str, verifier=None, provider=None
+) -> tuple[dict, dict]:
     published: dict[str, Any] = {}
 
     def _publish(_engagement: str, fields: dict[str, Any], **_kw: Any) -> tuple[str, bool]:
         published.update(fields)
         return ("node-1", True)
 
+    extra: dict[str, Any] = {"corroboration_provider": provider} if provider is not None else {}
     with (
         patch("buggy.tools.reporting.tools.publish_finding_node", side_effect=_publish),
         patch("buggy.tools.reporting.tools.persist_candidate_node", return_value=("cand-1", True)),
+        patch("buggy.tools.reporting.tools.persist_closure_state", return_value=True),
         patch("buggy.tools.reporting.tools.get_active_engagement", return_value=engagement),
     ):
-        payload = record_finding(finding, strict=True, client=None, program_verifier=verifier)
+        payload = record_finding(
+            finding, strict=True, client=None, program_verifier=verifier, **extra
+        )
     return payload, published
 
 
@@ -112,11 +119,104 @@ class TestRecordingAFindingOnAProgram:
         assert payload["error"] == "Validation failed" and payload["errors"]
         assert published == {}
 
-    def test_an_engagement_that_is_not_a_program_is_unchanged(self, program) -> None:
-        payload, _published = _record(_finding(), engagement="internal-lab", verifier=_ok)
-        # Off-program the original gate applies: a live proxy id is required.
+    def test_off_program_a_gateway_verified_capture_is_live_proof(self, program) -> None:
+        # Off-program a capture the evidence gateway confirms stands in for a live
+        # proxy id, so no Caido / http_exchange_ids entry is needed.
+        payload, published = _record(_finding(), engagement="internal-lab", verifier=_ok)
+        assert payload["success"] is True and payload["live_verified"] is True
+        assert published["capture_ids"] == ["cap-1"]
+
+    def test_off_program_without_a_verifiable_capture_still_needs_a_proxy_id(self, program) -> None:
+        def unverifiable(_capture_id: str, _target: str) -> dict[str, Any]:
+            return {"valid": False, "reason": "no such capture in this engagement"}
+
+        payload, published = _record(_finding(), engagement="internal-lab", verifier=unverifiable)
         assert payload["error"] == "Validation failed"
         assert any("http_exchange_ids is REQUIRED" in e for e in payload["errors"])
+        assert published == {}
+
+
+class TestCorroborationAcceptsGatewayVerification:
+    """With the corroboration gate on, a capture-mcp-verified capture is the
+    independent re-check, so the finding publishes without KG corroboration edges
+    (the gate the KG middleware never wired), yet a contradiction still blocks it."""
+
+    def test_a_gateway_verified_finding_publishes_without_kg_corroborations(
+        self, program, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("BUGGY_CORROBORATION_REQUIRED", "1")
+        payload, published = _record(
+            _finding(),
+            engagement="internal-lab",
+            verifier=_ok,
+            provider=lambda _key: ([], [], False),
+        )
+        assert payload["success"] is True and payload["live_verified"] is True
+        assert published["capture_ids"] == ["cap-1"]
+
+    def test_a_contradiction_still_rules_out_a_gateway_verified_finding(
+        self, program, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("BUGGY_CORROBORATION_REQUIRED", "1")
+        contradiction = Contradiction(
+            source_agent_id="skeptic", reason="an authz control blocks it", evidence_id="ev-9"
+        )
+        payload, published = _record(
+            _finding(),
+            engagement="internal-lab",
+            verifier=_ok,
+            provider=lambda _key: ([], [contradiction], False),
+        )
+        assert payload["success"] is False and payload["state"] == "ruled_out"
+        assert published == {}
+
+
+class TestRecorderToolOffProgram:
+    def test_report_record_finding_publishes_off_program_without_caido(
+        self, program, monkeypatch
+    ) -> None:
+        # The whole tool path, off-program, with Caido absent and only the capture
+        # MCP answering: the real gateway_verifier confirms the capture and the
+        # finding publishes, which is what buggy hunt <url> needs.
+        monkeypatch.setenv("BUGGY_CORROBORATION_REQUIRED", "0")
+        published: dict[str, Any] = {}
+
+        def _publish(_engagement: str, fields: dict[str, Any], **_kw: Any) -> tuple[str, bool]:
+            published.update(fields)
+            return ("node-1", True)
+
+        def fake_mcp(server: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            assert server == "capture"
+            if tool == "capture_verify":
+                return {"valid": True, "capture": {"method": "GET"}}
+            return {"status": "replayed", "reproduced": True}
+
+        with (
+            patch("buggy.tools.reporting.tools.publish_finding_node", side_effect=_publish),
+            patch(
+                "buggy.tools.reporting.tools.persist_candidate_node",
+                return_value=("cand-1", True),
+            ),
+            patch("buggy.tools.reporting.tools.get_active_engagement", return_value="internal-lab"),
+            patch("buggy.tools.reporting.tools._new_caido_client", return_value=None),
+            patch("buggy.tools.reporting.tools.call_mcp_sync", side_effect=fake_mcp),
+        ):
+            raw = reporting.report_record_finding.invoke(
+                {
+                    "title": "IDOR on order lookup",
+                    "severity": "high",
+                    "poc_script_code": "GET /api/orders/1002 as account B",
+                    "poc_description": "Log in as B, request A's order id, receive A's order.",
+                    "evidence": "200 with account A's email in the body",
+                    "target": TARGET,
+                    "vuln_class": "idor",
+                    "capture_ids": ["cap-1"],
+                    "remediation": "Authorise the order lookup against the session's account.",
+                }
+            )
+        payload = json.loads(raw)
+        assert payload["success"] is True and payload["live_verified"] is True
+        assert published["capture_ids"] == ["cap-1"]
 
 
 class TestGatewayVerifier:

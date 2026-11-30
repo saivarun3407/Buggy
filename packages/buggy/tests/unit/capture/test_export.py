@@ -1062,7 +1062,10 @@ def _idor_recipe(base: str) -> dict:
             {"id": "other", "method": "GET", "url": base + "/orders/{{order}}", "identity": "bob"},
         ],
         "verdict": {
-            "vulnerable_if": [{"step": "other", "status": 200}, {"step": "other", "same_as": "owner"}],
+            "vulnerable_if": [
+                {"step": "other", "status": 200},
+                {"step": "other", "same_as": "owner"},
+            ],
             "control": [{"step": "owner", "status": 200}],
         },
     }

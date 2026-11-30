@@ -53,7 +53,10 @@ _TIMEOUT = 30
 
 def builtins() -> dict[str, str]:
     alphabet = string.ascii_lowercase + string.digits
-    return {"rand": "".join(secrets.choice(alphabet) for _ in range(8)), "ts": str(int(time.time()))}
+    return {
+        "rand": "".join(secrets.choice(alphabet) for _ in range(8)),
+        "ts": str(int(time.time())),
+    }
 
 
 def render(template: str, variables: dict[str, str]) -> str:
@@ -180,14 +183,20 @@ def condition_holds(
         return render(condition["body_not_contains"], variables) not in body
     if "same_as" in condition:
         other = responses.get(condition["same_as"])
-        return other is not None and other["status"] is not None and (
-            similarity(body, other["body"][:_SCAN]) >= _SAME_AS_MIN
+        return (
+            other is not None
+            and other["status"] is not None
+            and (similarity(body, other["body"][:_SCAN]) >= _SAME_AS_MIN)
         )
     if "differs_from" in condition:
         other = responses.get(condition["differs_from"])
-        return other is not None and other["status"] is not None and (
-            similarity(body, other["body"][:_SCAN]) < _DIFFERS_BELOW
-            or response["status"] != other["status"]
+        return (
+            other is not None
+            and other["status"] is not None
+            and (
+                similarity(body, other["body"][:_SCAN]) < _DIFFERS_BELOW
+                or response["status"] != other["status"]
+            )
         )
     found, value = json_path(_loads(body), condition["json"])
     if not found:
@@ -229,7 +238,9 @@ def auth_headers(identity: str) -> list[tuple[str, str]]:
 
 def send(step: dict[str, Any], variables: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
     url = render(step["url"], variables)
-    headers = {name: render(value, variables) for name, value in (step.get("headers") or {}).items()}
+    headers = {
+        name: render(value, variables) for name, value in (step.get("headers") or {}).items()
+    }
     raw_body = step.get("body")
     data: bytes | None = None
     if isinstance(raw_body, str):
@@ -278,7 +289,9 @@ def main() -> int:
         for name, rule in (step.get("extract") or {}).items():
             value = extract(rule, response)
             if value is None:
-                print(f"[INCONCLUSIVE] step {step['id']}: could not extract {name} ({rule['from']})")
+                print(
+                    f"[INCONCLUSIVE] step {step['id']}: could not extract {name} ({rule['from']})"
+                )
                 return 2
             variables[name] = value
     for condition in POC.get("control") or []:
@@ -287,7 +300,9 @@ def main() -> int:
             return 2
     for condition in POC.get("vulnerable_if") or []:
         if not condition_holds(condition, responses, variables):
-            print(f"[FIXED] step {condition['step']} no longer matches: the finding does not reproduce.")
+            print(
+                f"[FIXED] step {condition['step']} no longer matches: the finding does not reproduce."
+            )
             return 1
     print(f"[VULNERABLE] {finding.get('title', 'the finding reproduces')}.")
     return 0
