@@ -22,8 +22,8 @@
   {
    "name": "asvs-audit",
    "path": "bounty/asvs/SKILL.md",
-   "sha256": "9976133675fe4a293e97de2852e9653ac85a97d2b3021b0cf53097f9f649c3c5",
-   "verified": "9976133675fe4a293e97de2852e9653ac85a97d2b3021b0cf53097f9f649c3c5"
+   "sha256": "2957710081da47c6d014bbe5d5d8fce9c714feef2d86a1d32cdd4343bd50fbdf",
+   "verified": "2957710081da47c6d014bbe5d5d8fce9c714feef2d86a1d32cdd4343bd50fbdf"
   },
   {
    "name": "authn-session-takeover",
@@ -450,12 +450,6 @@
    "path": "standard/exploit/edge-device-exploitation/SKILL.md",
    "sha256": "146d292ee34dd9fcaa46ecdce4daaf5b4981d40167131f6fa0f93caf86297450",
    "verified": "146d292ee34dd9fcaa46ecdce4daaf5b4981d40167131f6fa0f93caf86297450"
-  },
-  {
-   "name": "exploit-reporting",
-   "path": "standard/exploit/reporting/SKILL.md",
-   "sha256": "3a908f3725b8ad7ed7aa8962390485bbc10318b06ff4fc672fdf2c347a05d2ff",
-   "verified": "3a908f3725b8ad7ed7aa8962390485bbc10318b06ff4fc672fdf2c347a05d2ff"
   },
   {
    "name": "rmm-tool-abuse",
@@ -1740,12 +1734,6 @@
    "path": "standard/recon/passive-recon/SKILL.md",
    "sha256": "9c7b270710646453a191624f396395e7c5135992ef69fa170dfb3cdee2f2c8f3",
    "verified": "9c7b270710646453a191624f396395e7c5135992ef69fa170dfb3cdee2f2c8f3"
-  },
-  {
-   "name": "recon-reporting",
-   "path": "standard/recon/reporting/SKILL.md",
-   "sha256": "c0173402e47622f4cea3109fc5dede7ab6b30f05a50724a4b6558338cc72cb37",
-   "verified": "c0173402e47622f4cea3109fc5dede7ab6b30f05a50724a4b6558338cc72cb37"
   },
   {
    "name": "web-recon",

@@ -56,7 +56,9 @@ matrix.
 
 ## 5. Output
 
-A per-chapter / per-level matrix of verdicts, plus a finding
-(`findings/FIND-NNN.md`) for each FAIL that is reportable under the
-program scope. Render reportable findings with `report_hackerone` /
+A per-chapter / per-level matrix of verdicts. For each FAIL that is
+reportable under the program scope, record the observation with `fact_add`
+(cite the capture or recon ids behind it) and open the test with
+`intent_open`, so a testing specialist proves it through the capture
+gateway. Render reportable findings with `report_hackerone` /
 `report_bugcrowd_csv` after a `bounty_scope_check`.

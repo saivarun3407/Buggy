@@ -6,23 +6,26 @@ a call that cannot resolve. The real per-role toolset is ``stack_mcp_tools_for``
 this test holds every prompt to it so a tool rename or a role move fails here
 instead of in a live engagement.
 
-Findings live only in the capture gateway's finding store, so no prompt
+Findings live only in the capture gateway's finding store, so no prompt or skill
 tells an agent, the orchestrator included, to write or read ``findings/FIND-*.md``.
 """
 
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import buggy
 from buggy.agents.bounty._common import build_bounty_tools
 from buggy.agents.build import build_tools
 from buggy.agents.prompts import _OPERATIONAL_ROLES, load_prompt
 from buggy.tools.stack_mcp import ALL_STACK_MCP_TOOLS, stack_mcp_tools_for
 
 _MCP_TOOL_NAMES = {tool.name for tool in ALL_STACK_MCP_TOOLS}
+_SKILLS_ROOT = Path(buggy.__file__).resolve().parent / "skills"
 #: How a prompt or skill points an agent at findings kept as files.
 _FINDING_FILES = ("FIND-", "findings/")
 
@@ -124,6 +127,17 @@ def test_prompt_never_records_findings_as_files(role: str) -> None:
     prompt = load_prompt(role, shared=_ROLE_PROMPTS[role])
     named = [marker for marker in _FINDING_FILES if marker in prompt]
     assert not named, f"{role} prompt points the agent at findings files: {named}"
+
+
+@pytest.mark.parametrize(
+    "skill",
+    sorted(_SKILLS_ROOT.rglob("SKILL.md")),
+    ids=lambda path: str(path.parent.relative_to(_SKILLS_ROOT)),
+)
+def test_skill_never_records_findings_as_files(skill: Path) -> None:
+    text = skill.read_text(encoding="utf-8")
+    named = [marker for marker in _FINDING_FILES if marker in text]
+    assert not named, f"{skill} points the agent at findings files: {named}"
 
 
 @pytest.mark.parametrize("role", sorted(_OPERATIONAL_ROLES))
