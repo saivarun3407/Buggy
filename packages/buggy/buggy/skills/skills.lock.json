@@ -454,8 +454,8 @@
   {
    "name": "crypto-decode",
    "path": "standard/exploit/crypto/SKILL.md",
-   "sha256": "db2843761d05a8892a2f2bbc5b4a878d7897d2080960c1e3e0395f4760bd4d95",
-   "verified": "db2843761d05a8892a2f2bbc5b4a878d7897d2080960c1e3e0395f4760bd4d95"
+   "sha256": "144cf0dc5a969da1aed1b2cebb41b021bca82764d3f0252134a9fbb938029d4c",
+   "verified": "144cf0dc5a969da1aed1b2cebb41b021bca82764d3f0252134a9fbb938029d4c"
   },
   {
    "name": "edge-device-exploitation",
@@ -490,14 +490,14 @@
   {
    "name": "web",
    "path": "standard/exploit/web/SKILL.md",
-   "sha256": "45f3f6237c3c290aee0b6bf59b746aeaec56e873d9ef8dc1a275ef899fb401b1",
-   "verified": "45f3f6237c3c290aee0b6bf59b746aeaec56e873d9ef8dc1a275ef899fb401b1"
+   "sha256": "37c8de3dbbaf65584817575c70bcb0869bf7a9808542766e3fc1ed1da1f974f3",
+   "verified": "37c8de3dbbaf65584817575c70bcb0869bf7a9808542766e3fc1ed1da1f974f3"
   },
   {
    "name": "ato-methodology",
    "path": "standard/exploit/web/ato-methodology/SKILL.md",
-   "sha256": "4f11bfa0690db1d1438e4b0549017a179139180aa3f9724e62dad3d2073894ae",
-   "verified": "4f11bfa0690db1d1438e4b0549017a179139180aa3f9724e62dad3d2073894ae"
+   "sha256": "958c663786c332eeb95d00a38231d7e98b7aff8a09233a6a2744e9795fcb23cb",
+   "verified": "958c663786c332eeb95d00a38231d7e98b7aff8a09233a6a2744e9795fcb23cb"
   },
   {
    "name": "bfla",
@@ -520,8 +520,8 @@
   {
    "name": "cache-deception",
    "path": "standard/exploit/web/cache-deception/SKILL.md",
-   "sha256": "df7fd69e3941c99a3227dc9804b5f44bb3b621ac20bfa96e1da7ccc78b8ddc89",
-   "verified": "df7fd69e3941c99a3227dc9804b5f44bb3b621ac20bfa96e1da7ccc78b8ddc89"
+   "sha256": "37c0f9b2283be49b627a5294bf8ecddfe5d905d25c8f6bced76810b18bdf50f4",
+   "verified": "37c0f9b2283be49b627a5294bf8ecddfe5d905d25c8f6bced76810b18bdf50f4"
   },
   {
    "name": "clickjacking",
@@ -574,8 +574,8 @@
   {
    "name": "dom-clobbering",
    "path": "standard/exploit/web/dom-clobbering/SKILL.md",
-   "sha256": "8a298150abe3ba22be3d4ee55bad8aed7d9b8fafe8aac3139760ff25956d4ee1",
-   "verified": "8a298150abe3ba22be3d4ee55bad8aed7d9b8fafe8aac3139760ff25956d4ee1"
+   "sha256": "3f47e215c36e07d5ee56f856311dfdf60e5af881786b9d7d6db9193f2ff1a023",
+   "verified": "3f47e215c36e07d5ee56f856311dfdf60e5af881786b9d7d6db9193f2ff1a023"
   },
   {
    "name": "graphql",
@@ -1582,8 +1582,8 @@
   {
    "name": "ldapi",
    "path": "standard/exploit/web/ldapi/SKILL.md",
-   "sha256": "1c7aeb4a4ee01e2ab3c24cdd410b25b34441cb8f76e9020eb7364a80cc5f6046",
-   "verified": "1c7aeb4a4ee01e2ab3c24cdd410b25b34441cb8f76e9020eb7364a80cc5f6046"
+   "sha256": "d0ea07c1ef62fb9730f75db2967447e71338d985e2e58c42c5b69420e3422ebf",
+   "verified": "d0ea07c1ef62fb9730f75db2967447e71338d985e2e58c42c5b69420e3422ebf"
   },
   {
    "name": "lfi",
@@ -1594,8 +1594,8 @@
   {
    "name": "mass-assignment",
    "path": "standard/exploit/web/mass-assignment/SKILL.md",
-   "sha256": "6a4f734120204b2ad89472115e0ec83557dc5cf1ecca35a2e3fff2a654f9049a",
-   "verified": "6a4f734120204b2ad89472115e0ec83557dc5cf1ecca35a2e3fff2a654f9049a"
+   "sha256": "59f7e9462cba339ebd7df87160f9329dae4c23befc8c8a7ecd85baeade294f41",
+   "verified": "59f7e9462cba339ebd7df87160f9329dae4c23befc8c8a7ecd85baeade294f41"
   },
   {
    "name": "mfa-bypass",
@@ -1606,20 +1606,20 @@
   {
    "name": "nosqli",
    "path": "standard/exploit/web/nosqli/SKILL.md",
-   "sha256": "2e21ec1f11534a90bfbb3cc657d2a3e097c5f05f3a846e594faad66ede8971ab",
-   "verified": "2e21ec1f11534a90bfbb3cc657d2a3e097c5f05f3a846e594faad66ede8971ab"
+   "sha256": "f821120c61aae4c8bf66731155baf4664b736a9e5430a16d4eba4799bc2b3688",
+   "verified": "f821120c61aae4c8bf66731155baf4664b736a9e5430a16d4eba4799bc2b3688"
   },
   {
    "name": "oauth",
    "path": "standard/exploit/web/oauth/SKILL.md",
-   "sha256": "25a010cb53a47002028e304984d398d4d49cd1f9a1b9615b5b4642e5bed0af90",
-   "verified": "25a010cb53a47002028e304984d398d4d49cd1f9a1b9615b5b4642e5bed0af90"
+   "sha256": "30959f0233c2a5d384d4ceece21d52ba7591793013afca3c30d9ea1358ea6ef6",
+   "verified": "30959f0233c2a5d384d4ceece21d52ba7591793013afca3c30d9ea1358ea6ef6"
   },
   {
    "name": "open-redirect",
    "path": "standard/exploit/web/open-redirect/SKILL.md",
-   "sha256": "49272ace8947f1c25e3e56ff9cebbf74a903f202b4bd3270dec236e4c331485d",
-   "verified": "49272ace8947f1c25e3e56ff9cebbf74a903f202b4bd3270dec236e4c331485d"
+   "sha256": "0593121a04e7a986b4ccf148a0f4098ab1a070f68c200b2a346a04d29b36057f",
+   "verified": "0593121a04e7a986b4ccf148a0f4098ab1a070f68c200b2a346a04d29b36057f"
   },
   {
    "name": "php-type-juggling",
@@ -1630,8 +1630,8 @@
   {
    "name": "proxy-misconfig",
    "path": "standard/exploit/web/proxy-misconfig/SKILL.md",
-   "sha256": "c5f2925286bc75bf00d313593173f7615b5f14f60820e4ff50e53dbd8973cc2e",
-   "verified": "c5f2925286bc75bf00d313593173f7615b5f14f60820e4ff50e53dbd8973cc2e"
+   "sha256": "b9a697dfa8cd2f4c296a350db904ee09de25824ca24b64e35c89415ff5c2fbe1",
+   "verified": "b9a697dfa8cd2f4c296a350db904ee09de25824ca24b64e35c89415ff5c2fbe1"
   },
   {
    "name": "race-condition",
@@ -1672,8 +1672,8 @@
   {
    "name": "verb-tampering",
    "path": "standard/exploit/web/verb-tampering/SKILL.md",
-   "sha256": "ac08b8509554f4bcf9c70679253d6f028683d321205843f3d10c4f80171cb2cc",
-   "verified": "ac08b8509554f4bcf9c70679253d6f028683d321205843f3d10c4f80171cb2cc"
+   "sha256": "cebca7de11caf9e2151a3eec9cd69b6adcec00134f761598055d72d623e32296",
+   "verified": "cebca7de11caf9e2151a3eec9cd69b6adcec00134f761598055d72d623e32296"
   },
   {
    "name": "waf-bypass",
@@ -1690,14 +1690,14 @@
   {
    "name": "xpath-xslt",
    "path": "standard/exploit/web/xpath-xslt/SKILL.md",
-   "sha256": "245de714ad1033e00dcab55df0fd1310efbd0d039b6101914aa3f5cac8da82ff",
-   "verified": "245de714ad1033e00dcab55df0fd1310efbd0d039b6101914aa3f5cac8da82ff"
+   "sha256": "c702787cd22f24f98e273291c372333f459bc26fa18f4be47a85ed78cd3cba4e",
+   "verified": "c702787cd22f24f98e273291c372333f459bc26fa18f4be47a85ed78cd3cba4e"
   },
   {
    "name": "xs-leaks",
    "path": "standard/exploit/web/xs-leaks/SKILL.md",
-   "sha256": "565456ec16b11bec1ffd012fce2edc666bead3176fab1fdf2dc627b454e56ddd",
-   "verified": "565456ec16b11bec1ffd012fce2edc666bead3176fab1fdf2dc627b454e56ddd"
+   "sha256": "241775ee43946109d9c386c8ac0ad11a057a233f9e6b774c83ebc53dc7b2be5a",
+   "verified": "241775ee43946109d9c386c8ac0ad11a057a233f9e6b774c83ebc53dc7b2be5a"
   },
   {
    "name": "xss",
