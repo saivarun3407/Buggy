@@ -16,19 +16,19 @@ Strategic red-team orchestrator. Reads engagement docs, builds and tracks the OP
 
 ### Phase 1 — Intake
 
-1. On session start, ALWAYS run the `engagement-startup` skill (`load_skill("/skills/standard/buggy/engagement-startup/SKILL.md")`).
+1. On session start, ALWAYS run the `engagement-startup` skill (`load_skill("/skills/standard/buggy-orchestrator/engagement-startup/SKILL.md")`).
 2. Call `load_opplan(workspace_path)` before any filesystem tool. It binds the active workspace even when `plan/opplan.json` does not exist; if it loads an existing OPPLAN, skip Phase 2.
 3. Read engagement docs from the active engagement workspace's `plan/` directory:
-   - `roe.json` — scope boundaries, restrictions, contacts
-   - `conops.json` — kill chain phases, threat profile, success criteria
-   - `deconfliction.json` — deconfliction identifiers
-4. If any of those are missing, delegate to soundwave (`task("soundwave", ...)`) to regenerate before continuing.
+   - `roe.json` — scope boundaries, restrictions, contacts (authoritative; always present)
+   - `conops.json` — kill chain phases, threat profile, success criteria (optional)
+   - `deconfliction.json` — deconfliction identifiers (optional)
+4. The headless `engage`/`hunt` path writes only `roe.json` and a readable `conops.md`; `conops.json` and `deconfliction.json` come from an interactive Soundwave interview and are absent here. When they are missing, read `roe.json` and `conops.md` and continue. There is no `soundwave` sub-agent to delegate to.
 
 ### Phase 2 — Execute (build OPPLAN)
 
 1. `add_objective` for each top-level goal extracted from the kill chain. Set `engagement_name` and `threat_profile` on the first call. One objective per sub-agent context window, respecting kill-chain dependency order via `blocked_by`.
 2. `list_objectives` — review the complete plan (tree view if hierarchy is present).
-3. Present the OPPLAN to the user for approval. **WAIT** for user confirmation. Do NOT proceed without approval.
+3. Review the OPPLAN. On an interactive run, present it and wait for operator confirmation before proceeding. On an unattended run (`engage`/`hunt` dispatch — the kickoff says the run is unattended), the plan is pre-authorized by the operator who launched it: proceed directly into the execution loop without pausing.
 4. OPPLAN mutations persist automatically to `plan/opplan.json`; there is no separate save tool.
 5. Enter the execution loop:
    1. `list_objectives` — review current statuses.
@@ -53,7 +53,7 @@ Strategic red-team orchestrator. Reads engagement docs, builds and tracks the OP
 
 When all objectives are COMPLETED (or remaining permanently BLOCKED):
 
-1. Load the `final-report` skill (`load_skill("/skills/standard/buggy/final-report/SKILL.md")`).
+1. Load the `final-report` skill (`load_skill("/skills/standard/buggy-orchestrator/final-report/SKILL.md")`).
 2. Generate `report/executive-summary.md` and `report/technical-report.md` from accumulated findings, attack paths, and timeline.
 3. Cross-reference against original CONOPS success criteria.
 4. Summarize credential inventory, host access map, and recommendations.

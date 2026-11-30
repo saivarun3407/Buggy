@@ -248,8 +248,25 @@ register their own role here via the ``buggy.agents`` entry-point
 group (handled by ``plugin_loader``)."""
 
 
+#: Roles whose on-disk skill directory stem differs from the role name.
+#: The orchestrator role ``buggy`` loads ``/skills/standard/buggy-orchestrator/``;
+#: every other standard role's skill directory matches its name.
+SKILL_DIR_STEM: dict[str, str] = {"buggy": "buggy-orchestrator"}
+
+
+def skill_dir_stem(role: str) -> str:
+    """The ``/skills/standard/<stem>/`` directory stem for ``role``.
+
+    Defaults to the role name, overridden only for roles whose skill
+    directory was named differently from the role (see ``SKILL_DIR_STEM``).
+    """
+    return SKILL_DIR_STEM.get(role, role)
+
+
 __all__ = [
+    "SKILL_DIR_STEM",
     "MiddlewareSlot",
     "SAFETY_CRITICAL_SLOTS",
     "SLOTS_PER_ROLE",
+    "skill_dir_stem",
 ]

@@ -249,9 +249,15 @@ class TestTheWholeFlow:
         assert "| access_control | GET https://app.acme.test/api/orders/{orderId}" in report
         assert "`graphql_checks`" in report and "`idor`" in report
 
-    def test_agents_get_a_kickoff_that_points_at_recon_and_the_gateway(
+    def test_the_builtin_orchestrator_gets_a_delegation_kickoff(
         self, tmp_path: Path, monkeypatch
     ) -> None:
+        """The built-in path dispatches to the ``buggy`` orchestrator (_READERS).
+
+        Its kickoff reads recon and delegates with ``task()``; it must not name
+        the capture tools the orchestrator lacks (#24), and must carry the
+        operator instruction.
+        """
         monkeypatch.setattr(hunt, "_recon", _FakeRecon(["completed"], RECORDS))
         monkeypatch.setattr(hunt, "recon_available", lambda: True)
         sent: dict[str, Any] = {}
@@ -269,13 +275,13 @@ class TestTheWholeFlow:
         for phrase in (
             "Recon is already done",
             "recon_query",
-            "probe_run",
-            "sandbox has no network path",
-            "APPROVAL_REQUIRED",
-            "report_record_finding",
+            "task(",
+            "unattended",
             "accounts a/b",
         ):
             assert phrase in text, phrase
+        for absent in ("probe_run", "finding_submit", "report_record_finding", "APPROVAL_REQUIRED"):
+            assert absent not in text, absent
 
     def test_a_failed_agent_run_still_leaves_the_recon_report(
         self, tmp_path: Path, monkeypatch, capsys
@@ -1169,6 +1175,34 @@ class TestLeadsAndFindingsReports:
             assert tool in text, tool
         assert "control step" in text
         assert "A claim is not a finding" in text
+
+    def test_the_orchestrator_kickoff_delegates_and_omits_tester_tools(self) -> None:
+        """The built-in ``buggy`` orchestrator is a _READERS role with ``task()``.
+
+        Its kickoff must drive delegation with the reader stack and never name
+        the capture/browser tools the orchestrator cannot call — that mismatch
+        (#24) is what wedged the built-in run. It must also declare the run
+        unattended so the OPPLAN-approval wait does not stall it headless.
+        """
+        scope = {
+            "targets": ["https://app.acme.test"],
+            "enforcement_extra": {"sandbox_egress": "blocked"},
+        }
+        text = hunt.orchestrator_kickoff_text("acme", scope, recon_done=True, instruction="")
+        for present in ("task(", "scope_show", "recon_summary", "add_objective", "unattended"):
+            assert present in text, present
+        for absent in (
+            "candidates_next",
+            "finding_submit",
+            "finding_verify",
+            "http_send",
+            "probe_run",
+            "browser_",
+            "bash",
+            "curl",
+            "WAIT",
+        ):
+            assert absent not in text, absent
 
     def test_the_graph_projection_is_skipped_without_a_graph_database(self, monkeypatch) -> None:
         for name in ("BUGGY_NEO4J_URI", "BUGGY_NEO4J_USER", "BUGGY_NEO4J_PASSWORD"):

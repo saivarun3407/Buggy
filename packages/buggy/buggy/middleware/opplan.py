@@ -158,7 +158,11 @@ blocked → in-progress                 (retry with different approach)
 ```
 
 ### Rules — NEVER Violate
-- NEVER execute objectives without user-approved OPPLAN
+- NEVER execute objectives without an approved OPPLAN. On an interactive run,
+  approval is the operator's confirmation. On an unattended run (the kickoff
+  declares it, as every headless `engage`/`hunt` dispatch does), the OPPLAN is
+  pre-authorized by the operator who launched the run — build it, then proceed
+  directly into the execution loop without pausing for confirmation.
 - NEVER call `update_objective` without calling `get_objective` first
 - NEVER call OPPLAN tools in parallel (one tool per model step)
 - ALWAYS include evidence when marking COMPLETED

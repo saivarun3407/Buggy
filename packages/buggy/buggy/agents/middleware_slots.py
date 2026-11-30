@@ -64,6 +64,7 @@ from buggy_core.contracts.slots import (
     SAFETY_CRITICAL_SLOTS,
     SLOTS_PER_ROLE,
     MiddlewareSlot,
+    skill_dir_stem,
 )
 from buggy_core.plugin_loader import load_plugin_skill_sources
 
@@ -104,7 +105,11 @@ def skills_sources_for(role: str) -> list[str]:
     have to repeat ``[f"/skills/standard/{_ROLE}/", "/skills/shared/"]``
     each.
     """
-    base = [f"/skills/standard/{role}/", "/skills/shared/", *benchmark_skill_sources()]
+    base = [
+        f"/skills/standard/{skill_dir_stem(role)}/",
+        "/skills/shared/",
+        *benchmark_skill_sources(),
+    ]
     return [*base, *load_plugin_skill_sources(role)]
 
 

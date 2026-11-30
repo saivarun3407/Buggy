@@ -1754,6 +1754,60 @@ def kickoff_text(
     return " ".join(parts)
 
 
+def orchestrator_kickoff_text(
+    slug: str,
+    scope: dict[str, Any],
+    *,
+    recon_done: bool,
+    instruction: str,
+    probes: dict[str, Any] | None = None,
+) -> str:
+    """Kickoff for the built-in LangGraph orchestrator (``assistant="buggy"``).
+
+    The orchestrator plans and reads: it has the OPPLAN tools, ``task()``
+    delegation and the reader stack (``scope_show``, ``recon_summary``,
+    ``findings_list`` ...). It has no capture or browser tools, so unlike the
+    single-agent bridge brief (``kickoff_text``) it never names ``http_send``,
+    ``probe_run`` or ``finding_submit`` — those belong to the specialists it
+    dispatches with ``task()``.
+    """
+    parts = [
+        f"Begin authorized engagement '{slug}'. Targets: {', '.join(scope['targets'])}.",
+        "This is an unattended, pre-authorized run. The scope is already enforced "
+        "(plan/roe.json mirrors it); call scope_show to read it and do not interview the "
+        "operator for scope or pause for OPPLAN approval.",
+        (
+            "Recon is already done by the deterministic pipeline: read it with recon_summary, "
+            "recon_query and recon_coverage. Do not re-enumerate."
+            if recon_done
+            else "The recon pipeline may still be running: read what exists with recon_summary "
+            'and recon_coverage, then dispatch task("recon", ...) to finish enumeration.'
+        ),
+        "Read the leads and findings so far with findings_list, leads_ruled_out and "
+        "findings_chains; memory_search returns lessons from earlier engagements on the same "
+        "technology. You plan and read — you have no capture or browser tools of your own.",
+        "Build the OPPLAN with add_objective (one objective per specialist context window, "
+        "kill-chain order via blocked_by), then run the execution loop: delegate every test to "
+        'a specialist with task("recon" | "exploit" | "analyst", ...), handing over the '
+        "workspace path, the scope summary, the objective's acceptance criteria and prior "
+        "findings. The specialists send the requests, run the probes and submit the findings; "
+        "you track objectives and synthesize the report.",
+        "Priorities: access control and IDOR, authentication and session, SSRF, business logic, "
+        "API flaws, GraphQL. No denial of service, no social engineering, no data beyond what "
+        "proves the issue — carry these into every task() dispatch.",
+    ]
+    if probes and probes.get("ran"):
+        parts.append(
+            f"A read-only probe sweep already ran ({probes['ran']} runs; "
+            f"{probes.get('verified', 0)} findings re-proven, see findings_list). Do not "
+            "re-dispatch those classes on GET query parameters; focus specialists on request "
+            "bodies, authenticated endpoints and state-changing checks the sweep cannot reach."
+        )
+    if instruction.strip():
+        parts.append(f"Operator instruction: {instruction.strip()}")
+    return " ".join(parts)
+
+
 # ── result ───────────────────────────────────────────────────────────
 
 
@@ -2707,7 +2761,7 @@ def run_stages(  # noqa: PLR0912, PLR0915
             langgraph_url=args.langgraph_url,
             assistant=args.assistant or os.getenv("BUGGY_LANGGRAPH_ASSISTANT", "buggy"),
             engagement_name=slug,
-            kickoff=kickoff_text(
+            kickoff=orchestrator_kickoff_text(
                 slug, scope, recon_done=recon_done, instruction=args.instruction, probes=probes
             ),
             timeout_seconds=args.timeout,
