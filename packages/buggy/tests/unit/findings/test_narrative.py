@@ -131,6 +131,20 @@ def _reply(**changes: Any) -> str:
     return json.dumps(document)
 
 
+def _written(**fields: str) -> str:
+    """A reply whose first finding has ``fields`` in place of its own."""
+    document = json.loads(_reply())
+    document["findings"][0].update(fields)
+    return json.dumps(document)
+
+
+CORS_FIX = (
+    'CORS(app, origins=["https://app.example.com"])\n'
+    'response.headers["Content-Security-Policy"] = "connect-src https://api.example.com"\n'
+    "Only the listed origin may read a response."
+)
+
+
 class Scripted:
     """The model boundary: answers each call with the next scripted reply."""
 
@@ -178,6 +192,7 @@ class TestPolish:
         "prose",
         [
             "See https://app.acme.test/api/orders/1001 for the proof.",
+            "Any site, such as https://app.example.com, can read the orders.",
             f"The response hash is {'ab' * 32}.",
             "Reproduce with curl -s 'http://x'",
             f"This is the same as {IDOR['id']}.",
@@ -187,6 +202,66 @@ class TestPolish:
         reply = _reply(executive_summary=prose)
         with pytest.raises(narrative.NarrativeError, match="evidence"):
             narrative.polish(_report(), [], Scripted(reply, reply))
+
+    def test_a_url_on_a_placeholder_host_is_refused_in_a_business_impact(self) -> None:
+        reply = _written(business_impact="Any site, such as https://app.example.com, reads them.")
+        with pytest.raises(narrative.NarrativeError, match="business_impact contains 'https://'"):
+            narrative.polish(_report(), [], Scripted(reply, reply))
+
+    @pytest.mark.parametrize(
+        "example",
+        [
+            CORS_FIX,
+            "BLOCKED = {'169.254.169.254'}  # http://169.254.169.254/latest/meta-data/",
+            "Access-Control-Allow-Origin: https://app.acme.test.example.com",
+        ],
+    )
+    def test_a_remediation_example_may_hold_a_url_on_a_host_that_was_not_tested(
+        self, example: str
+    ) -> None:
+        model = Scripted(_written(remediation_example=example))
+        polished = narrative.polish(_report(), ["flask"], model)
+        assert polished["narrative"]["findings"][IDOR["id"]]["remediation_example"] == example
+
+    @pytest.mark.parametrize(
+        ("scope", "example"),
+        [
+            ("app.acme.test", 'CORS(app, origins=["https://app.acme.test"])'),
+            ("app.acme.test", "connect-src https://APP.ACME.TEST:8443/api"),
+            ("app.acme.test", "fetch('http://example.com@app.acme.test/')"),
+            ("**.acme.test", "img-src https://cdn.acme.test"),
+            ("**.acme.test", "img-src https://*.acme.test"),
+            ("portal.acme.edu", "form-action https://portal.acme.edu"),
+            ("10.0.2.0/24", "proxy_pass http://10.0.2.4:8080;"),
+            ("::1", "proxy_pass http://[::1]:3000;"),
+        ],
+    )
+    def test_a_remediation_example_with_a_url_on_a_tested_host_is_refused(
+        self, scope: str, example: str
+    ) -> None:
+        report = {**_report(), "scope": [scope]}
+        reply = _written(remediation_example=example)
+        with pytest.raises(narrative.NarrativeError, match="tested host"):
+            narrative.polish(report, [], Scripted(reply, reply))
+
+    @pytest.mark.parametrize(
+        "example",
+        [
+            f"# closes {IDOR['id']}",
+            "curl -H 'Origin: null' /api/orders",
+            f"ETAG = '{'ab' * 32}'",
+        ],
+    )
+    def test_a_remediation_example_shaped_like_proof_is_refused(self, example: str) -> None:
+        reply = _written(remediation_example=example)
+        with pytest.raises(narrative.NarrativeError, match="evidence"):
+            narrative.polish(_report(), [], Scripted(reply, reply))
+
+    def test_a_model_that_named_a_tested_host_is_told_to_use_a_placeholder(self) -> None:
+        refused = _written(remediation_example='origins=["https://app.acme.test"]')
+        model = Scripted(refused, _written(remediation_example=CORS_FIX))
+        narrative.polish(_report(), [], model)
+        assert "placeholder host such as app.example.com" in model.calls[1][-1][1]
 
     @pytest.mark.parametrize(
         ("change", "words"),
@@ -273,6 +348,13 @@ class TestHuntStep:
         markdown = (directory / "report.md").read_text()
         assert "## Executive summary" in markdown and "Agent cost: 2 sessions" in markdown
         assert "Executive summary" in (directory / "report.html").read_text()
+
+    def test_an_example_with_a_placeholder_url_reaches_the_reports(self, tmp_path: Path) -> None:
+        directory = self._write(tmp_path)
+        model = Scripted(_written(remediation_example=CORS_FIX))
+        polish_findings_reports(tmp_path, ENG, lambda: model)
+        saved = json.loads((directory / "report.json").read_text())
+        assert saved["narrative"]["findings"][IDOR["id"]]["remediation_example"] == CORS_FIX
 
     def test_a_refused_narrative_leaves_the_reports_as_they_were(self, tmp_path: Path) -> None:
         directory = self._write(tmp_path)
