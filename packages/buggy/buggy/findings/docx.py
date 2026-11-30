@@ -534,11 +534,23 @@ def _body(
             )
         )
 
+    narrative = _get(report, "narrative", {})
+    written = _get(narrative, "findings", {})
+    if narrative:
+        out.append(_heading("Executive summary", 1))
+        out.append(_para(_run(_str(narrative, "note"), italic=True)))
+        out.append(_text(_cap(_str(narrative, "executive_summary"))))
     out.append(_heading("Proven findings", 1))
     if not findings:
         out.append(_text("None. No vulnerability was exploit-verified."))
     for item in findings:
         out.extend(_finding(item, images, videos, media, engagement))
+        mine = _get(written, _str(item, "id"), {})
+        if mine:
+            out.append(_heading("Business impact (model-written)", 3))
+            out.append(_text(_cap(_str(mine, "business_impact"))))
+            out.append(_heading("Remediation example (model-written)", 3))
+            out.append(_code(_str(mine, "remediation_example")))
 
     out.append(_heading("Not proven", 1))
     out.append(

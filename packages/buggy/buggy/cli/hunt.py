@@ -48,6 +48,7 @@ import re
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -231,6 +232,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "not held for approval.",
     )
     p.add_argument("--no-agent", action="store_true", help="Recon and report only; no LLM.")
+    p.add_argument(
+        "--polish-report",
+        action="store_true",
+        help="Have a model add an executive summary and, per proven finding, its business "
+        "impact and a fix example for the stack recon found. IDs, severities, URLs, hashes and "
+        "proofs are not changed.",
+    )
     p.add_argument(
         "--create-accounts",
         action="store_true",
@@ -1523,6 +1531,47 @@ def write_findings_reports(
         except (ImportError, OSError, ValueError) as exc:
             errors.append(f"{SARIF_FILE}: {exc}")
     return {"written": written, "errors": errors} if errors else {"written": written}
+
+
+def polish_findings_reports(
+    control: Path, engagement: str, make_model: Callable[[], Any], *, agent_cost: str = ""
+) -> dict[str, Any]:
+    """Add the model-written narrative (``--polish-report``) and render the reports again.
+
+    Reads the ``report.json`` this run wrote and the technologies recon found,
+    and rewrites ``report.json``, ``report.md`` and ``report.html`` with the
+    narrative. When no narrative can be made (no model, a failed call, a
+    refused reply) they stay as written. Returns ``{"written": [...]}`` or
+    ``{"error": ...}``.
+    """
+    from buggy.findings import narrative  # noqa: PLC0415
+    from buggy.findings.report import to_html, to_json, to_markdown  # noqa: PLC0415
+
+    directory = control / engagement
+    try:
+        built = json.loads((directory / "report.json").read_text(encoding="utf-8"))
+        seen = directory / TECHNOLOGIES_FILE
+        found = json.loads(seen.read_text(encoding="utf-8")) if seen.exists() else {}
+    except (OSError, ValueError) as exc:
+        return {"error": f"report.json or {TECHNOLOGIES_FILE}: {exc}"}
+    technologies = [str(name) for name in _mapping(found).get("technologies") or []]
+    try:
+        polished = narrative.polish(built, technologies, make_model())
+    except narrative.NarrativeError as exc:
+        return {"error": f"the model's narrative was refused ({exc})"}
+    except Exception as exc:  # noqa: BLE001 - a failed model call leaves the verified reports as they are
+        return {"error": f"the model call failed ({type(exc).__name__}: {str(exc)[:200]})"}
+    rendered = (
+        ("report.json", to_json(polished)),
+        ("report.md", with_agent_cost(to_markdown(polished), agent_cost)),
+        ("report.html", to_html(polished)),
+    )
+    try:
+        for filename, text in rendered:
+            (directory / filename).write_text(text, encoding="utf-8")
+    except OSError as exc:
+        return {"error": str(exc)}
+    return {"written": [filename for filename, _text in rendered]}
 
 
 WORD_REPORT = "report.docx"
@@ -3051,6 +3100,20 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             )
         for problem in reports.get("errors", []):
             print(f"  findings report  not written: {problem}", file=sys.stderr)
+        if "report.json" in reports["written"] and args.polish_report:
+            from buggy.findings.narrative import ROLE  # noqa: PLC0415
+            from buggy.llm import LLMFactory  # noqa: PLC0415
+
+            polished = polish_findings_reports(
+                control,
+                slug,
+                lambda: LLMFactory().get_model(ROLE),
+                agent_cost=str(cost.get("line") or ""),
+            )
+            print(
+                f"  narrative        {polished.get('error') or 'added to the reports'}",
+                file=sys.stderr,
+            )
         if "report.json" in reports["written"]:
             proof = write_proof_and_word(
                 control, _paths.audit_root(getattr(args, "audit_root", None)), slug, result

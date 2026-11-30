@@ -630,6 +630,28 @@ bytes. The report contains:
 Text from the target is XML-escaped. Characters that XML cannot hold, such as
 a NUL in a response, are removed, so they cannot corrupt the file.
 
+### Narrative (`--polish-report`)
+
+`buggy-cli hunt --polish-report` has a model (the `analyst` role, through the
+LiteLLM proxy) add, in `report.md`, `report.html`, `report.json` and
+`report.docx`:
+
+- an executive summary;
+- per proven finding, its business impact and a remediation example in the
+  language and framework recon found (`technologies.json`).
+
+The model is given the findings' facts (title, severity, class, CWE,
+parameter, description, remediation) and the technologies, never a request,
+a response or a proof. Its reply is kept under `narrative` in `report.json`
+and every other field is left as the verifier wrote it. A reply that names a
+finding the report does not prove, leaves one out, adds any other field, or
+writes something shaped like evidence (a URL, a SHA-256 hash, a curl command,
+a finding ID) is refused; the model is asked once more, and if that reply is
+refused too, or the model cannot be reached, the reports stay as written and
+`hunt` says why. Every narrative section is labelled as written by a model,
+and its text is escaped like any other finding text
+(`buggy.findings.narrative`).
+
 ## Retest
 
 ```bash

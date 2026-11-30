@@ -512,6 +512,11 @@ def _order(item: dict[str, Any]) -> tuple[int, str]:
     return _severity_key(item["severity"]), item["id"]
 
 
+def _written(report: Report, item: dict[str, Any]) -> dict[str, Any]:
+    """The model-written narrative of a proven finding (``--polish-report``), or ``{}``."""
+    return ((report.get("narrative") or {}).get("findings") or {}).get(item["id"]) or {}
+
+
 def build(
     engagement: str,
     findings: list[dict],
@@ -792,6 +797,10 @@ def to_markdown(report: Report) -> str:
             ],
         )
     )
+    if report.get("narrative"):
+        narrative = report["narrative"]
+        out.extend(["", "## Executive summary", "", f"*{md_inline(narrative['note'])}*", ""])
+        out.append(md_text(narrative["executive_summary"]))
     out.extend(["", "## Method", "", md_text(report["method"]), "", "## Scope", ""])
     out.extend(f"- {md_inline(entry)}" for entry in report["scope"])
     if not report["scope"]:
@@ -832,6 +841,12 @@ def to_markdown(report: Report) -> str:
                 out.extend(["", f"First {EXCERPT_CHARS} characters of the response{more}:", ""])
                 out.extend([md_code(proof["excerpt"]), ""])
         out.extend(["", "#### Remediation", "", md_text(item["remediation"]) or "None given."])
+        written = _written(report, item)
+        if written:
+            out.extend(["", "#### Business impact (model-written)", ""])
+            out.append(md_text(written["business_impact"]))
+            out.extend(["", "#### Remediation example (model-written)", ""])
+            out.append(md_code(written["remediation_example"]))
         out.extend(["", *_md_grade(item["grade"]), ""])
 
     out.extend(["", "## Not proven by replay", ""])
@@ -1014,10 +1029,13 @@ def to_html(report: Report) -> str:
                 ["discarded", str(summary["discarded"])],
             ],
         ),
-        "<h2>Method</h2>",
-        _h_text(report["method"]),
-        "<h2>Scope</h2>",
     ]
+    if report.get("narrative"):
+        narrative = report["narrative"]
+        parts.append("<h2>Executive summary</h2>")
+        parts.append(f'<p class="muted">{_h(narrative["note"])}</p>')
+        parts.append(_h_text(narrative["executive_summary"]))
+    parts.extend(["<h2>Method</h2>", _h_text(report["method"]), "<h2>Scope</h2>"])
     if report["scope"]:
         parts.append("<ul>" + "".join(f"<li>{_h(e)}</li>" for e in report["scope"]) + "</ul>")
     else:
@@ -1065,6 +1083,12 @@ def to_html(report: Report) -> str:
         parts.append(
             "<h4>Remediation</h4>" + (_h_text(item["remediation"]) or "<p>None given.</p>")
         )
+        written = _written(report, item)
+        if written:
+            parts.append("<h4>Business impact (model-written)</h4>")
+            parts.append(_h_text(written["business_impact"]))
+            parts.append("<h4>Remediation example (model-written)</h4>")
+            parts.append(f"<pre>{_h(written['remediation_example'])}</pre>")
         parts.append(_h_grade(item["grade"]))
         parts.append("</section>")
 
