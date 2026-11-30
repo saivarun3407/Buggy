@@ -308,6 +308,7 @@ def test_every_capture_server_tool_has_an_agent_wrapper_and_no_actor_argument() 
     # on the target, which an agent must never do. user_walk is the hunt command's walk as
     # each test account (browser_walk its browser half); an agent crawls with surface_crawl.
     # browser_open_as is what the agent's browser_open calls when it names an identity.
+    # ledger_extend/close/reopen are the operator's review calls from buggy-cli findings.
     for name in set(capture_server.TOOL_NAMES) - {
         "candidates_add",
         "owners_infer",
@@ -315,6 +316,9 @@ def test_every_capture_server_tool_has_an_agent_wrapper_and_no_actor_argument() 
         "user_walk",
         "browser_walk",
         "browser_open_as",
+        "ledger_extend",
+        "ledger_close",
+        "ledger_reopen",
     }:
         assert name in wrapped, f"{name} has no agent wrapper"
     for name, tool in wrapped.items():
