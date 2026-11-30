@@ -278,7 +278,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--probe-budget",
         type=int,
         default=None,
-        help="Most probe runs the automatic sweep makes (default 40; 0 turns it off).",
+        help="Most probe runs the automatic sweep makes (default 120; 0 turns it off).",
     )
     p.add_argument(
         "--force-agent",

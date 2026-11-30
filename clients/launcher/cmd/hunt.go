@@ -84,7 +84,7 @@ func init() {
 	huntCmd.Flags().BoolVar(&huntCreateAccounts, "create-accounts", false, "Allow Buggy to register up to two test accounts on the target (your approval for those requests); needs --account-email unless --lab")
 	huntCmd.Flags().StringVar(&huntAccountEmail, "account-email", "", "Email pattern you control for created accounts, with {tag}, e.g. you+{tag}@your-domain.example")
 	huntCmd.Flags().BoolVar(&huntNoProbes, "no-probes", false, "Do not run the automatic read-only probe sweep after recon")
-	huntCmd.Flags().StringVar(&huntProbeBudget, "probe-budget", "", "Most probe runs the automatic sweep makes (default 40; 0 turns it off)")
+	huntCmd.Flags().StringVar(&huntProbeBudget, "probe-budget", "", "Most probe runs the automatic sweep makes (default 120; 0 turns it off)")
 	huntCmd.Flags().BoolVar(&huntLab, "lab", false, "Training target you own: no approval holds, private addresses allowed")
 	huntCmd.Flags().BoolVar(&huntInternal, "internal", false, "Target is on a private network")
 	huntCmd.Flags().BoolVar(&huntAllowSandbox, "allow-sandbox-network", false, "Let the agent shell reach in-scope targets directly (not held for approval)")
