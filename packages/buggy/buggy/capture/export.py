@@ -440,17 +440,17 @@ def _poc_conditions(step_id: str, assertion: dict[str, Any] | None) -> list[dict
 
 
 def _poc_from_captures(finding: dict[str, Any], captures: list[Capture]) -> dict[str, Any]:
-    assertions = {
-        a["capture_id"]: a
-        for a in finding.get("assertions") or []
-        if isinstance(a, dict) and a.get("capture_id")
-    }
+    assertions: dict[str, list[dict[str, Any]]] = {}
+    for assertion in finding.get("assertions") or []:
+        if isinstance(assertion, dict) and assertion.get("capture_id"):
+            assertions.setdefault(assertion["capture_id"], []).append(assertion)
     steps: list[dict[str, Any]] = []
     vulnerable_if: list[dict[str, Any]] = []
     for capture in captures:
         step = _poc_capture_step(capture)
         steps.append(step)
-        vulnerable_if.extend(_poc_conditions(capture.id, assertions.get(capture.id)))
+        for assertion in assertions.get(capture.id, []):
+            vulnerable_if.extend(_poc_conditions(capture.id, assertion))
     return {
         "finding": _poc_summary(finding),
         "steps": steps,

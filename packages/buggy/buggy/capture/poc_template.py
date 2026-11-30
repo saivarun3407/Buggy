@@ -8,7 +8,9 @@ Python 3. It re-sends the steps that proved the finding, re-extracts the dynamic
 values each step needs from the last response (no hard-coded ids), checks the
 recipe's control and vulnerable_if conditions, prints ``[VULNERABLE]`` or
 ``[FIXED]`` and exits ``0`` or ``1`` (``2`` when a control or a precondition
-could not be met, so the check is inconclusive).
+could not be met, so the check is inconclusive). A finding with no vulnerable_if
+condition at all (a browser-only or out-of-band proof) is ``[INCONCLUSIVE]`` too:
+there is nothing an HTTP replay can check, so it never prints ``[VULNERABLE]``.
 
 Credentials are never baked in. For each identity the steps use, set
 ``BUGGY_AUTH_<IDENTITY>`` (upper case) to the header line(s) that authenticate
@@ -298,7 +300,11 @@ def main() -> int:
         if not condition_holds(condition, responses, variables):
             print(f"[INCONCLUSIVE] a control did not hold on step {condition['step']}")
             return 2
-    for condition in POC.get("vulnerable_if") or []:
+    vulnerable_if = POC.get("vulnerable_if") or []
+    if not vulnerable_if:
+        print("[INCONCLUSIVE] no checkable HTTP condition (browser/OOB proof required)")
+        return 2
+    for condition in vulnerable_if:
         if not condition_holds(condition, responses, variables):
             print(
                 f"[FIXED] step {condition['step']} no longer matches: the finding does not reproduce."

@@ -862,7 +862,13 @@ class Workbench:
                     )
                 finding = stored.to_dict()
                 if not ids:
-                    ids = [a.get("capture_id") for a in finding.get("assertions") or []]
+                    assertions = finding.get("assertions") or []
+                    ids = [a.get("capture_id") for a in assertions]
+                    # A same_as / differs_from assertion compares its step against another
+                    # capture; that capture must be replayed too, or the PoC cannot check it.
+                    for assertion in assertions:
+                        expect = assertion.get("expect") or {}
+                        ids += [expect.get("same_as"), expect.get("differs_from")]
                     ids += list((finding.get("verification") or {}).get("replay_capture_ids") or [])
                     ids = [c for c in dict.fromkeys(ids) if c]
             recipe = None

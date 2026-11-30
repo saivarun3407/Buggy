@@ -417,9 +417,25 @@ def _xss_reflected(_ids: list[str], details: dict[str, Any]) -> list[dict[str, A
     ]
 
 
+def _rfi(_ids: list[str], details: dict[str, Any]) -> list[dict[str, Any] | None]:
+    # Only an inclusion is HTTP-checkable: the marker that only the canary serves
+    # came back in the form's own response body. A callback with no marker in the
+    # body is out-of-band SSRF evidence, not something a replay can re-check.
+    marker = _text(details.get("marker"))
+    captures = _as_dict(details.get("captures"))
+    for entry in map(_as_dict, _as_list(details.get("tried"))):
+        if marker and entry.get("marker") is True:
+            return [_assertion(captures.get(_text(entry.get("form"))), body_contains=[marker])]
+    return []
+
+
 _Layout = Callable[[list[str], dict[str, Any]], list[dict[str, Any] | None]]
 #: Probe name -> how its captures become assertions. A probe not listed here
 #: (``graphql_checks`` records no status) is queued without assertions.
+#: ``clickjacking`` and ``xss_dom`` are absent on purpose: the first proves a
+#: finding from response headers, the second from script running in a browser,
+#: and neither is expressible as a status/body assertion, so they stay
+#: inconclusive on an HTTP-only replay rather than claiming a weaker proof.
 PROBE_LAYOUTS: dict[str, _Layout] = {
     "idor": _idor,
     "jwt_alg_none": _jwt_alg_none,
@@ -428,6 +444,7 @@ PROBE_LAYOUTS: dict[str, _Layout] = {
     "mass_assignment": _mass_assignment,
     "sqli": _sqli,
     "xss_reflected": _xss_reflected,
+    "rfi": _rfi,
 }
 
 

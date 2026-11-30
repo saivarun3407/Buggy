@@ -19,7 +19,7 @@ from buggy.capture import recipes
 from buggy.capture.gateway import CaptureGateway, Roots
 from buggy.capture.workbench import Workbench
 from buggy.cli.approvals import paths_for, pending, record_capability, record_decision
-from buggy.findings import verifier
+from buggy.findings import candidates, verifier
 
 BASE = "https://shop.acme.test"
 ORDERS = f"{BASE}/api/orders"
@@ -512,6 +512,46 @@ class TestTwoAccounts:
         # "order" and re-runs the "other" step rather than replaying stale captures.
         assert '"order"' in poc and '"other"' in poc and '"extract"' in poc
         assert "[VULNERABLE]" in poc and "[FIXED]" in poc and "BUGGY_AUTH_" in poc
+
+    def test_export_replays_a_same_as_reference_capture(self, env) -> None:
+        # An assertion compares the attacker's read against the owner's (same_as). The owner
+        # capture is not itself an assertion capture_id, so evidence_export must still collect
+        # it, or the generated poc.py has no owner step for the same_as check to resolve.
+        create = env.gateway.send(
+            "acme", "POST", ORDERS, identity="alice", body=json.dumps({"item": "book"})
+        )
+        order_id = json.loads(create.response_body)["order"]["id"]
+        owner = env.gateway.send("acme", "GET", f"{ORDERS}/{order_id}", identity="alice")
+        attacker = env.gateway.send("acme", "GET", f"{ORDERS}/{order_id}", identity="bob")
+        candidate = {
+            "engagement": "acme",
+            "title": "Another account can read an order it does not own",
+            "class": "access_control",
+            "severity": "high",
+            "endpoint": f"{ORDERS}/{order_id}",
+            "source": "agent:test",
+            "remediation": "Return an order only to the account that owns it; answer 403 otherwise.",
+            "assertions": [
+                {
+                    "capture_id": attacker.id,
+                    "identity": "bob",
+                    "expect": {
+                        "status": [200],
+                        "body_contains": [],
+                        "body_not_contains": [],
+                        "differs_from": "",
+                        "same_as": owner.id,
+                    },
+                }
+            ],
+        }
+        out = candidates.enqueue(env.bench.findings, [candidate], "test")
+        assert out["ok"] and out["ids"], out
+        exported = env.bench.evidence_export("acme", "[]", out["ids"][0])
+        assert exported["ok"], exported
+        assert owner.id in exported["capture_ids"] and attacker.id in exported["capture_ids"]
+        # The owner capture is replayed as a step the same_as condition can resolve against.
+        assert owner.id in exported["files"]["poc.py"]
 
     def test_not_vulnerable_when_bob_is_refused(self, env) -> None:
         env.shop.broken = False

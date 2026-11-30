@@ -68,6 +68,7 @@ SEARCH = f"{BASE}/search"
 STOCK = f"{BASE}/stock"
 HELLO = f"{BASE}/hello"
 GRAPHQL = f"{BASE}/graphql"
+PAGE = f"{BASE}/page"
 
 ALICE = {"Authorization": "Bearer alice"}
 BOB = {"Authorization": "Bearer bob"}
@@ -652,6 +653,33 @@ def _ssrf(env: Env) -> Case:
     )
 
 
+def _rfi(env: Env) -> Case:
+    state = {"includes": True}
+    canary = Canary(base_url="http://canary.test")
+
+    def page(request: SimpleNamespace) -> tuple:
+        value = request.query.get("file", "")
+        if state["includes"] and value.startswith("http://canary.test/c/"):
+            token = value.split("/c/", 1)[1].split("?")[0]
+            canary.record(token, remote="203.0.113.9", method="GET", path="/", user_agent="x")
+            return 200, f"<html><main>{canary.body_for(token)}</main></html>", "text/html"
+        return 200, f"<html><main>showing {html.escape(value)}</main></html>", "text/html"
+
+    env.site.routes["/page"] = page
+    return Case(
+        "rfi",
+        {"url": f"{PAGE}?file=home.txt", "parameter": "file", "wait_seconds": 0},
+        f"{PAGE}?file=home.txt",
+        lambda: state.update(includes=False),
+        lambda e, r: [
+            A(e.note(r, "remote file URL (plain)"), body_contains=[r["details"]["marker"]])
+        ],
+        parameter="file",
+        canary=canary,
+        cwe="CWE-98",
+    )
+
+
 def _shop(env: Env) -> dict:
     """Two endpoints over one SQLite database, built by concatenation until ``bound``."""
     state = {"bound": False}
@@ -794,6 +822,7 @@ CASES: dict[str, Callable[[Env], Case]] = {
     "sqli_error": _sqli_error,
     "xss_reflected": _xss,
     "graphql_checks": _graphql,
+    "rfi": _rfi,
 }
 
 

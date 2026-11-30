@@ -1072,6 +1072,13 @@ def _idor_recipe(base: str) -> dict:
     return recipes.validate(raw).data
 
 
+def _poc_data(source: str) -> dict:
+    """The ``POC`` dict a generated script carries (its steps and verdict)."""
+    namespace: dict = {}
+    exec(compile(source, "poc.py", "exec"), namespace)  # noqa: S102
+    return namespace["POC"]
+
+
 def _run_poc(source: str, cwd: Path) -> subprocess.CompletedProcess:
     """Run a generated poc.py with the two identities' sessions in the environment."""
     script = cwd / "poc.py"
@@ -1136,3 +1143,36 @@ class TestPoc:
             assert secret not in source, secret
         # The session is supplied again at run time, never baked in.
         assert "BUGGY_AUTH_" in source and "Authorization" not in source.split("POC: dict", 1)[1]
+
+    def test_a_browser_recipe_finding_is_inconclusive_not_vulnerable(self, tmp_path: Path) -> None:
+        # A browser_recipe carries "runs", not "steps", so to_poc_script falls back to the
+        # captures path with no assertions: nothing an HTTP replay can check. It must never
+        # print [VULNERABLE] on the strength of an empty condition set.
+        finding = {
+            "id": "F-dom-0001",
+            "title": "DOM XSS via location.hash",
+            "class": "xss",
+            "severity": "medium",
+        }
+        source = to_poc_script(finding, [], {"name": "dom-xss", "runs": [{"load": "page"}]})
+        result = _run_poc(source, tmp_path)
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert "[INCONCLUSIVE]" in result.stdout
+        assert "[VULNERABLE]" not in result.stdout
+
+    def test_two_assertions_on_one_capture_both_become_conditions(self, env) -> None:
+        gateway, _site, _roots = env
+        alice = _mixed_captures(gateway)["alice_echo"]
+        finding = {
+            "id": "F-grp-0001",
+            "engagement": "acme",
+            "title": "echo reflects the session token",
+            "class": "information_disclosure",
+            "assertions": [
+                {"capture_id": alice.id, "expect": {"status": [200]}},
+                {"capture_id": alice.id, "expect": {"body_contains": ["order 7"]}},
+            ],
+        }
+        conditions = _poc_data(to_poc_script(finding, [alice], None))["vulnerable_if"]
+        assert {"step": alice.id, "status": [200]} in conditions
+        assert {"step": alice.id, "body_contains": "order 7"} in conditions
