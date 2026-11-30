@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 from dataclasses import dataclass
 from datetime import datetime
@@ -1079,16 +1080,18 @@ def _poc_data(source: str) -> dict:
     return namespace["POC"]
 
 
-def _run_poc(source: str, cwd: Path) -> subprocess.CompletedProcess:
-    """Run a generated poc.py with the two identities' sessions in the environment."""
+def _run_poc(
+    source: str, cwd: Path, auth: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
+    """Run a generated poc.py with the given identities' sessions in the environment."""
     script = cwd / "poc.py"
     script.write_text(source, encoding="utf-8")
     environment = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+    environment.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
     environment.update(
-        NO_PROXY="127.0.0.1",
-        no_proxy="127.0.0.1",
-        BUGGY_AUTH_ALICE="Authorization: alice",
-        BUGGY_AUTH_BOB="Authorization: bob",
+        auth
+        if auth is not None
+        else {"BUGGY_AUTH_ALICE": "Authorization: alice", "BUGGY_AUTH_BOB": "Authorization: bob"}
     )
     return subprocess.run(  # noqa: S603
         [sys.executable, str(script)],
@@ -1176,3 +1179,326 @@ class TestPoc:
         conditions = _poc_data(to_poc_script(finding, [alice], None))["vulnerable_if"]
         assert {"step": alice.id, "status": [200]} in conditions
         assert {"step": alice.id, "body_contains": "order 7"} in conditions
+
+
+# ── poc.py: the #19 recipe features, executed for real ──────────────
+
+
+class _FeatureApp(BaseHTTPRequestHandler):
+    """One origin exercising the recipe features a poc.py must reproduce.
+
+    Per-test switches on ``server`` toggle each flaw: ``block_external`` for the
+    open redirect, ``patched`` for the cookie session, ``block_upload`` for the
+    upload, and ``lock_fixed`` for the coupon race.
+    """
+
+    def _reply(self, status: int, payload: dict[str, object]) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _path(self) -> str:
+        return urllib.parse.urlsplit(self.path).path
+
+    def _query(self, name: str) -> str:
+        pairs = urllib.parse.parse_qsl(
+            urllib.parse.urlsplit(self.path).query, keep_blank_values=True
+        )
+        return next((value for key, value in pairs if key == name), "")
+
+    def do_GET(self) -> None:
+        path = self._path()
+        if path == "/go":
+            target = self._query("next")
+            if self.server.block_external and target.startswith("http"):
+                self._reply(400, {"error": "external redirect blocked"})
+                return
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif path == "/session":
+            body = b"signed in"
+            self.send_response(200)
+            self.send_header("Set-Cookie", "sid=sid-value; Path=/")
+            self.send_header("Set-Cookie", "csrf=csrf-value; Path=/")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/guard":
+            cookies = self.headers.get("Cookie") or ""
+            if self.server.patched:
+                self._reply(403, {"error": "session revoked"})
+            elif "sid=sid-value" in cookies and "csrf=csrf-value" in cookies:
+                self._reply(200, {"access": "both-cookies-ok"})
+            else:
+                self._reply(403, {"error": "missing part of the session"})
+        elif path == "/me":
+            if (self.headers.get("Authorization") or "") == "token-user-a":
+                self._reply(200, {"user": "user-a"})
+            else:
+                self._reply(401, {"error": "login required"})
+        elif path == "/health":
+            self._reply(200, {"status": "ok"})
+        elif path == "/balance":
+            self._reply(200, {"redeemed": self.server.redeemed})
+        else:
+            self._reply(404, {"error": "no such route"})
+
+    def do_POST(self) -> None:
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        path = self._path()
+        if path == "/upload":
+            content_type = self.headers.get("Content-Type") or ""
+            has_file = b'filename="avatar.png"' in body and b"PNGDATA" in body
+            if "multipart/form-data" not in content_type or not has_file:
+                self._reply(400, {"error": "no multipart file"})
+            elif self.server.block_upload:
+                self._reply(400, {"error": "uploads disabled"})
+            else:
+                self._reply(200, {"result": "stored avatar.png"})
+        elif path == "/redeem":
+            if self.server.lock_fixed:
+                with self.server.race_lock:
+                    if self.server.uses_left > 0:
+                        self.server.uses_left -= 1
+                        self.server.redeemed += 1
+            elif self.server.uses_left > 0:
+                time.sleep(0.1)  # widen the check-then-act window the race exploits
+                self.server.redeemed += 1
+                self.server.uses_left -= 1
+            self._reply(200, {"ok": True})
+        else:
+            self._reply(404, {"error": "no such route"})
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def feature_api():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FeatureApp)
+    server.block_external = False
+    server.patched = False
+    server.block_upload = False
+    server.lock_fixed = False
+    server.uses_left = 1
+    server.redeemed = 0
+    server.race_lock = threading.Lock()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server, f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+def _feature_finding(base: str, vuln_class: str, title: str) -> dict:
+    return {
+        "id": "F-feat-0001",
+        "title": title,
+        "class": vuln_class,
+        "severity": "high",
+        "endpoint": base,
+    }
+
+
+def _validated(raw: dict) -> dict:
+    return recipes.validate(raw).data
+
+
+class TestPocFeatures:
+    def test_open_redirect_reads_the_302_instead_of_following_it(
+        self, feature_api, tmp_path: Path
+    ) -> None:
+        server, base = feature_api
+        raw = {
+            "name": "open-redirect",
+            "class": "open_redirect",
+            "title": "The redirect target is attacker-controlled",
+            "endpoint": base + "/go",
+            "remediation": "Allow only same-site redirect targets from a server-side allow-list.",
+            "steps": [
+                {"id": "safe", "method": "GET", "url": base + "/go?next=/dashboard"},
+                {"id": "evil", "method": "GET", "url": base + "/go?next=https://evil.example/"},
+            ],
+            "verdict": {
+                "vulnerable_if": [{"step": "evil", "status": 302}],
+                "control": [{"step": "safe", "status": 302}],
+            },
+        }
+        source = to_poc_script(
+            _feature_finding(base, "open_redirect", "open redirect"), [], _validated(raw)
+        )
+
+        vulnerable = _run_poc(source, tmp_path, auth={})
+        assert vulnerable.returncode == 0, vulnerable.stdout + vulnerable.stderr
+        assert "[VULNERABLE]" in vulnerable.stdout
+
+        server.block_external = True
+        fixed = _run_poc(source, tmp_path, auth={})
+        assert fixed.returncode == 1, fixed.stdout + fixed.stderr
+        assert "[FIXED]" in fixed.stdout
+
+    def test_a_two_cookie_keep_cookies_session_is_carried_across_steps(
+        self, feature_api, tmp_path: Path
+    ) -> None:
+        server, base = feature_api
+        raw = {
+            "name": "cookie-session",
+            "class": "access_control",
+            "title": "An anonymous session is honoured across steps",
+            "endpoint": base + "/guard",
+            "remediation": "Tie each session cookie to the account and verify both on every read.",
+            "keep_cookies": True,
+            "steps": [
+                {
+                    "id": "login",
+                    "method": "GET",
+                    "url": base + "/session",
+                    "expect": {"status": [200]},
+                },
+                {"id": "guard", "method": "GET", "url": base + "/guard"},
+            ],
+            "verdict": {
+                "vulnerable_if": [
+                    {"step": "guard", "status": 200},
+                    {"step": "guard", "body_contains": "both-cookies-ok"},
+                ],
+                "control": [{"step": "login", "status": 200}],
+            },
+        }
+        source = to_poc_script(
+            _feature_finding(base, "access_control", "cookie session"), [], _validated(raw)
+        )
+
+        vulnerable = _run_poc(source, tmp_path, auth={})
+        assert vulnerable.returncode == 0, vulnerable.stdout + vulnerable.stderr
+        assert "[VULNERABLE]" in vulnerable.stdout
+
+        server.patched = True
+        fixed = _run_poc(source, tmp_path, auth={})
+        assert fixed.returncode == 1, fixed.stdout + fixed.stderr
+        assert "[FIXED]" in fixed.stdout
+
+    def test_an_identity_with_punctuation_reads_its_shell_safe_env_var(
+        self, feature_api, tmp_path: Path
+    ) -> None:
+        _server, base = feature_api
+        raw = {
+            "name": "needs-auth",
+            "class": "access_control",
+            "title": "The endpoint answers an authenticated identity",
+            "endpoint": base + "/me",
+            "remediation": "Require a valid session before returning the resource.",
+            "steps": [
+                {"id": "authed", "method": "GET", "url": base + "/me", "identity": "user-a@x.io"},
+                {"id": "anon", "method": "GET", "url": base + "/me", "identity": ""},
+            ],
+            "verdict": {
+                "vulnerable_if": [{"step": "authed", "status": 200}],
+                "control": [{"step": "anon", "status": [401, 403]}],
+            },
+        }
+        source = to_poc_script(
+            _feature_finding(base, "access_control", "needs auth"), [], _validated(raw)
+        )
+        assert "user-a@x.io" in source  # the identity, verbatim, drives the env var name
+
+        vulnerable = _run_poc(
+            source, tmp_path, auth={"BUGGY_AUTH_USER_A_X_IO": "Authorization: token-user-a"}
+        )
+        assert vulnerable.returncode == 0, vulnerable.stdout + vulnerable.stderr
+        assert "[VULNERABLE]" in vulnerable.stdout
+
+        # Without that exact variable name the authenticated step gets no session.
+        unset = _run_poc(source, tmp_path, auth={})
+        assert unset.returncode == 1 and "[FIXED]" in unset.stdout
+
+    def test_a_multipart_upload_poc_builds_the_file_the_target_stores(
+        self, feature_api, tmp_path: Path
+    ) -> None:
+        server, base = feature_api
+        raw = {
+            "name": "unrestricted-upload",
+            "class": "file_handling",
+            "title": "An arbitrary file can be uploaded",
+            "endpoint": base + "/upload",
+            "remediation": "Restrict uploads to an allow-list of types and store them off the web root.",
+            "steps": [
+                {
+                    "id": "health",
+                    "method": "GET",
+                    "url": base + "/health",
+                    "expect": {"status": [200]},
+                },
+                {
+                    "id": "upload",
+                    "method": "POST",
+                    "url": base + "/upload",
+                    "files": {
+                        "avatar": {
+                            "filename": "avatar.png",
+                            "content_type": "image/png",
+                            "content": "PNGDATA",
+                        }
+                    },
+                },
+            ],
+            "verdict": {
+                "vulnerable_if": [
+                    {"step": "upload", "status": 200},
+                    {"step": "upload", "body_contains": "stored avatar.png"},
+                ],
+                "control": [{"step": "health", "status": 200}],
+            },
+        }
+        source = to_poc_script(
+            _feature_finding(base, "file_handling", "upload"), [], _validated(raw)
+        )
+
+        vulnerable = _run_poc(source, tmp_path, auth={})
+        assert vulnerable.returncode == 0, vulnerable.stdout + vulnerable.stderr
+        assert "[VULNERABLE]" in vulnerable.stdout
+
+        server.block_upload = True
+        fixed = _run_poc(source, tmp_path, auth={})
+        assert fixed.returncode == 1, fixed.stdout + fixed.stderr
+        assert "[FIXED]" in fixed.stdout
+
+    def test_a_parallel_race_poc_redeems_a_single_use_coupon_more_than_once(
+        self, feature_api, tmp_path: Path
+    ) -> None:
+        server, base = feature_api
+        raw = {
+            "name": "coupon-race",
+            "class": "business_logic",
+            "title": "A single-use coupon can be redeemed more than once",
+            "endpoint": base + "/redeem",
+            "remediation": "Redeem the coupon under a lock or a conditional update so only one wins.",
+            "steps": [
+                {"id": "redeem", "method": "POST", "url": base + "/redeem", "parallel": 4},
+                {"id": "balance", "method": "GET", "url": base + "/balance"},
+            ],
+            "verdict": {
+                "vulnerable_if": [{"step": "balance", "json": "redeemed", "gt": 1}],
+                "control": [{"step": "balance", "status": 200}],
+            },
+        }
+        source = to_poc_script(
+            _feature_finding(base, "business_logic", "coupon race"), [], _validated(raw)
+        )
+
+        vulnerable = _run_poc(source, tmp_path, auth={})
+        assert vulnerable.returncode == 0, vulnerable.stdout + vulnerable.stderr
+        assert "[VULNERABLE]" in vulnerable.stdout
+
+        server.uses_left = 1
+        server.redeemed = 0
+        server.lock_fixed = True
+        fixed = _run_poc(source, tmp_path, auth={})
+        assert fixed.returncode == 1, fixed.stdout + fixed.stderr
+        assert "[FIXED]" in fixed.stdout

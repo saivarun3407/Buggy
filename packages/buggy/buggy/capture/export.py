@@ -369,7 +369,18 @@ def to_curl(capture: Capture, *, redact: bool = True) -> str:
 _POC_TEMPLATE = Path(__file__).with_name("poc_template.py")
 _POC_MARKER = "POC: dict[str, Any] = {}"
 _POC_SUMMARY_FIELDS = ("id", "title", "class", "severity", "endpoint", "method")
-_POC_STEP_FIELDS = ("id", "method", "url", "headers", "body", "identity", "extract", "expect")
+_POC_STEP_FIELDS = (
+    "id",
+    "method",
+    "url",
+    "headers",
+    "body",
+    "identity",
+    "extract",
+    "expect",
+    "files",
+    "parallel",
+)
 
 
 def _poc_summary(finding: dict[str, Any]) -> dict[str, str]:
@@ -393,6 +404,7 @@ def _poc_from_recipe(finding: dict[str, Any], recipe: dict[str, Any]) -> dict[st
         "steps": steps,
         "vulnerable_if": [c for c in verdict.get("vulnerable_if") or [] if isinstance(c, dict)],
         "control": [c for c in verdict.get("control") or [] if isinstance(c, dict)],
+        "keep_cookies": bool(recipe.get("keep_cookies")),
     }
 
 
@@ -479,7 +491,15 @@ def to_poc_script(
     source = _POC_TEMPLATE.read_text(encoding="utf-8")
     if _POC_MARKER not in source:
         raise ValueError("poc_template.py no longer carries its POC marker line")
-    injected = "POC: dict[str, Any] = " + json.dumps(data, indent=4, sort_keys=True)
+    # Parse the data as JSON at run time rather than embed it as a Python literal: a
+    # recipe condition may hold a JSON true/false/null (and keep_cookies is a bool),
+    # none of which is valid Python. json.dumps never emits three quotes in a row, so
+    # the raw-string delimiter cannot be closed early by the data.
+    injected = (
+        'POC: dict[str, Any] = json.loads(r"""\n'
+        + json.dumps(data, indent=4, sort_keys=True)
+        + '\n""")'
+    )
     return source.replace(_POC_MARKER, injected, 1)
 
 

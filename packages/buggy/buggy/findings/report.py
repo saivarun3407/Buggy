@@ -66,7 +66,8 @@ _STEP_BODY_CHARS = 64 * 1024
 _POC_NOTE = (
     "A standalone poc.py in this finding's evidence bundle re-runs these steps, "
     "re-extracts the dynamic values and prints [VULNERABLE] or [FIXED] (exit 0 or 1). "
-    "It reads each identity's session from BUGGY_AUTH_<IDENTITY> and needs only Python 3."
+    "It reads each identity's session from BUGGY_AUTH_<IDENTITY> (the name upper-cased, "
+    "each run of non-alphanumeric characters replaced by _) and needs only Python 3."
 )
 
 #: Status of a finding the verifier re-proved but the grader held or discarded:

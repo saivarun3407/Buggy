@@ -13,25 +13,37 @@ condition at all (a browser-only or out-of-band proof) is ``[INCONCLUSIVE]`` too
 there is nothing an HTTP replay can check, so it never prints ``[VULNERABLE]``.
 
 Credentials are never baked in. For each identity the steps use, set
-``BUGGY_AUTH_<IDENTITY>`` (upper case) to the header line(s) that authenticate
-it, one ``Name: value`` per line, e.g. ``BUGGY_AUTH_ALICE='Cookie: session=...'``.
+``BUGGY_AUTH_<IDENTITY>`` to the header line(s) that authenticate it, one
+``Name: value`` per line, e.g. ``BUGGY_AUTH_ALICE='Cookie: session=...'``.
+``<IDENTITY>`` is the identity upper-cased with every run of characters outside
+``A-Z0-9`` turned into ``_``, so ``user-a@x.io`` is ``BUGGY_AUTH_USER_A_X_IO``.
+
+Redirects are not followed (an open-redirect check reads the 3xx itself), an
+anonymous ``keep_cookies`` run carries the cookies the target set it, and a step
+may upload files (``multipart/form-data``) or fire several copies at once (a
+race). Standard library only: a triager runs it with nothing but Python 3.
 """
 
 from __future__ import annotations
 
 import base64
 import difflib
+import email.message
 import json
 import os
 import re
 import secrets
 import string
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from http.cookiejar import CookieJar, DefaultCookiePolicy
+from types import SimpleNamespace
 from typing import Any
 
 # export.to_poc_script replaces the next line with the finding's data.
@@ -51,6 +63,18 @@ _SCAN = 256 * 1024
 _SAME_AS_MIN = 0.95
 _DIFFERS_BELOW = 0.80
 _TIMEOUT = 30
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Do not follow 3xx, so the PoC sees the redirect the gateway recorded."""
+
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+# A 3xx comes back as that response (an open-redirect check reads its Location),
+# the way CaptureGateway's own opener records it rather than chasing the redirect.
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def builtins() -> dict[str, str]:
@@ -226,38 +250,105 @@ def expect_failure(
     return ""
 
 
+def env_name(identity: str) -> str:
+    """The ``BUGGY_AUTH_<IDENTITY>`` variable for an identity, as a shell can name it.
+
+    An identity may hold characters a POSIX env var name cannot (``user-a``,
+    ``alice@example.com``); each run of them becomes ``_`` so the name the script
+    reads is the one export and the report tell the triager to set.
+    """
+    return "BUGGY_AUTH_" + re.sub(r"[^A-Z0-9]+", "_", identity.upper())
+
+
 def auth_headers(identity: str) -> list[tuple[str, str]]:
-    """The ``Name: value`` header lines in ``BUGGY_AUTH_<IDENTITY>``; empty when unset."""
+    """The ``Name: value`` header lines in :func:`env_name`; empty when unset."""
     if not identity:
         return []
     out: list[tuple[str, str]] = []
-    for line in os.environ.get("BUGGY_AUTH_" + identity.upper(), "").splitlines():
+    for line in os.environ.get(env_name(identity), "").splitlines():
         name, sep, value = line.partition(":")
         if sep and name.strip():
             out.append((name.strip(), value.strip()))
     return out
 
 
-def send(step: dict[str, Any], variables: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+def _multipart(
+    fields: dict[str, Any], files: dict[str, Any], variables: dict[str, str]
+) -> tuple[bytes, str]:
+    """An RFC 7578 body of the form ``fields`` then ``files``, and its boundary.
+
+    The recipe check refused any name that would break a part header, and the
+    128-bit boundary cannot occur in the content by chance.
+    """
+    boundary = "buggy-" + secrets.token_hex(16)
+    parts = [
+        (f'name="{render(str(name), variables)}"', render(str(value), variables))
+        for name, value in fields.items()
+    ]
+    for field, spec in files.items():
+        spec = spec or {}
+        head = (
+            f'name="{render(str(field), variables)}"; '
+            f'filename="{render(str(spec.get("filename") or ""), variables)}"\r\n'
+            f"Content-Type: {spec.get('content_type') or 'application/octet-stream'}"
+        )
+        parts.append((head, render(str(spec.get("content") or ""), variables)))
+    body = b"".join(
+        f"--{boundary}\r\nContent-Disposition: form-data; {head}\r\n\r\n".encode()
+        + content.encode()
+        + b"\r\n"
+        for head, content in parts
+    )
+    return body + f"--{boundary}--\r\n".encode(), boundary
+
+
+def _prepare(
+    step: dict[str, Any], variables: dict[str, str], jar: CookieJar | None
+) -> tuple[str, dict[str, str], bytes | None]:
+    """The step's url, headers and body, with jar cookies and any multipart filled in."""
     url = render(step["url"], variables)
     headers = {
         name: render(value, variables) for name, value in (step.get("headers") or {}).items()
     }
+    if (
+        jar is not None
+        and not step.get("identity")
+        and not any(n.lower() == "cookie" for n in headers)
+    ):
+        carrier = urllib.request.Request(url)
+        jar.add_cookie_header(carrier)
+        if carrier.has_header("Cookie"):
+            headers["Cookie"] = str(carrier.get_header("Cookie"))
     raw_body = step.get("body")
     data: bytes | None = None
-    if isinstance(raw_body, str):
+    if step.get("files"):
+        data, boundary = _multipart(raw_body or {}, step["files"], variables)
+        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+    elif isinstance(raw_body, str):
         data = render(raw_body, variables).encode("utf-8")
     elif raw_body is not None:
         data = json.dumps(render_body(raw_body, variables)).encode("utf-8")
-        if not any(name.lower() == "content-type" for name in headers):
+        if not any(n.lower() == "content-type" for n in headers):
             headers["Content-Type"] = "application/json"
     for name, value in auth_headers(step.get("identity") or ""):
         headers[name] = value
-    request = urllib.request.Request(url, data=data, method=str(step["method"]).upper())
+    return url, headers, data
+
+
+def _dispatch(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: bytes | None,
+    release: threading.Barrier | None,
+) -> tuple[dict[str, Any] | None, str]:
+    request = urllib.request.Request(url, data=body, method=method.upper())
     for name, value in headers.items():
         request.add_header(name, value)
+    if release is not None:
+        release.wait()
     try:
-        with urllib.request.urlopen(request, timeout=_TIMEOUT) as response:  # noqa: S310
+        with _OPENER.open(request, timeout=_TIMEOUT) as response:  # noqa: S310
             return _response(response.status, response.headers, response.read()), ""
     except urllib.error.HTTPError as error:
         return _response(error.code, error.headers, error.read()), ""
@@ -265,31 +356,80 @@ def send(step: dict[str, Any], variables: dict[str, str]) -> tuple[dict[str, Any
         return None, str(error)
 
 
+def send(
+    step: dict[str, Any], variables: dict[str, str], jar: CookieJar | None = None
+) -> tuple[str, list[tuple[dict[str, Any] | None, str]]]:
+    """The step's url and its responses: one, or one per copy of a parallel step.
+
+    A parallel step holds every copy at a barrier and releases them together, so
+    they reach the target in the same window the recipe's race needed.
+    """
+    url, headers, body = _prepare(step, variables, jar)
+    method = str(step["method"])
+    copies = step.get("parallel") or 1
+    if copies <= 1:
+        return url, [_dispatch(method, url, headers, body, None)]
+    barrier = threading.Barrier(copies)
+    with ThreadPoolExecutor(max_workers=copies) as pool:
+        futures = [
+            pool.submit(_dispatch, method, url, headers, body, barrier) for _ in range(copies)
+        ]
+    return url, [future.result() for future in futures]
+
+
 def _response(status: int | None, headers: Any, body: bytes) -> dict[str, Any]:
-    return {
-        "status": status,
-        "headers": {name: value for name, value in headers.items()},
-        "body": body.decode("utf-8", "replace"),
-    }
+    # Repeated headers are merged the way CaptureGateway records them: Set-Cookie
+    # one per line (a cookie's Expires holds a comma), any other repeat joined with
+    # ", ". A plain dict comprehension would keep only the last of several cookies.
+    merged: dict[str, str] = {}
+    for name, value in headers.items():
+        existing = next((key for key in merged if key.lower() == name.lower()), None)
+        if existing is None:
+            merged[name] = value
+        else:
+            merged[existing] += ("\n" if name.lower() == "set-cookie" else ", ") + value
+    return {"status": status, "headers": merged, "body": body.decode("utf-8", "replace")}
+
+
+def _store_cookies(jar: CookieJar, url: str, response: dict[str, Any]) -> None:
+    """Add the response's Set-Cookie headers to the run's jar (expired ones leave it)."""
+    message = email.message.Message()
+    for name, value in response["headers"].items():
+        if name.lower() == "set-cookie":
+            for line in value.split("\n"):  # _response keeps one Set-Cookie per line
+                message["Set-Cookie"] = line
+    carrier = SimpleNamespace(info=lambda: message)
+    # extract_cookies documents "an object with info() returning a Message"; the stub says HTTPResponse.
+    jar.extract_cookies(carrier, urllib.request.Request(url))  # pyright: ignore[reportArgumentType]
 
 
 def main() -> int:
     finding = POC.get("finding") or {}
     print(f"PoC for {finding.get('id', '?')}: {finding.get('title', '')}")
     variables = builtins()
+    # RFC 6265 host-only cookies, as the recipe run keeps them: a cookie set
+    # without a Domain goes back only to the host that set it.
+    policy = DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain)
+    jar = CookieJar(policy) if POC.get("keep_cookies") else None
     responses: dict[str, dict[str, Any]] = {}
     for step in POC.get("steps") or []:
-        response, error = send(step, variables)
-        if response is None:
-            print(f"[INCONCLUSIVE] step {step['id']} could not be sent: {error}")
-            return 2
-        responses[step["id"]] = response
-        why = expect_failure(step.get("expect") or {}, response, variables)
-        if why:
-            print(f"[INCONCLUSIVE] step {step['id']} did not behave as expected: {why}")
-            return 2
+        url, results = send(step, variables, jar)
+        captures: list[dict[str, Any]] = []
+        for response, error in results:
+            if response is None:
+                print(f"[INCONCLUSIVE] step {step['id']} could not be sent: {error}")
+                return 2
+            why = expect_failure(step.get("expect") or {}, response, variables)
+            if why:
+                print(f"[INCONCLUSIVE] step {step['id']} did not behave as expected: {why}")
+                return 2
+            captures.append(response)
+        responses[step["id"]] = captures[0]
+        if jar is not None and not step.get("identity"):
+            for response in captures:
+                _store_cookies(jar, url, response)
         for name, rule in (step.get("extract") or {}).items():
-            value = extract(rule, response)
+            value = extract(rule, captures[0])
             if value is None:
                 print(
                     f"[INCONCLUSIVE] step {step['id']}: could not extract {name} ({rule['from']})"
