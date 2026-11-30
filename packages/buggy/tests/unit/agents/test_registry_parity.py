@@ -11,7 +11,9 @@ tests catch that drift.
 
 from __future__ import annotations
 
+import importlib
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -22,7 +24,6 @@ from buggy.graph_registry import BUILTIN_GRAPHS, STANDARD_GRAPHS
 from buggy.middleware.skillogy import _PHASE_FOR_ROLE
 from buggy.skillogy.builder.seeds import load_asset_types
 from buggy_core.contracts.slots import SLOTS_PER_ROLE
-from buggy_core.plugin_loader import _discover_subagent_specs
 from buggy_core.types.llm import AGENT_TIERS
 
 
@@ -34,17 +35,26 @@ def _find_repo_file(name: str) -> Path:
     raise FileNotFoundError(name)
 
 
-def _registered_subagent_names() -> list[str]:
-    """Names of subagents the orchestrator can actually dispatch.
+def _declared_subagents() -> dict[str, str]:
+    """``buggy.subagents`` entry points as declared in ``pyproject.toml``.
 
-    Mirrors runtime discovery (``_discover_subagent_specs``, which backs
-    ``load_subagents_for_parent``): an entry point whose module was deleted
-    fails to load and is skipped, so it is never a dispatchable subagent.
-    Reading raw ``entry_points`` metadata instead counts stale registrations
-    left in an editable install's ``entry_points.txt`` after a role was
-    removed from source, drift the orchestrator itself never sees.
+    Read from source, not ``importlib.metadata``: an editable install keeps
+    the ``entry_points.txt`` from its last ``pip install``, so roles deleted
+    since then would still be listed there.
     """
-    return sorted(spec.name for spec in _discover_subagent_specs())
+    pyproject = Path(buggy.__file__).resolve().parents[1] / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    return data["project"]["entry-points"]["buggy.subagents"]
+
+
+def _registered_subagent_names() -> list[str]:
+    return sorted(_declared_subagents())
+
+
+def test_every_declared_subagent_entry_point_loads():
+    for name, target in _declared_subagents().items():
+        module_name, attr = target.split(":")
+        assert hasattr(importlib.import_module(module_name), attr), name
 
 
 def test_every_registered_subagent_has_a_graph():
