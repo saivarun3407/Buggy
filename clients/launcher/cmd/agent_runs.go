@@ -340,6 +340,24 @@ func disproverNote(f huntFlags, claude bool) string {
 	return "Disprover pass skipped: it runs with Claude Code as the agent (`--agent claude-code`); Buggy's own agents' findings were graded without it."
 }
 
+// builtinDisproverStage runs the disprover after the built-in agent stage and
+// re-finalizes, so a hunt whose agents are Buggy's own (a model key is
+// configured) gets the same challenge gate as the Claude Code path (#12,
+// Option B). The disprover reads the findings the built-in specialists already
+// submitted to capture-mcp; its verdicts are applied when the report is rebuilt.
+// The built-in run itself has produced the findings, so this stage runs only
+// the skeptic session and the finalize, not the agent attempts.
+func builtinDisproverStage(c *compose.Compose, slug string, opts agentStageOptions) error {
+	session, err := newID(8)
+	if err != nil {
+		session = fmt.Sprint(time.Now().UnixNano())
+	}
+	records := recordsDirFor(opts.AuditDir, slug)
+	st, statusErr := bridgeStatusFn(c, slug, session, records, nil)
+	disprover := runDisprover(c, slug, session, records, st, statusErr)
+	return finalizeHuntFn(c, slug, agentBuiltin, opts.FailOn, opts.FailOnIssues, disprover)
+}
+
 // runDisprover runs the skeptic session when agent-made findings were verified.
 func runDisprover(c *compose.Compose, slug, session, records string, st stageStatus, statusErr error) string {
 	switch {

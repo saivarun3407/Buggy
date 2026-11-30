@@ -254,15 +254,15 @@ func TestClaudeAgentStage_FinalizesEvenWhenClaudeFails(t *testing.T) {
 		webs = append(webs, run.Web)
 		return claudeResult{}, errors.New("exit status 1")
 	}
-	finalizeHuntFn = func(_ *compose.Compose, slug, failOn string, issues bool, disprover string) error {
-		finalized = append(finalized, slug+"|"+failOn+"|"+disprover)
+	finalizeHuntFn = func(_ *compose.Compose, slug, runner, failOn string, issues bool, disprover string) error {
+		finalized = append(finalized, slug+"|"+runner+"|"+failOn+"|"+disprover)
 		return nil
 	}
 	if err := claudeAgentStage(huntCompose(false), "acme", agentStageOptions{FailOn: "high", Web: true, Attempts: 3}); err != nil {
 		t.Fatalf("a Claude Code failure must not fail the run by itself: %v", err)
 	}
 	// A failed session is not retried: a sign-in problem would fail every attempt.
-	if !slices.Equal(ran, []string{"acme"}) || !slices.Equal(finalized, []string{"acme|high|nothing"}) {
+	if !slices.Equal(ran, []string{"acme"}) || !slices.Equal(finalized, []string{"acme|claude-code|high|nothing"}) {
 		t.Errorf("ran %v, finalized %v", ran, finalized)
 	}
 	if err := claudeAgentStage(huntCompose(false), "acme", agentStageOptions{Attempts: 3}); err != nil {

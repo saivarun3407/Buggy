@@ -400,9 +400,10 @@ func runClaude(c *compose.Compose, slug string, run claudeRun, recordsDir string
 
 // finalizeHunt rebuilds the result and the reports from the findings store
 // after the agent stage, and returns the operator command's error (its exit
-// code is the hunt's verdict).
-func finalizeHunt(c *compose.Compose, slug, failOn string, failOnIssues bool, disprover string) error {
-	cliArgs := []string{"buggy-cli", "hunt", "--resume", slug, "--finalize", "--agent-runner", agentRunner, "--yes"}
+// code is the hunt's verdict). runner names the agent that ran (claude-code or
+// builtin) so the result records it.
+func finalizeHunt(c *compose.Compose, slug, runner, failOn string, failOnIssues bool, disprover string) error {
+	cliArgs := []string{"buggy-cli", "hunt", "--resume", slug, "--finalize", "--agent-runner", runner, "--yes"}
 	if disprover != "" {
 		cliArgs = append(cliArgs, "--disprover", disprover)
 	}
@@ -439,7 +440,7 @@ func claudeAgentStage(c *compose.Compose, slug string, opts agentStageOptions) e
 	}
 	ui.Info("Agent stage: Claude Code on this machine, with your Claude sign-in (no model key). " + reach)
 	disprover := runAgentSessions(c, slug, opts)
-	return finalizeHuntFn(c, slug, opts.FailOn, opts.FailOnIssues, disprover)
+	return finalizeHuntFn(c, slug, agentRunner, opts.FailOn, opts.FailOnIssues, disprover)
 }
 
 func controlDir(env map[string]string) string {

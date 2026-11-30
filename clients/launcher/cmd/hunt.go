@@ -180,6 +180,15 @@ func (f huntFlags) skipsModelAuth() bool {
 	return f.lite || f.claudeCode
 }
 
+// builtinWantsDisprover reports whether a hunt whose agents are Buggy's own
+// (not Claude Code) runs the disprover after the agent stage (#12, Option B).
+// The skeptic session needs the `claude` command; without it the cross-model
+// disprover (#23) is the path and disproverNote says the pass was skipped.
+// claudeCode is already decided when this is read.
+func builtinWantsDisprover(f huntFlags) bool {
+	return !f.claudeCode && !f.noAgent && !f.lite && !f.planOnly && claudeAvailable()
+}
+
 // huntCompose returns the stack a hunt runs on: the lite file of the Buggy
 // home with --lite, the full stack otherwise.
 func huntCompose(lite bool) *compose.Compose {
@@ -343,18 +352,21 @@ func runHunt(cmd *cobra.Command, args []string) error {
 	// stack) and is the only container with the control root mounted
 	// read-write: `buggy-cli hunt` writes the enforced scope there, which the
 	// other services can only read.
+	builtinDisprover := builtinWantsDisprover(flags)
 	var operatorEnv map[string]string
 	pointer := ""
-	if flags.claudeCode {
+	if flags.claudeCode || builtinDisprover {
 		// The engagement name is derived inside the operator's hunt; it writes
-		// it to this one-time file so the agent stage knows which one to run.
+		// it to this one-time file so the agent and disprover stages know which
+		// one to run.
 		if pointer, err = newHuntPointer(); err != nil {
 			return err
 		}
 		operatorEnv = map[string]string{pointerEnvKey: pointer}
 	}
 	runErr := c.RunInteractive([]string{compose.Profiles.Operator}, "operator", operatorEnv, cliArgs...)
-	if flags.claudeCode {
+	switch {
+	case flags.claudeCode:
 		slug := readHuntPointer(controlDir(env), pointer)
 		code, _, known := huntVerdict(runErr)
 		// Recon finished (exit 0, or 10 when the gate already trips): the agent
@@ -365,8 +377,21 @@ func runHunt(cmd *cobra.Command, args []string) error {
 				Attempts: flags.attempts, AuditDir: auditDir(env),
 			})
 		}
-	} else if note := disproverNote(flags, claudeAvailable()); note != "" {
-		ui.DimText(note)
+	case builtinDisprover:
+		slug := readHuntPointer(controlDir(env), pointer)
+		code, _, known := huntVerdict(runErr)
+		// Buggy's own agents ran inside the operator's hunt; after it, the
+		// disprover challenges their findings and the re-finalize gives the
+		// run's verdict (#12, Option B).
+		if slug != "" && (runErr == nil || (known && code == huntExitGate)) {
+			runErr = builtinDisproverStage(c, slug, agentStageOptions{
+				FailOn: flags.failOn, FailOnIssues: flags.failOnIssues, AuditDir: auditDir(env),
+			})
+		}
+	default:
+		if note := disproverNote(flags, claudeAvailable()); note != "" {
+			ui.DimText(note)
+		}
 	}
 	if runErr != nil {
 		code, message, ok := huntVerdict(runErr)

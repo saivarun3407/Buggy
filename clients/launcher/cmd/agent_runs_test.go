@@ -42,7 +42,7 @@ func fakeStage(t *testing.T, statuses []stageStatus) *stageRecorder {
 		rec.runs = append(rec.runs, run)
 		return claudeResult{}, nil
 	}
-	finalizeHuntFn = func(*compose.Compose, string, string, bool, string) error { return nil }
+	finalizeHuntFn = func(*compose.Compose, string, string, string, bool, string) error { return nil }
 	return rec
 }
 
@@ -328,5 +328,86 @@ func TestParseStatus(t *testing.T) {
 	}
 	if _, err := parseStatus([]byte("Traceback ...")); err == nil {
 		t.Error("a crash was read as a status")
+	}
+}
+
+func TestBuiltinWantsDisprover(t *testing.T) {
+	prev := claudeLookPath
+	t.Cleanup(func() { claudeLookPath = prev })
+	withClaude := func(ok bool) {
+		claudeLookPath = func(string) (string, error) {
+			if ok {
+				return "/usr/bin/claude", nil
+			}
+			return "", errors.New("not found")
+		}
+	}
+
+	withClaude(true)
+	if !builtinWantsDisprover(huntFlags{}) {
+		t.Error("a keyed built-in hunt with claude installed should run the disprover")
+	}
+	if builtinWantsDisprover(huntFlags{claudeCode: true}) {
+		t.Error("the Claude Code path runs its own disprover, not the built-in one")
+	}
+	for _, f := range []huntFlags{{noAgent: true}, {lite: true}, {planOnly: true}} {
+		if builtinWantsDisprover(f) {
+			t.Errorf("no agent stage means no disprover: %+v", f)
+		}
+	}
+	withClaude(false)
+	if builtinWantsDisprover(huntFlags{}) {
+		t.Error("without the claude command the built-in disprover is skipped (cross-model is #23)")
+	}
+}
+
+// fakeBuiltinStage captures what builtinDisproverStage dispatched.
+func fakeBuiltinStage(t *testing.T, st stageStatus) (*[]claudeRun, *[]string) {
+	t.Helper()
+	prevRun, prevFinal, prevStatus := runClaudeFn, finalizeHuntFn, bridgeStatusFn
+	t.Cleanup(func() { runClaudeFn, finalizeHuntFn, bridgeStatusFn = prevRun, prevFinal, prevStatus })
+	runs := &[]claudeRun{}
+	finalized := &[]string{}
+	bridgeStatusFn = func(*compose.Compose, string, string, string, []byte) (stageStatus, error) {
+		return st, nil
+	}
+	runClaudeFn = func(_ *compose.Compose, _ string, run claudeRun, _ string) (claudeResult, error) {
+		*runs = append(*runs, run)
+		return claudeResult{}, nil
+	}
+	finalizeHuntFn = func(_ *compose.Compose, slug, runner, _ string, _ bool, disprover string) error {
+		*finalized = append(*finalized, slug+"|"+runner+"|"+disprover)
+		return nil
+	}
+	return runs, finalized
+}
+
+func TestBuiltinDisproverStage_ChallengesFindingsThenFinalizesAsBuiltin(t *testing.T) {
+	stackHome(t)
+	runs, finalized := fakeBuiltinStage(t, stageStatus{ToChallenge: 2})
+	if err := builtinDisproverStage(huntCompose(false), "acme",
+		agentStageOptions{FailOn: "high", AuditDir: t.TempDir()}); err != nil {
+		t.Fatalf("builtinDisproverStage: %v", err)
+	}
+	if len(*runs) != 1 || (*runs)[0].Role != roleSkeptic {
+		t.Fatalf("want one skeptic session, got %+v", *runs)
+	}
+	if !slices.Equal(*finalized, []string{"acme|builtin|ran"}) {
+		t.Errorf("finalized = %v, want the builtin runner and a disprover that ran", *finalized)
+	}
+}
+
+func TestBuiltinDisproverStage_NoFindingSkipsSkepticStillFinalizes(t *testing.T) {
+	stackHome(t)
+	runs, finalized := fakeBuiltinStage(t, stageStatus{ToChallenge: 0})
+	if err := builtinDisproverStage(huntCompose(false), "acme",
+		agentStageOptions{AuditDir: t.TempDir()}); err != nil {
+		t.Fatalf("builtinDisproverStage: %v", err)
+	}
+	if len(*runs) != 0 {
+		t.Errorf("no finding to challenge: the skeptic must not run, got %+v", *runs)
+	}
+	if !slices.Equal(*finalized, []string{"acme|builtin|nothing"}) {
+		t.Errorf("finalized = %v, want the builtin runner and disprover nothing", *finalized)
 	}
 }
