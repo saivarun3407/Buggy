@@ -42,9 +42,9 @@ from buggy.coordination import Board
 from buggy.coordination.board import BoardError
 from buggy.findings import candidates, chains, report, skill_map, verifier
 from buggy.findings.model import Finding, Status
-from buggy.findings.ruled_out import review_days_from_env
+from buggy.findings.ruled_out import DAY, MAX_REVIEW_DAYS, brief, review_days_from_env
 from buggy.findings.service import FindingService, read_overrides
-from buggy.findings.store import FindingStore
+from buggy.findings.store import STATE_CLOSED, STATE_OPEN, STATE_REOPENED, FindingStore
 from buggy.memory import DB_FILENAME as LESSONS_DB
 from buggy.memory import LessonStore, scope_hosts_from_document
 from buggy.program.record import load_program
@@ -61,6 +61,9 @@ REPORT_FORMATS = ("markdown", "html", "json")
 #: Bundle files an agent may read back. The ledger excerpt is audit-root data
 #: and is written for the operator only.
 AGENT_BUNDLE_FILES = ("reproduce.sh", "captures.json", "MANIFEST.json")
+#: Extend / close / reopen are the operator's review calls, recorded as theirs
+#: whichever client (``buggy-cli findings``) reaches this server.
+LEDGER_ACTOR = "operator"
 
 WORKBENCH_TOOL_NAMES = (
     "finding_submit",
@@ -73,6 +76,9 @@ WORKBENCH_TOOL_NAMES = (
     "leads_ruled_out",
     "findings_chains",
     "findings_due",
+    "ledger_extend",
+    "ledger_close",
+    "ledger_reopen",
     "report_build",
     "evidence_export",
     "identities_list",
@@ -669,6 +675,64 @@ class Workbench:
 
         return self._guard(run)
 
+    def ledger_extend(
+        self, engagement: str, entry_id: str, days: float = 0.0, note: str = ""
+    ) -> dict[str, Any]:
+        """Give one ruled-out / held entry a new review date (the operator's extend)."""
+
+        def run() -> dict[str, Any]:
+            span = float(days) if days and days > 0 else self.findings.ledger.review_days
+            if span > MAX_REVIEW_DAYS:
+                raise _refuse("BAD_ARGUMENT", f"days must be between 0 and {MAX_REVIEW_DAYS:g}")
+            return self._ledger_change(
+                engagement,
+                entry_id,
+                state=STATE_OPEN,
+                review_at=self.findings.ledger.now() + span * DAY,
+                note=note or f"extended by {span:g} days",
+            )
+
+        return self._guard(run)
+
+    def ledger_close(self, engagement: str, entry_id: str, note: str = "") -> dict[str, Any]:
+        """Keep one entry's decision for good: no more review (the operator's close)."""
+
+        def run() -> dict[str, Any]:
+            if not note.strip():
+                raise _refuse("BAD_ARGUMENT", "close needs a note saying why the decision stands")
+            return self._ledger_change(
+                engagement, entry_id, state=STATE_CLOSED, review_at=None, note=note
+            )
+
+        return self._guard(run)
+
+    def ledger_reopen(self, engagement: str, entry_id: str, note: str = "") -> dict[str, Any]:
+        """Lift one entry: its lead goes back to the queue now (the operator's reopen)."""
+
+        def run() -> dict[str, Any]:
+            return self._ledger_change(
+                engagement,
+                entry_id,
+                state=STATE_REOPENED,
+                review_at=None,
+                note=note or "reopened by the operator",
+            )
+
+        return self._guard(run)
+
+    def _ledger_change(
+        self, engagement: str, entry_id: str, *, state: str, review_at: float | None, note: str
+    ) -> dict[str, Any]:
+        name = self._engagement(engagement)
+        store = self.findings.store
+        if store.ledger_get(name, entry_id) is None:
+            raise _refuse("UNKNOWN_LEDGER_ENTRY", f"no ledger entry {entry_id!r} in {name!r}")
+        updated = store.ledger_set_state(
+            name, entry_id, actor=LEDGER_ACTOR, state=state, review_at=review_at, note=note
+        )
+        now = self.findings.ledger.now()
+        return {"ok": True, "entry": brief(updated, now), "state": updated.get("state")}
+
     def candidates_add(self, engagement: str, items_json: str, actor: str) -> dict[str, Any]:
         """Queue leads produced by deterministic code: scanner hits and ranked surface.
 
@@ -1205,6 +1269,25 @@ def register_workbench(mcp: Any, bench: Workbench) -> None:
         """Decisions whose review date has passed: ruled-out leads and findings graded hold or
         discard. The operator extends or closes them with buggy-cli findings."""
         return bench.findings_due(engagement)
+
+    @mcp.tool()
+    def ledger_extend(
+        engagement: str, entry_id: str, days: float = 0.0, note: str = ""
+    ) -> dict[str, Any]:
+        """Give a ruled-out or held ledger entry a new review date (operator review). days
+        defaults to the engagement's review window; entry_id is a ledger id like L-12."""
+        return bench.ledger_extend(engagement, entry_id, days, note)
+
+    @mcp.tool()
+    def ledger_close(engagement: str, entry_id: str, note: str = "") -> dict[str, Any]:
+        """Keep a ledger entry's decision for good, with no further review (operator review).
+        note is required and says why the decision stands."""
+        return bench.ledger_close(engagement, entry_id, note)
+
+    @mcp.tool()
+    def ledger_reopen(engagement: str, entry_id: str, note: str = "") -> dict[str, Any]:
+        """Lift a ledger entry so its lead returns to the queue now (operator review)."""
+        return bench.ledger_reopen(engagement, entry_id, note)
 
     @mcp.tool()
     def report_build(
