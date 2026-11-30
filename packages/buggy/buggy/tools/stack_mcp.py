@@ -857,7 +857,7 @@ def stack_mcp_tools() -> list[Any]:
 # and scope; only roles that actively test a target get the capture gateway
 # and the browser.
 _READERS = frozenset({"buggy", "recon", "analyst", "scout", "asvs", "mitre_attack"})
-_TESTERS = frozenset(
+TESTER_ROLES = frozenset(
     {
         "exploit",
         "api_security",
@@ -895,7 +895,7 @@ def stack_mcp_tools_for(role: str) -> list[Any]:
     never the target), which needs no server.
     """
     research = [research_fetch] if web_enabled() else []
-    if role in _TESTERS:
+    if role in TESTER_ROLES:
         servers = ("recon", "scope", "capture", "browser")
     elif role in _READERS:
         # Planning and analysis roles read the queue, the findings, the board and the
@@ -914,6 +914,7 @@ def stack_mcp_tools_for(role: str) -> list[Any]:
 __all__ = [
     "ALL_STACK_MCP_TOOLS",
     "SERVER_ENV",
+    "TESTER_ROLES",
     "call_mcp",
     "current_actor",
     "current_engagement",

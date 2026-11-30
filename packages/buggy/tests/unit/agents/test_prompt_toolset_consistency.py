@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 
-from buggy.agents.prompts import load_prompt
+from buggy.agents.prompts import _OPERATIONAL_ROLES, load_prompt
 from buggy.tools.stack_mcp import ALL_STACK_MCP_TOOLS, stack_mcp_tools_for
 
 _MCP_TOOL_NAMES = {tool.name for tool in ALL_STACK_MCP_TOOLS}
@@ -35,6 +35,10 @@ _ROLE_PROMPTS: dict[str, list[str]] = {
     "scout": ["bash", "bounty_workflow"],
     "mitre_attack": ["bash", "bounty_workflow"],
 }
+
+#: The orchestrator writes its own report-tier findings files from the specialists'
+#: results; every other role records findings only in the gateway's finding store.
+_SPECIALISTS = sorted(set(_ROLE_PROMPTS) - {"buggy"})
 
 
 def _names_tool(prompt: str, name: str) -> bool:
@@ -63,4 +67,27 @@ def test_prompt_only_names_mcp_tools_the_role_receives(
     available = {tool.name for tool in stack_mcp_tools_for(role)}
     named = {name for name in _MCP_TOOL_NAMES if _names_tool(prompt, name)}
     missing = named - available
-    assert not missing, f"{role} prompt names MCP tools its role does not receive: {sorted(missing)}"
+    assert not missing, (
+        f"{role} prompt names MCP tools its role does not receive: {sorted(missing)}"
+    )
+
+
+@pytest.mark.parametrize("role", sorted(_OPERATIONAL_ROLES))
+def test_operational_prompt_names_the_finding_path_its_toolset_supports(
+    role: str, _servers_configured: None
+) -> None:
+    prompt = load_prompt(role, shared=_ROLE_PROMPTS[role])
+    available = {tool.name for tool in stack_mcp_tools_for(role)}
+    if "finding_submit" in available:
+        path = {"finding_submit", "finding_verify", "finding_grade"}
+    else:
+        path = {"fact_add", "intent_open"}
+    missing = {name for name in path if not _names_tool(prompt, name)}
+    assert not missing, f"{role} prompt never names how its role records a finding: {missing}"
+
+
+@pytest.mark.parametrize("role", _SPECIALISTS)
+def test_specialist_prompt_says_when_bash_reaches_the_target(role: str) -> None:
+    # Every specialist has bash; on a blocked sandbox the egress guard drops what it sends.
+    prompt = load_prompt(role, shared=_ROLE_PROMPTS[role])
+    assert "sandbox_network" in prompt, f"{role} prompt never says when bash reaches the target"
