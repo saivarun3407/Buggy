@@ -662,6 +662,9 @@ services:
       # identities.json). The gateway logs in and holds the sessions; this is
       # the only service that mounts the folder, and it mounts it read-only.
       - BUGGY_SECRETS_ROOT=/secrets
+      # Client-side checks have the scoped browser load the pages; the gateway
+      # attaches test-account sessions and records what the browser saw.
+      - BUGGY_MCP_BROWSER_URL=http://browser-mcp:9463/mcp
       # Operator notifications (approval waiting, finding verified). Webhook
       # URLs are credentials: they are set here and on the operator only.
       - BUGGY_NOTIFY_WEBHOOK_URL=${BUGGY_NOTIFY_WEBHOOK_URL:-}

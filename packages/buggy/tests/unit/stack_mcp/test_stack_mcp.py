@@ -323,8 +323,9 @@ def test_every_capture_server_tool_has_an_agent_wrapper_and_no_actor_argument() 
 
 def test_every_browser_server_tool_has_an_agent_wrapper() -> None:
     wrapped = {t.name for t in stack_mcp.ALL_STACK_MCP_TOOLS}
-    # proof_record is the hunt command's offline video of a proven finding (operator side).
-    missing = set(browser_server.TOOL_NAMES) - {"proof_record"} - wrapped
+    # proof_record is the hunt command's offline video of a proven finding (operator side);
+    # browser_check is called by the capture server's probes and recipes.
+    missing = set(browser_server.TOOL_NAMES) - {"proof_record", "browser_check"} - wrapped
     assert not missing, f"browser tools without an agent wrapper: {sorted(missing)}"
 
 

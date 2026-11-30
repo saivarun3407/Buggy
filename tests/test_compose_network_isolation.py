@@ -693,6 +693,14 @@ def test_langgraph_is_pointed_at_every_stack_mcp_server():
     assert env["BUGGY_MCP_BROWSER_URL"] == "http://browser-mcp:9463/mcp"
 
 
+def test_the_evidence_gateway_drives_the_scoped_browser_for_client_side_probes():
+    services = _rendered_compose()["services"]
+    env = _environment(services["capture-mcp"])
+    assert env["BUGGY_MCP_BROWSER_URL"] == "http://browser-mcp:9463/mcp"
+    shared = _service_networks(services["capture-mcp"]) & _service_networks(services["browser-mcp"])
+    assert MGMT_NET in shared
+
+
 def test_test_account_secrets_reach_the_evidence_gateway_only_and_read_only():
     """Operator-declared test accounts: the gateway logs in; no agent-facing service sees them."""
     services = _rendered_compose()["services"]

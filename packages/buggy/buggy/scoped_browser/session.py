@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import glob
 import json
 import os
@@ -18,6 +19,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from buggy.capture import halt as halt_switch
+from buggy.capture.browser import HOOK
 from buggy.capture.gateway import SAFE_METHODS, CaptureGateway, internal_address_block
 from buggy.egress_guard.ledger import Ledger
 from buggy.pipeline.scope import ScopeError, ScopeFilter
@@ -38,6 +40,16 @@ PROOF_END_SECONDS = 1.0
 PROOF_VIDEO = "proof.webm"
 PROOF_SCREENSHOT = "proof.png"
 PROOF_FULL_SCREENSHOT = "proof-full.png"
+
+# ── checks (fixed page loads the capture server judges) ─────────────
+CHECK_MAX_RUNS = 6
+CHECK_MAX_EXCHANGES = 40
+CHECK_MAX_BODY = 256 * 1024
+CHECK_RECORDED = frozenset({"document", "xhr", "fetch"})
+# Six loads at most, each up to 15 + 3 + 0.5 s, stay under the capture server's 180 s call.
+CHECK_LOAD_MS = 15000
+CHECK_IDLE_MS = 3000
+CHECK_SETTLE_SECONDS = 0.5
 
 
 class BrowserError(RuntimeError):
@@ -62,6 +74,81 @@ class RequestLog:
     def add(self, **entry: Any) -> None:
         self.entries.append({"at": time.time(), **entry})
         del self.entries[:-MAX_LOG]
+
+
+@dataclass(frozen=True, slots=True)
+class CheckRun:
+    """One page load of a check: where, as whom, and which expressions to read after."""
+
+    label: str
+    url: str
+    expressions: tuple[str, ...] = ()
+    headers: dict[str, str] = field(default_factory=dict)
+    cookies: dict[str, str] = field(default_factory=dict)
+
+
+def parse_check(plan_json: str) -> list[CheckRun]:
+    """The runs of a check plan the capture server built: ``{"runs": [CheckRun fields]}``."""
+    try:
+        raw = json.loads(plan_json)["runs"]
+        runs = [
+            CheckRun(**{**run, "expressions": tuple(run.get("expressions", ()))}) for run in raw
+        ]
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise BrowserError(f"not a check plan: {exc}") from exc
+    if not 1 <= len(runs) <= CHECK_MAX_RUNS:
+        raise BrowserError(f"a check plan has 1-{CHECK_MAX_RUNS} runs")
+    return runs
+
+
+async def _record_exchange(request: Any, exchanges: list[dict[str, Any]]) -> None:
+    """Append one finished or failed page/XHR/fetch request, with its response."""
+    from playwright.async_api import Error as PlaywrightError  # noqa: PLC0415 - optional
+
+    failure = request.failure or ""
+    if (
+        request.resource_type not in CHECK_RECORDED
+        or urlsplit(request.url).scheme not in ("http", "https")
+        or "BLOCKED_BY_CLIENT" in failure  # refused by the scope check: it never left
+        or len(exchanges) >= CHECK_MAX_EXCHANGES
+    ):
+        return
+    response = await request.response()
+    body = b""
+    if response is not None:
+        with contextlib.suppress(PlaywrightError):  # a redirect has no body
+            body = await response.body()
+    exchanges.append(
+        {
+            "method": request.method,
+            "url": request.url,
+            "resource": request.resource_type,
+            "request_headers": await request.all_headers(),
+            "request_body": base64.b64encode(request.post_data_buffer or b"").decode("ascii"),
+            "status": response.status if response else None,
+            "response_headers": await response.all_headers() if response else {},
+            "response_body": base64.b64encode(body[:CHECK_MAX_BODY]).decode("ascii"),
+            "error": failure,
+        }
+    )
+
+
+async def _read(page: Any, expression: str) -> dict[str, Any]:
+    from playwright.async_api import Error as PlaywrightError  # noqa: PLC0415 - optional
+
+    try:
+        value = await page.evaluate(expression)
+    except PlaywrightError as exc:
+        return {"error": str(exc).splitlines()[0][:300]}
+    text = json.dumps(value, default=str)
+    if len(text) > MAX_TEXT:
+        return {"error": f"the value is longer than {MAX_TEXT} characters"}
+    return {"value": json.loads(text)}
+
+
+async def _dismiss(dialog: Any, dialogs: list[str]) -> None:
+    dialogs.append(str(dialog.message)[:500])
+    await dialog.dismiss()
 
 
 def find_chromium() -> str | None:
@@ -192,6 +279,19 @@ class ScopedBrowser:
         self._scope(engagement)  # fail before launching anything
         await self._ensure_browser()
         context = await self._browser.new_context(ignore_https_errors=True, service_workers="block")
+        await self._enforce(context, engagement)
+        page = await context.new_page()
+        self._contexts[engagement] = context
+        self._pages[engagement] = page
+        return page
+
+    async def _enforce(
+        self, context: Any, engagement: str, headers: dict[str, str] | None = None
+    ) -> None:
+        """Put every request and socket of ``context`` through the scope decision.
+
+        ``headers`` (a test account's session) go on every allowed request only.
+        """
         log = self._logs.setdefault(engagement, RequestLog())
 
         async def on_route(route: Any, request: Any) -> None:
@@ -206,7 +306,10 @@ class ScopedBrowser:
                 resource=request.resource_type,
                 outcome="allowed",
             )
-            await route.continue_()
+            if headers:
+                await route.continue_(headers={**request.headers, **headers})
+            else:
+                await route.continue_()
 
         await context.route("**/*", on_route)
         if hasattr(context, "route_web_socket"):
@@ -220,10 +323,6 @@ class ScopedBrowser:
                     await socket.close()
 
             await context.route_web_socket("**/*", on_socket)
-        page = await context.new_page()
-        self._contexts[engagement] = context
-        self._pages[engagement] = page
-        return page
 
     async def close(self, engagement: str | None = None) -> None:
         names = [engagement] if engagement else list(self._contexts)
@@ -310,6 +409,87 @@ class ScopedBrowser:
                 for c in cookies
             ]
         }
+
+    # ── checks ──────────────────────────────────────────────────────
+
+    async def check(self, engagement: str, plan_json: str) -> dict[str, Any]:
+        """Load each run of a check plan in a fresh context and report what the page did.
+
+        For the capture server's probes and recipes. Every request is scope-checked as in
+        browsing; nothing is judged here. Per run: the page's status, the marker calls to
+        the hook (``buggy.capture.browser.HOOK``), dialogs, the value of each expression
+        once the page settled, and every page, XHR and fetch exchange, which the capture
+        server records as captures.
+        """
+        runs = parse_check(plan_json)
+        self._scope(engagement)
+        async with self._lock:
+            await self._ensure_browser()
+            return {"runs": [await self._check_run(engagement, run) for run in runs]}
+
+    async def _check_run(self, engagement: str, run: CheckRun) -> dict[str, Any]:
+        from playwright.async_api import Error as PlaywrightError  # noqa: PLC0415 - optional
+        from playwright.async_api import TimeoutError as PlaywrightTimeout  # noqa: PLC0415
+
+        seen: dict[str, Any] = {
+            "label": run.label,
+            "url": run.url,
+            "status": None,
+            "error": "",
+            "hits": [],
+            "dialogs": [],
+            "values": {},
+            "exchanges": [],
+        }
+        allowed, reason = self._decide(engagement, run.url, "GET")
+        if not allowed:
+            self._drop(engagement, run.url, "GET", reason, "navigation")
+            seen["error"] = f"not opened: {reason}"
+            return seen
+        context = await self._browser.new_context(ignore_https_errors=True, service_workers="block")
+        pending: list[asyncio.Future[Any]] = []
+
+        def track(work: Awaitable[Any]) -> None:
+            pending.append(asyncio.ensure_future(work))
+
+        try:
+            await self._enforce(context, engagement, run.headers)
+            if run.cookies:
+                await context.add_cookies(
+                    [
+                        {"name": name, "value": value, "url": run.url, "httpOnly": True}
+                        for name, value in run.cookies.items()
+                    ]
+                )
+            await context.expose_function(
+                HOOK, lambda marker: seen["hits"].append(str(marker)[:200])
+            )
+            for event in ("requestfinished", "requestfailed"):
+                context.on(event, lambda r: track(_record_exchange(r, seen["exchanges"])))
+            page = await context.new_page()
+            page.on("dialog", lambda dialog: track(_dismiss(dialog, seen["dialogs"])))
+            response = await page.goto(run.url, wait_until="load", timeout=CHECK_LOAD_MS)
+            seen["status"] = response.status if response else None
+            # A page that keeps polling never goes idle; it is read as it is then.
+            with contextlib.suppress(PlaywrightTimeout):
+                await page.wait_for_load_state("networkidle", timeout=CHECK_IDLE_MS)
+            await self._pause(CHECK_SETTLE_SECONDS)
+            for expression in run.expressions:
+                seen["values"][expression] = await _read(page, expression)
+            seen["url"] = page.url
+        except PlaywrightError as exc:
+            seen["error"] = f"{type(exc).__name__}: {str(exc).splitlines()[0][:300]}"
+        finally:
+            try:
+                while pending:
+                    batch = list(pending)
+                    pending.clear()
+                    await asyncio.gather(*batch)
+            finally:
+                await context.close()
+                for late in pending:  # an event between the last drain and the close
+                    late.cancel()
+        return seen
 
     # ── proof recording (offline) ───────────────────────────────────
 

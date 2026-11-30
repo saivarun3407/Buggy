@@ -23,6 +23,7 @@ TOOL_NAMES = (
     "browser_cookies",
     "browser_requests",
     "browser_close",
+    "browser_check",
     "proof_record",
 )
 
@@ -109,6 +110,13 @@ def register_tools(mcp: Any, browser: ScopedBrowser) -> None:
         """Close the engagement's browser session."""
         await browser.close(engagement)
         return {"closed": True}
+
+    @mcp.tool()
+    async def browser_check(engagement: str, plan_json: str) -> dict[str, Any]:
+        """For the capture server's probes and recipes: load each run of the plan in a
+        fresh context and report what the page did (status, marker calls, dialogs,
+        expression values, and the page, XHR and fetch exchanges to record)."""
+        return await _guard(browser.check(engagement, plan_json))
 
     @mcp.tool()
     async def proof_record(engagement: str, finding_id: str, html: str) -> dict[str, Any]:

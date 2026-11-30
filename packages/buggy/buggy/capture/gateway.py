@@ -1263,6 +1263,77 @@ class CaptureGateway:
             "reproduced": original.status == fresh.status and not fresh.error,
         }
 
+    def record_observed(
+        self,
+        engagement: str,
+        *,
+        method: str,
+        url: str,
+        request_headers: dict[str, str],
+        request_body: bytes,
+        status: int | None,
+        response_headers: dict[str, str],
+        response_body: bytes,
+        error: str,
+        probe: str,
+        identity: str,
+        note: str,
+    ) -> Capture:
+        """Record an exchange the scoped browser made, so that a finding can cite it.
+
+        The browser sent it under the same scope, halt and approval rules; nothing is
+        sent here. The gateway stays the only writer of captures: the URL is checked
+        against the scope again, and the ledger line says ``"via": "browser"``.
+        """
+        scope, _document = self.scope_for(engagement)
+        allowed, reason = scope.decide(url)
+        if not allowed:
+            self._refused(engagement, method, url, reason)
+            raise GatewayRefusal(
+                "OUT_OF_SCOPE",
+                f"{host_of(url)!r} is not in the enforced scope ({reason}); not recorded",
+            )
+        redact = (
+            self.identities.get(engagement, identity).session_header_names() if identity else ()
+        )
+        capture = self.store.add(
+            engagement=engagement,
+            method=method,
+            url=url,
+            host=host_of(url),
+            request_headers=request_headers,
+            request_body=request_body,
+            status=status,
+            response_headers=response_headers,
+            response_body=response_body,
+            elapsed_ms=0.0,
+            error=error,
+            note=note,
+            probe=probe,
+            scope_digest=scope.digest,
+            identity=identity,
+            redact_headers=redact,
+        )
+        self._ledger(engagement).append(
+            {
+                "ts": capture.created_at,
+                "event": "capture",
+                "via": "browser",
+                "engagement": engagement,
+                "capture_id": capture.id,
+                "method": capture.method,
+                "url": url,
+                "status": status,
+                "request_sha256": capture.request_sha256,
+                "response_sha256": capture.response_sha256,
+                "probe": probe,
+                "identity": identity,
+                "scope_sha256": scope.digest,
+                "error": error,
+            }
+        )
+        return capture
+
     def verify(self, engagement: str, capture_id: str, *, expect_host: str = "") -> dict[str, Any]:
         """Whether a capture exists, belongs to this engagement and is in the current scope."""
         capture = self.store.get(engagement, capture_id)
