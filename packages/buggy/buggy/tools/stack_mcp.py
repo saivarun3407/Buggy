@@ -419,6 +419,32 @@ async def recipe_get(name: str) -> str:
     return await _engagement_call("capture", "recipe_get", name=name)
 
 
+@tool
+async def browser_recipe_check(recipe_json: str) -> str:
+    """Check a browser recipe without loading anything. For a client-side lead no probe fits
+    (an SPA route that shows what it should not, a message listener that trusts any origin,
+    prototype pollution from the URL, a WebSocket that accepts any origin): recipe_json is
+    {"name", "class", "title", "endpoint", "remediation", "parameter" (optional), "runs": [1-4
+    of {"id": slug, "url", "identity" (optional), "origin": "target" or "foreign" (a page on
+    another site opens the URL in a window), "steps": [up to 6 of {"click": selector}, {"fill":
+    selector, "text"}, {"post_message": value} (foreign runs only), {"websocket": ws(s) URL,
+    "send"}, {"wait_ms": 1-2000}]}], "verdict": {"vulnerable_if": [conditions], "control": [at
+    least one condition showing the normal behaviour]}}. A condition is {"run": id} plus one of
+    "js": expression read in the page ("equals", default true), "selector" ("exists", default
+    true), "text_contains", "dialog_contains", "hook": a marker passed to __buggyHit,
+    "request": {"url_contains", "status"}, "websocket": {"url_contains", "received_contains"}."""
+    return await _engagement_call("capture", "browser_recipe_check", recipe_json=recipe_json)
+
+
+@tool
+async def browser_recipe_run(recipe_json: str) -> str:
+    """Run a browser recipe in the scoped browser; every page, XHR, fetch and WebSocket exchange
+    becomes a capture. Returns vulnerable true / false / null, outcome, a summary, the captures
+    of each run and which conditions held (never the values read). A positive result is queued
+    (finding_id); finding_verify loads the pages again as its proof."""
+    return await _engagement_call("capture", "browser_recipe_run", recipe_json=recipe_json)
+
+
 # ── scope ────────────────────────────────────────────────────────────
 
 
@@ -810,6 +836,8 @@ _BY_SERVER: dict[str, list[Any]] = {
         recipe_save,
         recipe_list,
         recipe_get,
+        browser_recipe_check,
+        browser_recipe_run,
         candidates_next,
         leads_ruled_out,
         finding_submit,

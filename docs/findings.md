@@ -228,6 +228,23 @@ Worked example: can a second account read the first account's order?
   step's files, 10 files per step, 10 parallel copies per step, regexes of 200
   characters at most.
 
+**Browser recipes** (`buggy/capture/browser_recipe.py`) are the same idea for
+client-side leads no probe covers: an SPA route that shows what it should not,
+a message listener that trusts any origin, prototype pollution from the URL, a
+WebSocket that accepts any origin. A recipe has 1-4 `runs` instead of steps:
+a URL, an optional `identity`, `"origin": "foreign"` to open the URL in a
+window of a cross-site page the browser serves itself, and up to 6 steps
+(`click`, `fill`, `post_message` from the foreign page, `websocket` with an
+optional `send`, `wait_ms`). Conditions name a run and read `js`, `selector`,
+`text_contains`, `dialog_contains`, `hook` (a marker passed to `__buggyHit`),
+`request` (a recorded exchange by URL and status) or `websocket` (opened, and
+received text). The verdict and the control rule are the HTTP recipe's.
+Every page, XHR, fetch and answered WebSocket handshake is a capture (a socket's
+frames are its bodies, one per line). `browser_recipe_check` validates,
+`browser_recipe_run` queues a positive, and `finding_verify` loads the pages
+again. A test account's cookies carry no SameSite attribute, so a cross-site
+request or socket carries them only where Chromium would send such a cookie.
+
 ## Grading rules, in order
 
 1. not `exploit_verified` -> `hold` (`discarded` -> `discard`)

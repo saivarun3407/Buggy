@@ -30,7 +30,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from buggy.capture import accounts, authz_matrix, crawl, journey, recipes
+from buggy.capture import accounts, authz_matrix, browser_recipe, crawl, journey, recipes
 from buggy.capture import export as evidence
 from buggy.capture.canary import Canary
 from buggy.capture.gateway import CaptureGateway, GatewayRefusal
@@ -101,6 +101,8 @@ WORKBENCH_TOOL_NAMES = (
     "recipe_save",
     "recipe_list",
     "recipe_get",
+    "browser_recipe_check",
+    "browser_recipe_run",
 )
 
 
@@ -389,6 +391,10 @@ class Workbench:
             if recorded is None:
                 return None
             probe, url, params = recorded
+            if probe.startswith(browser_recipe.PREFIX):
+                return verifier.verify_by_probe(
+                    finding, probe, url, lambda: self._rerun_browser_recipe(engagement, params)
+                )
             if probe.startswith(candidates.SOURCE_RECIPE_PREFIX):
                 return self._prove_by_recipe(engagement, finding, probe, url, params)
             if probe not in REGISTRY:
@@ -423,6 +429,14 @@ class Workbench:
             return recipes.execute(self.gateway, engagement, recipe, replay=True)
 
         return verifier.verify_by_probe(finding, label, url, rerun)
+
+    def _rerun_browser_recipe(self, engagement: str, params: dict[str, Any]) -> dict[str, Any]:
+        """The exact browser recipe a finding came from, run again, controls included."""
+        try:
+            recipe = browser_recipe.validate(params.get("recipe"))
+        except recipes.RecipeError as exc:
+            return {"vulnerable": None, "summary": f"the stored browser recipe is invalid ({exc})"}
+        return browser_recipe.execute(self.gateway, engagement, recipe)
 
     # ── recipes: checks the agent builds itself ──────────────────────
 
@@ -491,6 +505,38 @@ class Workbench:
             self.recipes.save(engagement, recipe, author)
             self.recipes.record_outcome(engagement, recipe, str(result.get("outcome") or ""))
         return {**result, "finding_id": ids[0], "queue": {"queued": True}}
+
+    def browser_recipe_check(self, engagement: str, recipe_json: str) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            self._engagement(engagement)
+            return browser_recipe.check(recipe_json)
+
+        return self._guard(run)
+
+    def browser_recipe_run(self, engagement: str, recipe_json: str) -> dict[str, Any]:
+        """Run a browser recipe; a positive is queued and ProbeRuns remembers the recipe."""
+
+        def run() -> dict[str, Any]:
+            name = self._engagement(engagement)
+            try:
+                recipe = browser_recipe.parse(recipe_json)
+            except recipes.RecipeError as exc:
+                return {"ok": False, "errors": [exc.to_dict()]}
+            result = browser_recipe.execute(self.gateway, name, recipe)
+            # A run is the page load a finding starts from: its method and URL.
+            loads = [{"id": r["id"], "method": "GET", "url": r["url"]} for r in recipe.runs]
+            candidate = candidates.from_recipe(result, name, {**recipe.data, "steps": loads})
+            if candidate is None:
+                return result
+            ids = candidates.enqueue(self.findings, [candidate], recipe.probe).get("ids") or []
+            if not ids:
+                return {**result, "queue": {"queued": False}}
+            self.probe_runs.record(
+                name, ids[0], recipe.probe, recipe.endpoint, {"recipe": recipe.data}
+            )
+            return {**result, "finding_id": ids[0], "queue": {"queued": True}}
+
+        return self._guard(run)
 
     def recipe_save(self, engagement: str, recipe_json: str, actor: str) -> dict[str, Any]:
         def run() -> dict[str, Any]:
@@ -1461,6 +1507,18 @@ def register_workbench(mcp: Any, bench: Workbench) -> None:
         state-changing step is approved as one run. vulnerable true is queued as a candidate
         (finding_id); finding_verify re-runs the recipe as its proof."""
         return bench.recipe_run(engagement, recipe_json, actor)
+
+    @mcp.tool()
+    def browser_recipe_check(engagement: str, recipe_json: str) -> dict[str, Any]:
+        """Validate a browser recipe (a client-side check described as JSON) without loading
+        anything. Returns {ok, runs} or {ok: false, errors: [{path, message}]}."""
+        return bench.browser_recipe_check(engagement, recipe_json)
+
+    @mcp.tool()
+    def browser_recipe_run(engagement: str, recipe_json: str) -> dict[str, Any]:
+        """Run a browser recipe in the scoped browser. vulnerable true is queued as a candidate
+        (finding_id); finding_verify loads the pages again as its proof."""
+        return bench.browser_recipe_run(engagement, recipe_json)
 
     @mcp.tool()
     def recipe_save(engagement: str, recipe_json: str, actor: str) -> dict[str, Any]:

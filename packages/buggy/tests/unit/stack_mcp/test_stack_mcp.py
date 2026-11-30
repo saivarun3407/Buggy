@@ -662,3 +662,18 @@ def test_recipe_tools_are_gated_on_every_step_host() -> None:
         assert extract({"recipe_json": json.dumps({"use": "saved"})}) == []
     names = {t.name for t in stack_mcp.ALL_STACK_MCP_TOOLS}
     assert {"recipe_check", "recipe_run", "recipe_save", "recipe_list", "recipe_get"} <= names
+
+
+def test_browser_recipe_tools_are_gated_on_every_page_and_socket_host() -> None:
+    steps = [{"click": "#go"}, {"websocket": "wss://b.test/ws"}, "junk"]
+    recipe = {
+        "endpoint": "https://a.test/api",
+        "runs": [{"url": "https://a.test/", "steps": steps}],
+    }
+    for name in ("browser_recipe_check", "browser_recipe_run"):
+        assert name in GATED_TOOL_NAMES
+        extract = NETWORK_TARGET_EXTRACTORS[name]
+        assert extract({"recipe_json": json.dumps(recipe)}) == ["a.test", "a.test", "b.test"]
+        assert extract({"recipe_json": json.dumps({"runs": ["junk"]})}) == []
+    names = {t.name for t in stack_mcp.ALL_STACK_MCP_TOOLS}
+    assert {"browser_recipe_check", "browser_recipe_run"} <= names
