@@ -105,6 +105,7 @@ PROBE_CLASSES = {
     "ssrf_canary": "ssrf",
     "ssti": "injection",
     "xss_blind": "xss",
+    "xss_dom": "xss",
     "xss_reflected": "xss",
     "xss_stored": "xss",
 }

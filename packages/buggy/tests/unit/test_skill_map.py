@@ -29,7 +29,7 @@ def test_every_check_a_skill_names_exists() -> None:
 
 def test_a_misspelled_check_would_be_caught() -> None:
     known = buggy_checks.known_names()
-    for typo in ("sql_injection", "xss_dom", "recipe_verify"):
+    for typo in ("sql_injection", "xss_mutation", "recipe_verify"):
         assert buggy_checks.BUGGY_SHAPE.match(typo) and typo not in known
     assert buggy_checks.unknown_checks("Run `sqli` then `sql_injection`.") == ["sql_injection"]
 

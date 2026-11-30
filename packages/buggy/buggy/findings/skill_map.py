@@ -25,6 +25,7 @@ PROBE_SKILLS: dict[str, tuple[str, ...]] = {
     "xss_reflected": ("web-xss-cross-site-scripting",),
     "xss_stored": ("web-xss-cross-site-scripting",),
     "xss_blind": ("web-xss-cross-site-scripting",),
+    "xss_dom": ("web-xss-cross-site-scripting",),
     "path_traversal": ("web-file-inclusion",),
     "rfi": ("web-file-inclusion",),
     "clickjacking": ("web-clickjacking",),

@@ -624,6 +624,7 @@ PROBE_CLASS: dict[str, str] = {
     "xss_reflected": "xss",
     "xss_stored": "xss",
     "xss_blind": "xss",
+    "xss_dom": "xss",
     "command_injection": "injection",
     "ssti": "injection",
     "path_traversal": "file_handling",

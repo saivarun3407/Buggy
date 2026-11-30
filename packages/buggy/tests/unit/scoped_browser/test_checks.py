@@ -1,4 +1,4 @@
-"""Browser checks against a real Chromium and local HTTP servers.
+"""Browser checks and ``xss_dom`` against a real Chromium and local HTTP servers.
 
 Every vulnerable page has a safe twin, and the assertions are on what the
 pages did and what the servers received. The capture server's call to the
@@ -29,6 +29,9 @@ pytest.importorskip("playwright")
 
 from buggy.capture import browser  # noqa: E402
 from buggy.capture.gateway import CaptureGateway, Roots  # noqa: E402
+from buggy.capture.mcp_server import CaptureTools  # noqa: E402
+from buggy.capture.probes import run_probe  # noqa: E402
+from buggy.capture.workbench import Workbench  # noqa: E402
 from buggy.scoped_browser.session import ScopedBrowser, find_chromium  # noqa: E402
 
 if find_chromium() is None:
@@ -159,3 +162,34 @@ def test_a_check_never_lets_an_out_of_scope_request_leave(env) -> None:
     (seen,) = _check(env, [{"label": "leaky", "url": f"{env.base}/leaky"}])
     assert seen["status"] == 200 and env.outside.seen == []
     assert all("localhost" not in exchange["url"] for exchange in seen["exchanges"])
+
+
+@pytest.mark.parametrize(
+    ("path", "params", "vulnerable", "served"),
+    [
+        ("/xss", {"parameter": "q"}, True, False),
+        ("/hash", {"location": "fragment"}, True, False),
+        ("/reflect", {"parameter": "q"}, True, True),
+        ("/safe", {"parameter": "q"}, False, None),
+    ],
+)
+def test_xss_dom_tells_running_payloads_from_inert_ones(
+    env, path, params, vulnerable, served
+) -> None:
+    result = run_probe(env.gateway, "acme", "xss_dom", {"url": env.base + path, **params})
+    assert result["vulnerable"] is vulnerable, result
+    assert result["details"].get("server_returned_payload") is served
+    assert result["evidence_capture_ids"]
+
+
+def test_finding_verify_re_proves_dom_xss_in_the_browser(env) -> None:
+    tools = CaptureTools(env.gateway, None, "acme")
+    bench = Workbench(env.gateway, None, tools._engagement)  # noqa: SLF001
+    tools.workbench = bench
+    try:
+        params = {"url": f"{env.base}/xss", "parameter": "q"}
+        result = tools.probe_run("acme", "xss_dom", json.dumps(params))
+        outcome = bench.finding_verify("acme", result["finding_id"])
+        assert outcome["finding"]["status"] == "exploit_verified", outcome
+    finally:
+        bench.close()

@@ -403,8 +403,9 @@ class TestFraming:
 class TestTestingOrder:
     def test_probes_run_in_the_owners_order(self) -> None:
         assert sweep.PROBE_ORDER == (
-            "idor", "sqli", "xss_reflected", "xss_stored", "xss_blind", "command_injection",
-            "ssti", "path_traversal", "rfi", "clickjacking", "csrf", "ssrf_canary",
+            "idor", "sqli", "xss_reflected", "xss_stored", "xss_blind", "xss_dom",
+            "command_injection", "ssti", "path_traversal", "rfi", "clickjacking", "csrf",
+            "ssrf_canary",
             "open_redirect", "numeric_boundary", "mass_assignment", "graphql_checks", "cors",
             "jwt_alg_none",
         )  # fmt: skip
@@ -413,7 +414,7 @@ class TestTestingOrder:
         shuffled.append({"probe": "sqli", "n": 99})
         ordered = sweep.by_class(shuffled)
         assert [s["probe"] for s in ordered][:3] == ["idor", "sqli", "sqli"]
-        assert [s["n"] for s in ordered if s["probe"] == "sqli"] == [16, 99]  # order kept
+        assert [s["n"] for s in ordered if s["probe"] == "sqli"] == [17, 99]  # order kept
         assert [s["probe"] for s in ordered][-1] == "jwt_alg_none"
 
     def test_classes_follow_the_probe_order_and_access_control_is_first(self) -> None:
