@@ -12,7 +12,6 @@ tests catch that drift.
 from __future__ import annotations
 
 import json
-from importlib.metadata import entry_points
 from pathlib import Path
 
 import pytest
@@ -23,6 +22,7 @@ from buggy.graph_registry import BUILTIN_GRAPHS, STANDARD_GRAPHS
 from buggy.middleware.skillogy import _PHASE_FOR_ROLE
 from buggy.skillogy.builder.seeds import load_asset_types
 from buggy_core.contracts.slots import SLOTS_PER_ROLE
+from buggy_core.plugin_loader import _discover_subagent_specs
 from buggy_core.types.llm import AGENT_TIERS
 
 
@@ -34,8 +34,17 @@ def _find_repo_file(name: str) -> Path:
     raise FileNotFoundError(name)
 
 
-def _subagent_entry_point_names() -> list[str]:
-    return sorted(ep.name for ep in entry_points(group="buggy.subagents"))
+def _registered_subagent_names() -> list[str]:
+    """Names of subagents the orchestrator can actually dispatch.
+
+    Mirrors runtime discovery (``_discover_subagent_specs``, which backs
+    ``load_subagents_for_parent``): an entry point whose module was deleted
+    fails to load and is skipped, so it is never a dispatchable subagent.
+    Reading raw ``entry_points`` metadata instead counts stale registrations
+    left in an editable install's ``entry_points.txt`` after a role was
+    removed from source, drift the orchestrator itself never sees.
+    """
+    return sorted(spec.name for spec in _discover_subagent_specs())
 
 
 def test_every_registered_subagent_has_a_graph():
@@ -45,7 +54,7 @@ def test_every_registered_subagent_has_a_graph():
     subagent but missing from ``graph_registry`` (so it can never be served
     as a standalone LangGraph assistant).
     """
-    missing = [name for name in _subagent_entry_point_names() if name not in BUILTIN_GRAPHS]
+    missing = [name for name in _registered_subagent_names() if name not in BUILTIN_GRAPHS]
     assert not missing, f"subagents without a built-in graph: {missing}"
 
 
@@ -83,7 +92,7 @@ def test_known_specialists_fully_wired(role):
     assert role in SLOTS_PER_ROLE
     assert role in AGENT_TIERS
     assert role in STANDARD_GRAPHS
-    assert role in _subagent_entry_point_names()
+    assert role in _registered_subagent_names()
 
 
 _PHASES_YAML = (
