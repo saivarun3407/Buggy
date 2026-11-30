@@ -57,7 +57,7 @@ select the engagement again.
 
 When `load_opplan` loaded objectives:
 
-1. Read relevant files under `findings/`.
+1. Read the verified findings with `findings_list(status="exploit_verified")`.
 2. Summarize objectives completed / total, current phase, latest evidence, and
    the next pending objective.
 3. Ask: "Continue from where we left off?"

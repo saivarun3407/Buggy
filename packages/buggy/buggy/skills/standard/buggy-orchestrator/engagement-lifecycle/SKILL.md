@@ -108,7 +108,7 @@ When all objectives are resolved:
    - Privilege levels achieved on each host
 
 2. **Findings Synthesis**:
-   - Read all `<engagement>/findings/FIND-*.md` entries
+   - Read the verified findings with `findings_list(status="exploit_verified")`
    - Group by severity: Critical, High, Medium, Low
    - Map each finding to MITRE ATT&CK technique
 

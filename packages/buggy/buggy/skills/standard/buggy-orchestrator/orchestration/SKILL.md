@@ -81,7 +81,6 @@ task(description="Recon subnet 10.0.1.0/24...", subagent_type="recon")
 │   ├── conops.json       # Operation concept
 │   ├── deconfliction.json # Deconfliction identifiers and procedures
 │   └── opplan.json       # Objective tracker (update status after each sub-agent)
-├── findings/            # Per-finding Markdown files, created lazily
 ├── lessons_learned.md    # Failed approaches + what worked
 └── .ralph_state.json     # Loop iteration counter + completion flags
 ```
@@ -91,13 +90,13 @@ task(description="Recon subnet 10.0.1.0/24...", subagent_type="recon")
 2. **Update objective state** — Call `get_objective` and then
    `update_objective` with `completed`, `blocked`, or `in-progress`; the OPPLAN
    middleware persists `plan/opplan.json` automatically.
-3. **Record verified findings** — Add `findings/FIND-{NNN}.md` only when a real finding exists
+3. **Check verified findings** — `findings_list(status="exploit_verified")` lists what the verifier proved; sub-agents record findings there, never as files
 4. **Append lessons_learned.md** — Record what worked, what failed, and why
 5. **Check completion** — All objectives completed? → Generate summary
 
 ### Context Window Budget
-- Read recent `findings/FIND-*.md` entries each iteration (keep only relevant excerpts)
-- Summarize verbose sub-agent outputs before appending to findings
+- Read `findings_list(status="exploit_verified")` each iteration (keep only relevant excerpts)
+- Summarize verbose sub-agent outputs before recording them in objective notes
 - Use files on disk as persistent memory — don't rely on conversation history
 
 ## After Recon Returns — Decision Tree

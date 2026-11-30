@@ -128,12 +128,6 @@
    "verified": "6c3a5babb89e955021bc0077460894a693c0ffacb81c13ccc99a45f54327eed3"
   },
   {
-   "name": "finding-protocol",
-   "path": "shared/finding-protocol/SKILL.md",
-   "sha256": "771ac17c67d06d98585e06b7c5efd48fe634eef043a9eecb054902d5f42fd345",
-   "verified": "771ac17c67d06d98585e06b7c5efd48fe634eef043a9eecb054902d5f42fd345"
-  },
-  {
    "name": "opsec",
    "path": "shared/opsec/SKILL.md",
    "sha256": "a3f316155e62a4225fa031fc7e15aece7c16453f1f978402fefec95e3ac31c58",
@@ -352,20 +346,14 @@
   {
    "name": "engagement-lifecycle",
    "path": "standard/buggy-orchestrator/engagement-lifecycle/SKILL.md",
-   "sha256": "dc5672d0f7e9e0ce1549af31c99865071b4ebf4072d30c579d639536076c705e",
-   "verified": "dc5672d0f7e9e0ce1549af31c99865071b4ebf4072d30c579d639536076c705e"
+   "sha256": "5fee81cbbc1373fa124634a8f9c2e14018787bf96ecd2a34ac765e07b4c6dcb2",
+   "verified": "5fee81cbbc1373fa124634a8f9c2e14018787bf96ecd2a34ac765e07b4c6dcb2"
   },
   {
    "name": "engagement-startup",
    "path": "standard/buggy-orchestrator/engagement-startup/SKILL.md",
-   "sha256": "9df6e9b7434e8e1c053a5525229a830dd2314906f4d70ed5edbd0158028f0fcd",
-   "verified": "9df6e9b7434e8e1c053a5525229a830dd2314906f4d70ed5edbd0158028f0fcd"
-  },
-  {
-   "name": "final-report",
-   "path": "standard/buggy-orchestrator/final-report/SKILL.md",
-   "sha256": "f9fe82583d214bc5c9d98acd3fd840ce61a7c0456b83435917e680b38a07cf35",
-   "verified": "f9fe82583d214bc5c9d98acd3fd840ce61a7c0456b83435917e680b38a07cf35"
+   "sha256": "218e8e6509ba1dac6012ed24c35eba1832f58656db94392d84fe6e4be409c068",
+   "verified": "218e8e6509ba1dac6012ed24c35eba1832f58656db94392d84fe6e4be409c068"
   },
   {
    "name": "kali-mcp-bridge",
@@ -382,14 +370,14 @@
   {
    "name": "orchestration",
    "path": "standard/buggy-orchestrator/orchestration/SKILL.md",
-   "sha256": "227d1b65bc5dbc9648ade10a2c3f68e5f9ca631a8f17512e9dd4d653652deccb",
-   "verified": "227d1b65bc5dbc9648ade10a2c3f68e5f9ca631a8f17512e9dd4d653652deccb"
+   "sha256": "4c90f75b0566bed6407dc2a37e88a901f23f01f0212f6ca0d5a92c592f9fbf3e",
+   "verified": "4c90f75b0566bed6407dc2a37e88a901f23f01f0212f6ca0d5a92c592f9fbf3e"
   },
   {
    "name": "pentest-task-tree",
    "path": "standard/buggy-orchestrator/pentest-task-tree/SKILL.md",
-   "sha256": "e8e5734b8ea453bed7d31bc0badb9921ac8b2053b0644b5c6aacc40628e80191",
-   "verified": "e8e5734b8ea453bed7d31bc0badb9921ac8b2053b0644b5c6aacc40628e80191"
+   "sha256": "b8b759c3f81a7d4254c72580d7a702390bc358c7b739b7173ae6ab1443a0fedb",
+   "verified": "b8b759c3f81a7d4254c72580d7a702390bc358c7b739b7173ae6ab1443a0fedb"
   },
   {
    "name": "api-overview",
@@ -526,8 +514,8 @@
   {
    "name": "clickjacking",
    "path": "standard/exploit/web/clickjacking/SKILL.md",
-   "sha256": "0eddaec7f2f725a9feec534f57162ec41694e55c69995283dbe50b77d7604360",
-   "verified": "0eddaec7f2f725a9feec534f57162ec41694e55c69995283dbe50b77d7604360"
+   "sha256": "4a244c6de36381d7674eb733c1f65154976660daa991ea34c03a68d497766510",
+   "verified": "4a244c6de36381d7674eb733c1f65154976660daa991ea34c03a68d497766510"
   },
   {
    "name": "exploit-command-injection",
@@ -538,8 +526,8 @@
   {
    "name": "cors",
    "path": "standard/exploit/web/cors/SKILL.md",
-   "sha256": "6ae3ed9cf31a9ecbca2bdf06f2958e40b2a68b7796c884fb45f430d420eecd94",
-   "verified": "6ae3ed9cf31a9ecbca2bdf06f2958e40b2a68b7796c884fb45f430d420eecd94"
+   "sha256": "7458ece49624050d27d3b39bfbd5cb87c163547f9929af2a27c8e256021a63cc",
+   "verified": "7458ece49624050d27d3b39bfbd5cb87c163547f9929af2a27c8e256021a63cc"
   },
   {
    "name": "crypto",
@@ -550,8 +538,8 @@
   {
    "name": "csrf",
    "path": "standard/exploit/web/csrf/SKILL.md",
-   "sha256": "ae46d742cc4f8be7b982603c79ef09837669e8f0a72c96cce512b57524116cd1",
-   "verified": "ae46d742cc4f8be7b982603c79ef09837669e8f0a72c96cce512b57524116cd1"
+   "sha256": "4ede4e1deacd7574a34e98ad278484d20d42790c612d4283559796beb3eceeae",
+   "verified": "4ede4e1deacd7574a34e98ad278484d20d42790c612d4283559796beb3eceeae"
   },
   {
    "name": "cve",
@@ -1600,8 +1588,8 @@
   {
    "name": "mfa-bypass",
    "path": "standard/exploit/web/mfa-bypass/SKILL.md",
-   "sha256": "f5a1e85ca022cc7bbd7bbd4dbc4305b726cedec58436f8158f7a24869f27b0df",
-   "verified": "f5a1e85ca022cc7bbd7bbd4dbc4305b726cedec58436f8158f7a24869f27b0df"
+   "sha256": "870b09428e49748b4e0e228231746679b2c017d3bb7238bfbab49c2660923222",
+   "verified": "870b09428e49748b4e0e228231746679b2c017d3bb7238bfbab49c2660923222"
   },
   {
    "name": "nosqli",
@@ -1684,8 +1672,8 @@
   {
    "name": "web-cache-poisoning",
    "path": "standard/exploit/web/web-cache-poisoning/SKILL.md",
-   "sha256": "ecfb25afc7d779d957e6036350658436f699c7d7fcdd889ffda7ecd28c0c8ce9",
-   "verified": "ecfb25afc7d779d957e6036350658436f699c7d7fcdd889ffda7ecd28c0c8ce9"
+   "sha256": "ee62e23a9713def077ff8f1ea78964c0ceae61c75bc8fac20e9c2975e4b3bf60",
+   "verified": "ee62e23a9713def077ff8f1ea78964c0ceae61c75bc8fac20e9c2975e4b3bf60"
   },
   {
    "name": "xpath-xslt",
