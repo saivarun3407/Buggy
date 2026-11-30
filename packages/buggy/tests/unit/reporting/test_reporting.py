@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import csv
+import io
+
 from buggy.tools.reporting.bugcrowd import render_bugcrowd_csv
 from buggy.tools.reporting.executive import render_executive_summary
 from buggy.tools.reporting.hackerone import HackerOneReport, render_hackerone_markdown
@@ -80,6 +83,30 @@ class TestBugcrowd:
         lines = csv.splitlines()
         # Only critical should pass
         assert len(lines) == 2
+
+    def test_the_recommendation_column_reads_remediation_then_recommendation(self) -> None:
+        g = KnowledgeGraph()
+        g.upsert_node(
+            Node.make(
+                NodeKind.VULNERABILITY,
+                "Stored remediation",
+                severity="high",
+                remediation="Escape user input before rendering it.",
+            )
+        )
+        g.upsert_node(
+            Node.make(
+                NodeKind.VULNERABILITY,
+                "Legacy recommendation",
+                severity="high",
+                recommendation="Rotate the exposed key.",
+            )
+        )
+        rows = list(csv.reader(io.StringIO(render_bugcrowd_csv(g, min_severity="low"))))
+        column = rows[0].index("recommendation")
+        recommendations = {row[0]: row[column] for row in rows[1:]}
+        assert recommendations["Stored remediation"] == "Escape user input before rendering it."
+        assert recommendations["Legacy recommendation"] == "Rotate the exposed key."
 
 
 class TestExecutive:
