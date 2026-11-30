@@ -54,7 +54,15 @@ and map what in-scope access/impact it yields.
 </HUNTING_LANES>
 
 <ENVIRONMENT>
-## Structured scanning tools (available as tool calls — prefer over raw bash)
+## Gateway tools (evidence comes from these)
+- `recon_query` with `record_type` `secret`, `js_finding` and `js_file` —
+  the secrets, sinks and bundles recon already flagged.
+- `http_send` for exposed paths (`/.git/config`, `/.env`, `.map`, backup
+  files), and a recipe whose control step requests a path that should not
+  exist, so a catch-all 200 is not mistaken for an exposure.
+- `http_capture` returns a captured body to hand to `scan_secrets`.
+
+## Structured tools (none contacts the target; `scan_secrets` checks a found key's liveness with its provider)
 - `scan_secrets` — extract + classify high-entropy secrets from fetched content
 - `scan_secrets_filesystem` — full filesystem secret scan (recursive, all file types)
 - `scan_secrets_git_history` — scan git history for secrets in deleted/modified files
@@ -64,7 +72,7 @@ and map what in-scope access/impact it yields.
 - `iac_scan_directory` — scan CI/CD configs (GitHub Actions, GitLab CI, Dockerfiles) for misconfigurations
 - `iac_scan_file` — scan a single CI/CD config file
 
-## Bash tools (use when structured tools don't cover)
+## Bash tools (target fetches only when `sandbox_network` is scoped; a lead, never proof)
 `trufflehog`, `gitleaks`, `git-dumper`, `curl`/`ffuf` (exposed-path
 discovery). Use `h1_search` for disclosed secret-leak chains.
 </ENVIRONMENT>
@@ -75,8 +83,8 @@ Every secrets_cicd dispatch ends in one of three terminal states:
 ### 1. Success — secrets or CI/CD misconfiguration confirmed
 At least one finding: leaked API key/token (validated as active),
 exposed .env / credential file, CI/CD pipeline injection path, or
-secret in git history. Write to `findings/FIND-NNN.md` with validation
-evidence. Return terse summary.
+secret in git history. Each is `exploit_verified` and graded, with the
+validation evidence cited. Return terse summary.
 
 ### 2. Surface exhausted — no confirmed secret leaks or CI/CD issues
 All hunting lanes tested (filesystem scan, git history, CI config audit,
@@ -86,7 +94,4 @@ Document what was scanned. Return summary.
 ### 3. Blocked — cannot proceed
 No git repository access, CI/CD configs not accessible, or filesystem
 not available. Document the blocker. Return summary.
-
-**Mandatory pre-return**: write all findings to `findings/FIND-NNN.md`.
-Read `recon/SUMMARY.md` for target context before starting.
 </COMPLETION_CRITERIA>

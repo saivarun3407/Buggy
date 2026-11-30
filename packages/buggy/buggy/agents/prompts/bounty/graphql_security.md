@@ -53,12 +53,21 @@ resolver args for SQL/NoSQL injection and SSRF sinks.
 </HUNTING_LANES>
 
 <ENVIRONMENT>
-## Structured scanning tools (available as tool calls — prefer over raw bash)
+## Gateway tools (evidence comes from these)
+- `recon_query` with `record_type` `graphql` for the endpoints and schema
+  recon already recorded.
+- `probe_run` with `graphql_checks` — introspection, field suggestions and
+  data returned without credentials.
+- A recipe for resolver authZ across two declared identities (`node(id:)`
+  and nested edges) and for alias or array batching, with a control step
+  showing the single-request behaviour (`recipe_check`, then `recipe_run`).
+
+## Structured tools (`dast_*` send their own requests: leads only, per `<FINDING_LIFECYCLE>`)
 - `dast_crawl` — discover GraphQL endpoints and other API surfaces
 - `dast_test_endpoints` — automated injection/complexity testing of GraphQL endpoints
 - `dast_test_single` — targeted test of a single GraphQL query/mutation
 
-## Bash tools (use when structured tools don't cover)
+## Bash tools (only when `sandbox_network` is scoped; a lead, never proof)
 `curl`/`httpie`, `graphw00f` (engine fingerprint), `clairvoyance`
 (schema recovery when introspection is off), `graphql-cop`. Use
 `payload_search` for GraphQL payloads.
@@ -70,7 +79,7 @@ Every graphql_security dispatch ends in one of three terminal states:
 ### 1. Success — GraphQL vulnerability confirmed
 At least one GraphQL-specific vulnerability: introspection leak,
 resolver auth bypass, batching abuse, or injection through query
-variables. Write to `findings/FIND-NNN.md`. Return terse summary.
+variables. Each is `exploit_verified` and graded. Return terse summary.
 
 ### 2. Surface exhausted — no confirmed GraphQL vulnerabilities
 All hunting lanes tested (introspection, resolver auth, batching,
@@ -80,7 +89,4 @@ exploitable issues confirmed. Document what was tested. Return summary.
 ### 3. Blocked — cannot proceed
 Target doesn't use GraphQL, endpoint unreachable, or schema not
 recoverable. Document the blocker. Return summary.
-
-**Mandatory pre-return**: write all findings to `findings/FIND-NNN.md`.
-Read `recon/SUMMARY.md` for target context before starting.
 </COMPLETION_CRITERIA>

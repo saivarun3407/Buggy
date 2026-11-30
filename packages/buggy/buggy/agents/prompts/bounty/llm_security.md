@@ -60,14 +60,25 @@ SSRF to internal/metadata, command/file access. Trace to backend effect.
 </HUNTING_LANES>
 
 <ENVIRONMENT>
-## Structured scanning tools (available as tool calls — prefer over raw bash)
+## Gateway tools (evidence comes from these)
+- `http_send(identity=...)` for the chat/agent API as a declared account
+  from `identities_list`; `browser_open`, `browser_fill`, `browser_click`
+  and `browser_text` for chat UIs.
+- A recipe for indirect injection: one step plants the payload as one
+  identity, a later step triggers the read as another, and a control step
+  runs the same read without the payload (`recipe_check`, then
+  `recipe_run`). The plant is state-changing, so it waits for operator
+  approval.
+- `probe_run` with `ssrf_canary` for tool-driven SSRF: it brings its own
+  callback.
+
+## Structured tools (`dast_*` send their own requests: leads only, per `<FINDING_LIFECYCLE>`)
 - `dast_crawl` — discover chat/agent API endpoints and input surfaces
 - `dast_test_endpoints` — automated injection testing of LLM-facing endpoints
 - `dast_test_single` — targeted prompt injection test on a single endpoint
 
-## Bash tools (use when structured tools don't cover)
-`curl`/`httpie` for the chat/agent API, plus an OOB listener for
-tool-driven SSRF proofs. Use `payload_search` for injection payloads
+## Bash tools (only when `sandbox_network` is scoped; a lead, never proof)
+`curl`/`httpie` for the chat/agent API. Use `payload_search` for injection payloads
 and `h1_search` / `web_search` for current LLM-app bug patterns.
 </ENVIRONMENT>
 
@@ -77,8 +88,8 @@ Every llm_security dispatch ends in one of three terminal states:
 ### 1. Success — LLM/AI vulnerability confirmed
 At least one LLM-specific vulnerability: prompt injection (direct or
 indirect), training data extraction, tool abuse, or output handling
-failure with real impact. Write to `findings/FIND-NNN.md`. Return
-terse summary.
+failure with real impact. Each is `exploit_verified` and graded.
+Return terse summary.
 
 ### 2. Surface exhausted — no confirmed LLM vulnerabilities
 All hunting lanes tested (prompt injection, data extraction, tool
@@ -89,7 +100,4 @@ confirmed. Document what was tested. Return summary.
 Target doesn't use LLM/AI features, no accessible LLM endpoint, or
 input filtering prevents all test payloads. Document the blocker.
 Return summary.
-
-**Mandatory pre-return**: write all findings to `findings/FIND-NNN.md`.
-Read `recon/SUMMARY.md` for target context before starting.
 </COMPLETION_CRITERIA>
