@@ -53,6 +53,47 @@ def test_a_sweep_that_never_ran_is_not_reported_as_run(tmp_path: Path) -> None:
     assert hunt.build_result("acme", outcome, {}, now=1.0)["probes"] == {"ran_sweep": False}
 
 
+# Built with the normalisers so re-normalising in build_result is a no-op.
+SIGNED_IN = hunt._signed_in_result(
+    {
+        "ran": True,
+        "reason": None,
+        "accounts": [{"identity": "alice"}],
+        "urls_reached": 12,
+        "new_inputs": 5,
+        "probes": {"ran_sweep": True, "planned": 8, "ran": 8, "vulnerable": 1, "verified": 1},
+        "state": {"ran_sweep": True, "planned": 4, "ran": 4},
+        "inferred": {"objects": 3, "findings": ["dropped"]},
+    }
+)
+STATE = hunt._probes_result({"ran_sweep": True, "planned": 4, "ran": 4})
+ACCOUNTS = {"enabled": True, "ready": ["alice"], "your_turn": []}
+COVERAGE = [{"class": "injection", "tested": True, "checks": 3, "findings": 1, "reason": ""}]
+
+
+def test_finalize_keeps_the_signed_in_crawl_accounts_state_and_coverage(tmp_path: Path) -> None:
+    prior = {
+        **PRIOR,
+        "signed_in": SIGNED_IN,
+        "accounts": ACCOUNTS,
+        "state": STATE,
+        "coverage": COVERAGE,
+    }
+    outcome = hunt.finalize_outcome(control_with(tmp_path, prior), "acme", args())
+    assert outcome["signed_in"] == SIGNED_IN
+    assert outcome["accounts"] == ACCOUNTS
+    assert outcome["state"] == STATE
+    assert outcome["coverage"] == COVERAGE
+    result = hunt.build_result("acme", outcome, {}, now=1.0)
+    assert result["signed_in"] == SIGNED_IN
+    assert result["accounts"] == ACCOUNTS
+    assert result["state"] == STATE
+    assert result["coverage"] == COVERAGE
+    # The signed-in crawl ran, so "behind the login" is no longer called untested.
+    areas = [item["area"] for item in result["not_tested"]]
+    assert "everything behind the login" not in areas
+
+
 @pytest.mark.parametrize("prior", [None, [], "nonsense", {"recon": "x", "issues": 3}])
 def test_a_missing_or_damaged_result_does_not_invent_a_recon(tmp_path: Path, prior) -> None:
     control = tmp_path

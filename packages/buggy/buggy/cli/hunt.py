@@ -2806,9 +2806,12 @@ def agent_cost(audit: Path, slug: str) -> dict[str, Any] | None:
 def finalize_outcome(control: Path, slug: str, args: argparse.Namespace) -> dict[str, Any]:
     """The outcome of a run whose agent stage happened outside this command.
 
-    Recon, the probe sweep and the access-control check are taken from the
-    result this engagement already has; nothing is run again. The findings
-    are read fresh by the caller, so what the outside agent proved is counted.
+    Recon, the probe sweep, the access-control check, the signed-in crawl, the
+    declared accounts, the state-change sweep and the coverage are taken from the
+    result this engagement already has; nothing is run again. Keeping the
+    signed-in crawl and the accounts is what stops ``not_tested`` claiming nothing
+    behind the login was tested. The findings are read fresh by the caller, so
+    what the outside agent proved is counted.
     """
     try:
         prior = json.loads((control / slug / RESULT_FILE).read_text(encoding="utf-8"))
@@ -2822,9 +2825,15 @@ def finalize_outcome(control: Path, slug: str, args: argparse.Namespace) -> dict
 
     recon, access = section("recon"), section("access")
     probes: dict[str, Any] = section("probes") or {}
+    state: dict[str, Any] = section("state") or {}
+    signed_in, accounts = section("signed_in"), section("accounts")
+    coverage = prior.get("coverage")
     issues: dict[str, Any] = section("issues") or {}
     runner = args.agent_runner if _RUNNER_NAME.match(args.agent_runner or "") else "external"
     kept_probes = probes if probes.get("ran_sweep") else None
+    # build_result re-runs _probes_result on this, which turns any dict into a
+    # ran sweep; pass None so a sweep that did not run stays not-run, as kept_probes does.
+    kept_state = state if state.get("ran_sweep") else None
     agent: dict[str, Any] = {"ran": True, "error": None, "runner": runner}
     disprover = getattr(args, "disprover", "")
     if disprover in DISPROVER_STATES:
@@ -2836,7 +2845,19 @@ def finalize_outcome(control: Path, slug: str, args: argparse.Namespace) -> dict
         "agent_cost": agent_cost(_paths.audit_root(getattr(args, "audit_root", None)), slug),
         "probes": kept_probes,
         "access": access,
-        "not_tested": not_tested(slug, args, kept_probes, access, agents_ran=True),
+        "signed_in": signed_in,
+        "accounts": accounts,
+        "state": kept_state,
+        "coverage": coverage,
+        "not_tested": not_tested(
+            slug,
+            args,
+            kept_probes,
+            access,
+            agents_ran=True,
+            signed_in=signed_in,
+            accounts=accounts,
+        ),
     }
 
 
