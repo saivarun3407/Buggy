@@ -563,13 +563,19 @@ class Workbench:
         return self._guard(run)
 
     def finding_verify(self, engagement: str, finding_id: str) -> dict[str, Any]:
-        """Re-prove a finding. State-changing replays are never forced from here."""
+        """Re-prove a finding.
+
+        A state-changing replay is sent when the gateway's approval hold lets it
+        through: the engagement waives approval (lab mode), or the operator
+        allowed this exact request. Otherwise the gateway files an approval
+        request and the finding stays inconclusive, naming its request id.
+        """
 
         def run() -> dict[str, Any]:
             name = self._engagement(engagement)
             before = self.findings.store.get(name, finding_id)
             outcome = self.findings.verify(
-                name, finding_id, allow_state_change=False, prover=self._prover(name)
+                name, finding_id, allow_state_change=True, prover=self._prover(name)
             )
             finding = outcome.get("finding") or {}
             newly = finding.get("status") == Status.EXPLOIT_VERIFIED.value and (

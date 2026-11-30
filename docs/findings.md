@@ -129,8 +129,12 @@ before the check means anything.
   compare JSON by value, so two users' own records are not "the same".
 - At least one cited capture must be on the endpoint the finding names.
   Evidence from another endpoint proves nothing about this one.
-- A capture that can change state is not re-sent by the verifier; the finding
-  stays `inconclusive` ("needs operator-approved replay").
+- A capture that can change state is re-sent through the gateway's approval
+  hold. In lab mode (`approvals.state_changing: not_required`) it is sent; a
+  request the operator allowed is sent under that approval. Otherwise the
+  gateway files an approval request and the finding stays `inconclusive`
+  ("needs operator-approved replay"), naming the request id. Verify again
+  after `buggy-cli approvals allow`.
 - A cited capture that does not exist in this engagement, or is out of scope
   now, discards the finding.
 - **A finding that came from a recipe** (below) is verified by running the

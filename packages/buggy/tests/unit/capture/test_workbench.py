@@ -11,6 +11,7 @@ from buggy.capture import workbench as workbench_module
 from buggy.capture.gateway import CaptureGateway, GatewayRefusal, Roots
 from buggy.capture.mcp_server import CaptureTools
 from buggy.capture.workbench import Workbench
+from buggy.cli import approvals as approvals_cli
 from buggy.findings import verifier
 from buggy.findings.model import validate
 
@@ -179,3 +180,121 @@ class TestVerifyByProbe:
             lambda: {"vulnerable": "true", "evidence_capture_ids": ["cap-1"]},
         )
         assert outcome.status == "inconclusive"
+
+
+GRAPHQL = "https://app.acme.test/graphql"
+LOGIN = "https://app.acme.test/login"
+# (url, body sent, response, what the response proves, class)
+POST_FINDINGS = {
+    "graphql": (
+        GRAPHQL,
+        '{"query": "{ user(id: 1) { email passwordHash } }"}',
+        {"data": {"user": {"email": "admin@acme.test", "passwordHash": "$2b$10$abc"}}},
+        "passwordHash",
+        "graphql",
+    ),
+    "login_sqli": (
+        LOGIN,
+        "username=admin'--&password=wrong",
+        {"welcome": "admin", "role": "administrator"},
+        '"role": "administrator"',
+        "injection",
+    ),
+}
+
+
+class TestStateChangingFindingsAreReplayed:
+    """finding_verify re-sends a POST through the gateway, whose approval hold decides."""
+
+    def _submit(self, tools: CaptureTools, wb: Workbench, site, case: str) -> str:
+        url, body, response, needle, vuln_class = POST_FINDINGS[case]
+        site.routes[("POST", url)] = (200, response)
+        capture = tools.http_send("acme", "POST", url, body=body)
+        assert capture["status"] == 200, capture
+        claim = {
+            "title": f"{case} on {url}",
+            "class": vuln_class,
+            "severity": "high",
+            "endpoint": url,
+            "method": "POST",
+            "source": "agent:hunter",
+            "remediation": "Bind the request to the caller and parameterise the query.",
+            "assertions": [
+                {
+                    "capture_id": capture["capture_id"],
+                    "expect": {"status": 200, "body_contains": [needle]},
+                }
+            ],
+        }
+        return wb.finding_submit("acme", json.dumps(claim), "hunter:t1")["finding"]["id"]
+
+    @staticmethod
+    def _require_approval(tools: CaptureTools) -> None:
+        roe = tools.gateway.roots.control / "acme" / "roe.json"
+        roe.write_text(json.dumps(_roe()))
+
+    @staticmethod
+    def _allow(tools: CaptureTools, request_id: str) -> None:
+        decisions = tools.gateway.roots.control / "acme" / "approvals" / "decisions.jsonl"
+        approvals_cli.record_decision(decisions, request_id, "allow")
+
+    @pytest.mark.parametrize("case", sorted(POST_FINDINGS))
+    def test_lab_mode_replays_the_post_and_verifies_it(self, bench, case: str) -> None:
+        tools, wb, site, _state, verified = bench
+        finding_id = self._submit(tools, wb, site, case)
+        site.seen.clear()
+
+        outcome = wb.finding_verify("acme", finding_id)
+
+        assert outcome["finding"]["status"] == "exploit_verified", outcome
+        assert [(m, u) for m, u, _h, _b in site.seen] == [("POST", POST_FINDINGS[case][0])]
+        assert [f["id"] for f in verified] == [finding_id]
+
+    @pytest.mark.parametrize("case", sorted(POST_FINDINGS))
+    def test_a_request_the_operator_approved_is_replayed_under_that_approval(
+        self, bench, case: str
+    ) -> None:
+        tools, wb, site, _state, _verified = bench
+        self._require_approval(tools)
+        url, body, *_rest = POST_FINDINGS[case]
+        held = tools.http_send("acme", "POST", url, body=body)
+        assert held["code"] == "APPROVAL_REQUIRED"
+        self._allow(tools, held["request_id"])
+        finding_id = self._submit(tools, wb, site, case)
+        site.seen.clear()
+
+        outcome = wb.finding_verify("acme", finding_id)
+
+        assert outcome["finding"]["status"] == "exploit_verified", outcome
+        replay = tools.gateway.store.get("acme", outcome["verification"]["replay_capture_ids"][0])
+        assert replay is not None and replay.approval_id == held["request_id"]
+        assert len(site.seen) == 1
+
+    @pytest.mark.parametrize("case", sorted(POST_FINDINGS))
+    def test_an_unapproved_replay_files_a_request_and_verifies_once_allowed(
+        self, bench, case: str
+    ) -> None:
+        tools, wb, site, _state, verified = bench
+        finding_id = self._submit(tools, wb, site, case)
+        self._require_approval(tools)
+        site.seen.clear()
+
+        held = wb.finding_verify("acme", finding_id)
+
+        assert held["finding"]["status"] == "inconclusive"
+        assert site.seen == []
+        requests_file = tools.gateway.roots.audit / "acme" / "approvals" / "requests.jsonl"
+        (request,) = [json.loads(line) for line in requests_file.read_text().splitlines()]
+        assert request["tool_args_redacted"]["method"] == "POST"
+        assert any(
+            f"APPROVAL_REQUIRED (approval request {request['request_id']})" in reason
+            for reason in held["finding"]["verification"]["reasons"]
+        )
+        assert verified == []
+
+        self._allow(tools, request["request_id"])
+        approved = wb.finding_verify("acme", finding_id)
+
+        assert approved["finding"]["status"] == "exploit_verified", approved
+        assert [m for m, *_rest in site.seen] == ["POST"]
+        assert [f["id"] for f in verified] == [finding_id]
