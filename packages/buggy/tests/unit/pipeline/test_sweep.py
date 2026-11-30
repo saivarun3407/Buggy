@@ -70,15 +70,14 @@ class TestParameters:
                 "location": "query",
             }
 
-    def test_only_get_query_parameters_are_planned(self) -> None:
+    def test_body_and_non_get_query_parameters_are_not_planned(self) -> None:
+        # Bodies and non-GET requests are left to the state-changing sweep; path,
+        # header and cookie locations are covered by their own tests below.
         url = "https://a.test/items"
         records = {
             "parameter": [
                 parameter(url, "body_field", location="body", method="POST"),
                 parameter(url, "posted", method="POST"),
-                parameter(url, "id", location="path", hints=["id-like"]),
-                parameter(url, "X-Trace", location="header"),
-                parameter(url, "sid", location="cookie"),
             ]
         }
         assert steps(records) == []
@@ -209,6 +208,61 @@ class TestPathParameters:
             "parameter": [
                 parameter("https://a.test/users/{id}", "id", location="path", hints=["id-like"])
             ]
+        }
+        assert steps(records) == []
+
+
+class TestHeaderAndCookieParameters:
+    def test_a_plain_header_parameter_gets_the_text_probes(self) -> None:
+        records = {
+            "parameter": [
+                parameter(
+                    "https://a.test/track", "X-Forwarded-For", location="header", example="1.2.3.4"
+                )
+            ]
+        }
+        plan = steps(records)
+        assert sorted(s["probe"] for s in plan) == ["sqli", "ssti", "xss_reflected"]
+        for step in plan:
+            assert step["params"] == {
+                "url": "https://a.test/track",
+                "parameter": "X-Forwarded-For",
+                "method": "GET",
+                "location": "header",
+                "value": "1.2.3.4",
+            }
+
+    def test_a_plain_cookie_parameter_is_probed(self) -> None:
+        records = {
+            "parameter": [parameter("https://a.test/", "theme", location="cookie", example="dark")]
+        }
+        plan = steps(records)
+        assert {s["params"]["location"] for s in plan} == {"cookie"}
+        assert all(s["params"]["value"] == "dark" for s in plan)
+
+    def test_a_file_like_header_gets_the_path_probes(self) -> None:
+        records = {
+            "parameter": [
+                parameter("https://a.test/r", "X-Template", location="header", hints=["file-like"])
+            ]
+        }
+        assert sorted(s["probe"] for s in steps(records)) == ["path_traversal", "rfi"]
+
+    @pytest.mark.parametrize(
+        ("name", "location", "hints"),
+        [
+            ("Authorization", "header", []),
+            ("X-Api-Key", "header", []),
+            ("Cookie", "header", []),
+            ("sessionid", "cookie", []),
+            ("sid", "cookie", []),
+            ("csrf_token", "cookie", []),
+            ("access_token", "cookie", ["auth-like"]),
+        ],
+    )
+    def test_a_credential_header_or_cookie_is_never_probed(self, name, location, hints) -> None:
+        records = {
+            "parameter": [parameter("https://a.test/x", name, location=location, hints=hints)]
         }
         assert steps(records) == []
 

@@ -8,8 +8,9 @@ positive result is queued, re-proven and graded there, by code.
 
 Only what cannot change state is planned:
 
-* query-string parameters of ``GET`` requests, and path segments (for the
-  probes that can inject one), never a body, a header or a cookie;
+* query-string parameters of ``GET`` requests, path segments (for the probes
+  that can inject one), and non-credential request headers and cookies, never
+  a request body or an auth header or cookie;
 * never a parameter that looks like a credential (hint ``auth-like``, or an
   example the pipeline redacted);
 * only probes whose requests are read-only: ``sqli`` (no time payloads),
@@ -52,6 +53,15 @@ MAX_BUDGET = 500
 MAX_URLS_PER_NAME = 2
 #: Probes that can inject a path segment (the others take only query/body/form).
 PATH_PROBES = frozenset({"path_traversal", "rfi", "open_redirect", "xss_reflected"})
+#: A header or cookie name whose value is a credential is never probed, so a
+#: live session or login is never sent an injection payload. This is on top of
+#: the recon ``auth-like`` hint and a redacted example, which catch most; it
+#: adds the names recon does not flag (``Authorization``, a bare ``sid``).
+_CREDENTIAL_LOCATION = re.compile(
+    r"auth|session|sessid|token|secret|bearer|jwt|credential|csrf|xsrf|api[_-]?key"
+    r"|password|passwd|signature|cookie|(?:^|[_-])sid(?:$|[_-])",
+    re.IGNORECASE,
+)
 MAX_SERVICES = 10
 MAX_GRAPHQL = 5
 #: Pages that get a ``clickjacking`` run, at most.
@@ -168,6 +178,33 @@ def _path_parameters(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _is_credential_location(name: str, hints: list[str], example: str) -> bool:
+    """Whether a header or cookie named ``name`` carries a credential and must not be probed."""
+    return (
+        "auth-like" in hints or example == REDACTED or _CREDENTIAL_LOCATION.search(name) is not None
+    )
+
+
+def _header_cookie_parameters(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Non-credential header and cookie parameters, each with its ``location`` kept."""
+    out: list[dict[str, Any]] = []
+    for record in records:
+        attrs = _attrs(record)
+        url = _http_url(attrs.get("url"))
+        name = str(attrs.get("name") or "")
+        location = attrs.get("location")
+        if not url or not name or location not in ("header", "cookie"):
+            continue
+        example = str(attrs.get("example") or "")
+        hints = [str(h) for h in attrs.get("hints") or [] if isinstance(h, str)]
+        if _is_credential_location(name, hints, example):
+            continue
+        out.append(
+            {"url": url, "name": name, "example": example, "hints": hints, "location": location}
+        )
+    return out
+
+
 def _with_siblings(url: str, parameters: list[dict[str, Any]], target: str, value: str) -> str:
     """The URL with the target parameter and its siblings' known values in the query.
 
@@ -239,6 +276,25 @@ def _parameter_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         "value": parameter["example"] or DEFAULT_VALUE.get(probe, "test"),
                     },
                     "why": _reason("path", parameter),
+                }
+            )
+    for parameter in _header_cookie_parameters(records):
+        url, host = parameter["url"], urlsplit(parameter["url"]).netloc.lower()
+        for probe in probes_for(parameter["hints"]):
+            if not within_cap(url, parameter["name"], probe):
+                continue
+            steps.append(
+                {
+                    "probe": probe,
+                    "host": host,
+                    "params": {
+                        "url": url,
+                        "parameter": parameter["name"],
+                        "method": "GET",
+                        "location": parameter["location"],
+                        "value": parameter["example"] or DEFAULT_VALUE.get(probe, "test"),
+                    },
+                    "why": _reason(parameter["location"], parameter),
                 }
             )
     return steps

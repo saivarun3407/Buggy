@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from buggy.capture import recipes
 from buggy.capture.export import (
     CAPTURES_FILE,
     HAR_FILE,
@@ -386,6 +387,17 @@ class TestHar:
         # The one difference between the two modes is the credential.
         shown = _har_header(request, "Authorization")
         assert shown == (["<redacted>"] if redact else [f"Bearer {CALLER_BEARER}"])
+
+    def test_a_repeated_set_cookie_header_is_extracted_without_a_newline(self, env) -> None:
+        # The gateway keeps repeated Set-Cookie headers one per line; a recipe
+        # that extracts the header reads one cookie, never a value with a
+        # newline a later request would reject as header injection.
+        gateway, _site, _roots = env
+        capture = _mixed_captures(gateway)["session"]
+        assert capture.response_headers["Set-Cookie"].count("\n") == 1
+        extracted = recipes.extract({"from": "header", "name": "set-cookie"}, capture)
+        assert extracted == f"sid={ISSUED_COOKIE}; Path=/; HttpOnly"
+        assert "\n" not in extracted
 
     def test_cookies_and_repeated_set_cookie_headers(self, env) -> None:
         gateway, _site, _roots = env

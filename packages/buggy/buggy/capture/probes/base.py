@@ -127,6 +127,34 @@ def headers_of(value: Any, name: str = "headers") -> dict[str, str]:
     return {str(k): str(v) for k, v in value.items()}
 
 
+def with_header(headers: dict[str, str], name: str, value: str) -> dict[str, str]:
+    """``headers`` with ``name`` set to ``value``, replacing any existing one (case-insensitively)."""
+    out = {k: v for k, v in headers.items() if k.lower() != name.lower()}
+    out[name] = value
+    return out
+
+
+def with_cookie(headers: dict[str, str], name: str, value: str) -> dict[str, str]:
+    """``headers`` with the cookie ``name=value`` set in the ``Cookie`` header.
+
+    The payload replaces a cookie of the same name and keeps the others, so a
+    probe tests one cookie while the request still carries the rest.
+    """
+    jar: dict[str, str] = {}
+    out: dict[str, str] = {}
+    for key, raw in headers.items():
+        if key.lower() == "cookie":
+            for pair in raw.split(";"):
+                cookie, _, cookie_value = pair.strip().partition("=")
+                if cookie:
+                    jar[cookie] = cookie_value
+        else:
+            out[key] = raw
+    jar[name] = value
+    out["Cookie"] = "; ".join(f"{k}={v}" for k, v in jar.items())
+    return out
+
+
 def ok(capture: Capture) -> bool:
     return capture.status is not None and 200 <= capture.status < 300 and not capture.error
 
@@ -249,4 +277,6 @@ __all__ = [
     "set_path",
     "similarity",
     "text",
+    "with_cookie",
+    "with_header",
 ]
