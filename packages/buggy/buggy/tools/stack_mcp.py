@@ -491,6 +491,18 @@ async def browser_cookies() -> str:
     return await _engagement_call("browser", "browser_cookies")
 
 
+@tool
+async def browser_screenshot() -> str:
+    """A PNG screenshot of the open page's viewport, base64-encoded."""
+    return await _engagement_call("browser", "browser_screenshot")
+
+
+@tool
+async def browser_close() -> str:
+    """Close the browser session: the next browser_open starts with no cookies or storage."""
+    return await _engagement_call("browser", "browser_close")
+
+
 # ── findings, queue, evidence ────────────────────────────────────────
 
 
@@ -823,6 +835,8 @@ _BY_SERVER: dict[str, list[Any]] = {
         browser_html,
         browser_requests,
         browser_cookies,
+        browser_screenshot,
+        browser_close,
     ],
 }
 
