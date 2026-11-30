@@ -245,6 +245,16 @@ class TestValidation:
         }
         assert recipes.check(read_only_recipe())["state_changing"] is False
 
+    def test_a_recipe_may_declare_the_findings_it_chains(self) -> None:
+        recipe = recipes.validate(
+            order_recipe(chains_findings=["F-00000000a001", "F-00000000b002"])
+        )
+        assert recipe.data["chains_findings"] == ["F-00000000a001", "F-00000000b002"]
+        assert "chains_findings" not in recipes.validate(order_recipe()).data
+        with pytest.raises(recipes.RecipeError) as exc:
+            recipes.validate(order_recipe(chains_findings=["", "x"]))
+        assert exc.value.path == "chains_findings[0]"
+
     @pytest.mark.parametrize(
         ("mutate", "path", "words"),
         [

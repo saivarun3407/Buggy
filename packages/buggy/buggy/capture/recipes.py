@@ -120,8 +120,12 @@ RECIPE_KEYS = frozenset(
         "state_changing",
         # The rule the check tests ("a user can read only their own order"); optional.
         "invariant",
+        # Ids of the findings this recipe chains together when it proves them; optional.
+        "chains_findings",
     }
 )
+#: Findings a recipe's declared chain may name; a longer chain is not a real path.
+MAX_CHAINS_FINDINGS = 16
 STEP_KEYS = frozenset({"id", "method", "url", "headers", "body", "identity", "extract", "expect"})
 EXPECT_KEYS = frozenset({"status", "body_contains", "body_not_contains"})
 
@@ -293,6 +297,16 @@ def _strings(value: Any, path: str) -> list[str]:
     for index, item in enumerate(value):
         _str(item, f"{path}[{index}]", MAX_SHORT)
     return list(value)
+
+
+def _chains_findings(value: Any) -> list[str]:
+    """The optional ids of the findings a recipe chains together; ``[]`` when absent."""
+    if value is None:
+        return []
+    found = _strings(value, "chains_findings")
+    if len(found) > MAX_CHAINS_FINDINGS:
+        raise RecipeError("chains_findings", f"must name at most {MAX_CHAINS_FINDINGS} findings")
+    return found
 
 
 def placeholders(template: str) -> list[tuple[str, list[str]]]:
@@ -523,6 +537,7 @@ def validate(recipe: Any) -> Recipe:
     parameter = _str(raw.get("parameter"), "parameter", MAX_SHORT, required=False)
     remediation = _str(raw.get("remediation"), "remediation", MAX_TEXT, minimum=MIN_REMEDIATION)
     invariant = _str(raw.get("invariant"), "invariant", MAX_TITLE, required=False).strip()
+    chains_findings = _chains_findings(raw.get("chains_findings"))
     declared = raw.get("state_changing", False)
     if not isinstance(declared, bool):
         raise RecipeError("state_changing", "must be true or false")
@@ -569,6 +584,8 @@ def validate(recipe: Any) -> Recipe:
         data["parameter"] = parameter
     if invariant:
         data["invariant"] = invariant
+    if chains_findings:
+        data["chains_findings"] = chains_findings
     if declared:
         data["state_changing"] = True
     return Recipe(

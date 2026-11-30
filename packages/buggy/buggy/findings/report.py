@@ -641,7 +641,9 @@ def _chains(chains: dict[str, Any] | None) -> list[dict[str, Any]]:
             "to": _s(row.get("to")),
             "capability": _s(row.get("capability")),
             "text": _s(row.get("text")),
-            "proven": False,
+            "proven": bool(row.get("proven")),
+            "finding_id": _s(row.get("finding_id")),
+            "findings": [_s(item) for item in row.get("findings") or []],
         }
         for row in rows or []
         if isinstance(row, dict)
@@ -883,14 +885,21 @@ def to_markdown(report: Report) -> str:
         )
     else:
         out.append("None.")
-    if report.get("chains") or report.get("open_needs"):
+    proven_chains = [chain for chain in report.get("chains") or [] if chain.get("proven")]
+    lead_chains = [chain for chain in report.get("chains") or [] if not chain.get("proven")]
+    if proven_chains:
+        out.extend(["", "## Proven attack chains", ""])
+        out.append("Each chain below was proven end to end by the verified finding named in it.")
+        out.append("")
+        out.extend(f"- {md_inline(chain['text'])}" for chain in proven_chains)
+    if lead_chains or report.get("open_needs"):
         out.extend(["", "## Possible chains (leads to test, not proven)", ""])
         out.append(
             "One proven finding gives what another needs. Each line is a lead to test; "
             "none of them is a finding."
         )
         out.append("")
-        out.extend(f"- {md_inline(chain['text'])}" for chain in report.get("chains") or [])
+        out.extend(f"- {md_inline(chain['text'])}" for chain in lead_chains)
         for need in report.get("open_needs") or []:
             out.append(
                 f"- Open need: {md_inline(need['means'])} (needed by "
@@ -1131,13 +1140,23 @@ def to_html(report: Report) -> str:
         )
     else:
         parts.append("<p>None.</p>")
-    if report.get("chains") or report.get("open_needs"):
+    proven_chains = [chain for chain in report.get("chains") or [] if chain.get("proven")]
+    lead_chains = [chain for chain in report.get("chains") or [] if not chain.get("proven")]
+    if proven_chains:
+        parts.append("<h2>Proven attack chains</h2>")
+        parts.append(
+            "<p>Each chain below was proven end to end by the verified finding named in it.</p>"
+        )
+        parts.append(
+            "<ul>" + "".join(f"<li>{_h(chain['text'])}</li>" for chain in proven_chains) + "</ul>"
+        )
+    if lead_chains or report.get("open_needs"):
         parts.append("<h2>Possible chains (leads to test, not proven)</h2>")
         parts.append(
             "<p>One proven finding gives what another needs. Each line is a lead to test; "
             "none of them is a finding.</p>"
         )
-        items = [f"<li>{_h(chain['text'])}</li>" for chain in report.get("chains") or []]
+        items = [f"<li>{_h(chain['text'])}</li>" for chain in lead_chains]
         items += [
             f"<li>Open need: {_h(need['means'])} (needed by {_h(', '.join(need['needed_by']))}; "
             f"given by {_h(', '.join(need['classes_that_give_it']) or 'no known class')})</li>"

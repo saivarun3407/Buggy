@@ -72,6 +72,8 @@ MAX_SHORT = 500
 MAX_EXPECT_STRINGS = 20
 MAX_INVARIANT = 300
 MIN_INVARIANT = 12
+#: Findings a proven chain may name; a chain longer than this is not a real path.
+MAX_CHAINS_FINDINGS = 16
 
 #: Classes whose agent-made findings must name the invariant they break and the
 #: entry point a user reaches first (``buggy.findings.service``). A probe's
@@ -230,6 +232,9 @@ class Finding:
     invariant: str = ""
     #: The request a user can reach first on the way to the bug. Optional.
     entry_point: str = ""
+    #: Ids of the findings this one chains together, once it is proven end to
+    #: end. Empty unless the finding is a proven multi-finding attack chain.
+    chains_findings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -258,6 +263,7 @@ class Finding:
             "updated_at": self.updated_at,
             "invariant": self.invariant,
             "entry_point": self.entry_point,
+            "chains_findings": list(self.chains_findings),
         }
 
 
@@ -555,6 +561,9 @@ def validate(data: Any) -> Finding:
     remediation = _text(data, "remediation", errors, limit=MAX_TEXT)
     invariant = " ".join(_text(data, "invariant", errors, limit=MAX_INVARIANT).split())
     entry_point = _text(data, "entry_point", errors, limit=MAX_SHORT)
+    chains_findings = _string_list(
+        data.get("chains_findings"), "chains_findings", errors, limit=MAX_CHAINS_FINDINGS
+    )
     assertions = _assertions(data.get("assertions"), errors)
 
     status = _text(data, "status", errors, default=Status.CANDIDATE.value).lower()
@@ -612,6 +621,7 @@ def validate(data: Any) -> Finding:
         updated_at=updated_at,
         invariant=invariant,
         entry_point=entry_point,
+        chains_findings=chains_findings,
     )
 
 

@@ -70,7 +70,8 @@ CREATE TABLE IF NOT EXISTS findings (
     retest TEXT NOT NULL DEFAULT '{}',
     fixed_at REAL NOT NULL DEFAULT 0,
     invariant TEXT NOT NULL DEFAULT '',
-    entry_point TEXT NOT NULL DEFAULT ''
+    entry_point TEXT NOT NULL DEFAULT '',
+    chains_findings TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS findings_engagement ON findings (engagement, status);
 CREATE TABLE IF NOT EXISTS lead_ledger (
@@ -128,6 +129,7 @@ _MIGRATIONS = {
     "fixed_at": "ALTER TABLE findings ADD COLUMN fixed_at REAL NOT NULL DEFAULT 0",
     "invariant": "ALTER TABLE findings ADD COLUMN invariant TEXT NOT NULL DEFAULT ''",
     "entry_point": "ALTER TABLE findings ADD COLUMN entry_point TEXT NOT NULL DEFAULT ''",
+    "chains_findings": "ALTER TABLE findings ADD COLUMN chains_findings TEXT NOT NULL DEFAULT '[]'",
 }
 _CLAIM_COLUMNS = frozenset({"claimed_by", "claimed_at"})
 _RETEST_COLUMNS = frozenset({"retest", "fixed_at"})
@@ -305,6 +307,9 @@ class FindingStore:
             # A read-only store written before these columns existed has none.
             invariant=str(row["invariant"] or "") if "invariant" in row.keys() else "",
             entry_point=str(row["entry_point"] or "") if "entry_point" in row.keys() else "",
+            chains_findings=tuple(json.loads(row["chains_findings"] or "[]"))
+            if "chains_findings" in row.keys()
+            else (),
         )
 
     @staticmethod
@@ -380,8 +385,8 @@ class FindingStore:
                 "INSERT INTO findings (id, engagement, title, class, cwe, severity, endpoint, "
                 "method, parameter, source, description, remediation, assertions, status, "
                 "verification, grade, grade_reasons, created_at, updated_at, invariant, "
-                "entry_point) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "entry_point, chains_findings) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET title = excluded.title, class = excluded.class, "
                 "cwe = excluded.cwe, severity = excluded.severity, endpoint = excluded.endpoint, "
                 "method = excluded.method, parameter = excluded.parameter, "
@@ -390,7 +395,7 @@ class FindingStore:
                 "status = excluded.status, verification = excluded.verification, "
                 "grade = excluded.grade, grade_reasons = excluded.grade_reasons, "
                 "updated_at = excluded.updated_at, invariant = excluded.invariant, "
-                "entry_point = excluded.entry_point "
+                "entry_point = excluded.entry_point, chains_findings = excluded.chains_findings "
                 "WHERE findings.engagement = excluded.engagement",
                 (
                     finding.id,
@@ -414,6 +419,7 @@ class FindingStore:
                     now,
                     finding.invariant,
                     finding.entry_point,
+                    json.dumps(list(finding.chains_findings)),
                 ),
             )
             if cur.rowcount != 1:
