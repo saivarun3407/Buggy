@@ -6,13 +6,15 @@ writes a file, and the same input gives byte-identical output.
 
 What the report may call what:
 
-* ``findings``   - ``exploit_verified`` only: the independent verifier re-sent
-  every cited request and every assertion held on the fresh response. These are
-  the only items counted by severity and the only items any heading calls a
-  vulnerability or a finding.
-* ``unverified`` - ``source_verified`` (a reviewer's note, nothing replayed) and
-  ``inconclusive`` (a replay did not hold, or could not be made), each labelled,
-  with the verifier's reasons.
+* ``findings``   - ``exploit_verified`` the grader cleared to submit (or left
+  ungraded when grading was off): the independent verifier re-sent every cited
+  request and every assertion held on the fresh response. These are the only
+  items counted by severity and the only items any heading calls a vulnerability
+  or a finding.
+* ``unverified`` - a proven finding the grader held or discarded, labelled
+  ``proven, not reportable`` with its grade reason; ``source_verified`` (a
+  reviewer's note, nothing replayed); and ``inconclusive`` (a replay did not
+  hold, or could not be made), each labelled, with the verifier's reasons.
 * ``leads``      - ``candidate``: claims nobody has tried to prove yet.
 * ``discarded``  - a count only.
 
@@ -59,11 +61,21 @@ WINDOW_CHARS = 1500
 #: Body characters a proof step reads from a capture before cutting its window.
 _STEP_BODY_CHARS = 64 * 1024
 
+#: Status of a finding the verifier re-proved but the grader held or discarded:
+#: it is proven, but not a reportable finding, so it sits with the unverified
+#: items rather than the findings.
+PROVEN_NOT_REPORTABLE = "proven, not reportable"
+#: A graded finding is reportable when the grader cleared it to submit, or when
+#: grading was off and it was never graded (the empty grade).
+_REPORTABLE_GRADES = frozenset({"", "submit"})
+
 LABELS: dict[str, str] = {
     Status.SOURCE_VERIFIED.value: "source-verified: reviewed by a person or source analysis, "
     "not re-proved by a replay",
     Status.INCONCLUSIVE.value: "inconclusive: not proven; the replay did not hold or could not "
     "be made",
+    PROVEN_NOT_REPORTABLE: "proven, not reportable: the verifier re-proved it, but the grader "
+    "held or discarded it",
 }
 
 METHOD = (
@@ -79,6 +91,9 @@ METHOD = (
 )
 
 _UNVERIFIED_ORDER = (Status.SOURCE_VERIFIED.value, Status.INCONCLUSIVE.value)
+#: Order of the "not proven by replay" section: a proven-but-held item first (it
+#: was re-proved), then the items a replay never re-proved.
+_NOT_PROVEN_ORDER = (PROVEN_NOT_REPORTABLE, *_UNVERIFIED_ORDER)
 
 
 # ── helpers ─────────────────────────────────────────────────────────
@@ -436,6 +451,21 @@ def _grade(finding: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _held_proven(finding: dict[str, Any]) -> dict[str, Any]:
+    """A proven finding the grader held or discarded, shaped like an unverified item."""
+    grade = _grade(finding)
+    first = grade["reasons"][0] if grade["reasons"] else "not graded yet"
+    return {
+        **_base(finding),
+        "status": PROVEN_NOT_REPORTABLE,
+        "label": LABELS[PROVEN_NOT_REPORTABLE],
+        "description": _s(finding.get("description")),
+        "remediation": _s(finding.get("remediation")),
+        "verifier_reasons": ["Proven, not reportable: " + first],
+        "grade": grade,
+    }
+
+
 RETEST_WORDS = {
     "fixed": "fixed",
     "still_vulnerable": "still vulnerable",
@@ -507,6 +537,7 @@ def build(
     date (:meth:`buggy.findings.ruled_out.Ledger.due`); both are optional.
     """
     verified: list[dict[str, Any]] = []
+    held_proven: list[dict[str, Any]] = []
     unverified: list[dict[str, Any]] = []
     leads: list[dict[str, Any]] = []
     discarded = other_engagement = unrecognised = 0
@@ -521,6 +552,9 @@ def build(
         verification = finding.get("verification") or {}
         reasons = [_s(reason) for reason in verification.get("reasons") or []]
         if status == Status.EXPLOIT_VERIFIED.value:
+            if _s(finding.get("grade")) not in _REPORTABLE_GRADES:
+                held_proven.append(_held_proven(finding))
+                continue
             verified.append(
                 {
                     **_base(finding),
@@ -559,7 +593,8 @@ def build(
             unrecognised += 1
 
     verified.sort(key=_order)
-    unverified.sort(key=lambda item: (_UNVERIFIED_ORDER.index(item["status"]), *_order(item)))
+    unverified = held_proven + unverified
+    unverified.sort(key=lambda item: (_NOT_PROVEN_ORDER.index(item["status"]), *_order(item)))
     leads.sort(key=_order)
     by_severity = {severity: 0 for severity in SEVERITIES}
     for item in verified:
@@ -573,6 +608,7 @@ def build(
             "complete": bool(complete),
             "verified": len(verified),
             "verified_by_severity": by_severity,
+            "held_proven": len(held_proven),
             "source_verified": sum(i["status"] == Status.SOURCE_VERIFIED.value for i in unverified),
             "inconclusive": sum(i["status"] == Status.INCONCLUSIVE.value for i in unverified),
             "candidates": len(leads),
@@ -1117,6 +1153,7 @@ __all__ = [
     "EXCERPT_CHARS",
     "LABELS",
     "METHOD",
+    "PROVEN_NOT_REPORTABLE",
     "REPORT_FORMAT",
     "WINDOW_CHARS",
     "Report",

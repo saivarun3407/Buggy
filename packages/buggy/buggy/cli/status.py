@@ -339,6 +339,7 @@ def _findings_section(fetch: Fetch, engagement: str) -> dict[str, Any]:
                     "title": str(finding.get("title") or ""),
                     "severity": str(finding.get("severity") or ""),
                     "class": str(finding.get("class") or ""),
+                    "grade": str(finding.get("grade") or ""),
                 }
             )
     verified.sort(key=lambda item: (_severity_rank(item["severity"]), item["id"]))

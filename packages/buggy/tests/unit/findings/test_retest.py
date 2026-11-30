@@ -98,6 +98,7 @@ def verified_idor(env: Env, url: str = ORDER) -> str:
         "method": "GET",
         "parameter": "id",
         "source": "agent:hunter",
+        "remediation": "Check that the order belongs to the caller before returning it.",
         "assertions": [
             {
                 "capture_id": owner.id,

@@ -86,6 +86,10 @@ Every run that gets past the scope step writes
 
 #: Most severe first; the order ``--fail-on`` thresholds are read in.
 SEVERITIES = ("critical", "high", "medium", "low", "info")
+#: A proven finding is reportable, and counts toward the ``--fail-on`` gate, when
+#: the grader cleared it to submit or left it ungraded (grading off). Mirrors
+#: ``buggy.findings.report``; held or discarded grades do not count.
+REPORTABLE_GRADES = frozenset({"", "submit"})
 RESULT_FILE = "hunt-result.json"
 #: What the launcher's disprover pass did (``--finalize --disprover``): it judged the
 #: agent-made findings, there were none, it could not run (no ``claude``), or it failed.
@@ -1533,18 +1537,6 @@ def _browser(tool: str, engagement: str, **arguments: Any) -> dict[str, Any]:
     return call_mcp_sync("browser", tool, {"engagement": engagement, **arguments})
 
 
-def _grade_decision(finding: dict[str, Any]) -> str:
-    grade = finding.get("grade")
-    return str(grade.get("decision") or "") if isinstance(grade, dict) else ""
-
-
-def _grade_reason(finding: dict[str, Any]) -> str:
-    grade = finding.get("grade")
-    reasons = grade.get("reasons") if isinstance(grade, dict) else None
-    first = str(reasons[0]) if isinstance(reasons, list) and reasons else "not graded yet"
-    return first[:200]
-
-
 def write_proof_and_word(
     control: Path, audit: Path, engagement: str, result: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1578,26 +1570,14 @@ def write_proof_and_word(
         report["agent_cost"] = str(cost["line"])
     images: dict[str, bytes] = {}
     videos: dict[str, str] = {}
-    # Evidence is for valid bugs only: re-proven AND graded as reportable. A
-    # proven finding the grader held (a duplicate, outside the program's rules,
-    # no real impact) stays in the report as "not reportable" with the reason,
-    # and gets no video and no log bundle.
-    proven = [f for f in report.get("findings") or [] if isinstance(f, dict) and f.get("id")]
-    findings = [f for f in proven if _grade_decision(f) == "submit"]
-    held = [f for f in proven if _grade_decision(f) != "submit"]
-    report["findings"] = findings
-    report["unverified"] = [
-        *(
-            {
-                **f,
-                "status": "proven, not reportable",
-                "verifier_reasons": ["Proven, not reportable: " + _grade_reason(f)],
-            }
-            for f in held
-        ),
-        *(u for u in report.get("unverified") or [] if isinstance(u, dict)),
-    ]
-    out["valid"], out["held"] = len(findings), len(held)
+    # build() already partitioned the report: report["findings"] holds only the
+    # reportable findings, and a proven-but-held finding is listed with the
+    # unverified items. Evidence is for the reportable findings; a held one gets
+    # no video and no log bundle.
+    findings = [f for f in report.get("findings") or [] if isinstance(f, dict) and f.get("id")]
+    summary = report.get("summary")
+    out["valid"] = len(findings)
+    out["held"] = int(summary.get("held_proven") or 0) if isinstance(summary, dict) else 0
     for finding in findings[:MAX_PROOF_VIDEOS]:
         finding_id = str(finding["id"])
         folder = f"audit/{engagement}/evidence/{finding_id}"
@@ -1846,24 +1826,36 @@ def status_sections(slug: str, control: Path) -> dict[str, Any]:
 def count_findings(section: Any) -> dict[str, Any]:
     """Finding counts from the ``findings`` section of a status snapshot.
 
-    An unavailable section counts as zero and says ``"available": false``. An
-    exploit-verified finding whose severity is not one of the five is counted
-    under ``unknown`` rather than dropped.
+    ``exploit_verified`` counts every re-proved finding by severity;
+    ``reportable`` counts only those the grader cleared to submit (or left
+    ungraded when grading was off), and ``held_proven`` counts the rest, the
+    proven findings the grader held or discarded. The ``--fail-on`` gate reads
+    ``reportable``. An unavailable section counts as zero and says
+    ``"available": false``. An exploit-verified finding whose severity is not one
+    of the five is counted under ``unknown`` rather than dropped.
     """
     section = section if isinstance(section, dict) else {}
     counts: dict[str, Any] = {
         "available": bool(section.get("available")),
         "exploit_verified": dict.fromkeys(SEVERITIES, 0),
+        "reportable": dict.fromkeys(SEVERITIES, 0),
+        "held_proven": 0,
         "inconclusive": 0,
         "candidates": 0,
     }
     if not counts["available"]:
         return counts
-    verified = counts["exploit_verified"]
+    verified, reportable = counts["exploit_verified"], counts["reportable"]
     for item in section.get("exploit_verified") or []:
-        severity = str(item.get("severity") or "").lower() if isinstance(item, dict) else ""
+        if not isinstance(item, dict):
+            continue
+        severity = str(item.get("severity") or "").lower()
         key = severity if severity in SEVERITIES else "unknown"
         verified[key] = verified.get(key, 0) + 1
+        if str(item.get("grade") or "") in REPORTABLE_GRADES:
+            reportable[key] = reportable.get(key, 0) + 1
+        else:
+            counts["held_proven"] += 1
     by_status = section.get("by_status")
     by_status = by_status if isinstance(by_status, dict) else {}
     counts["inconclusive"] = int(by_status.get("inconclusive") or 0)
@@ -1983,15 +1975,18 @@ def build_result(
 def gate_count(result: dict[str, Any], fail_on: str | None, include_issues: bool) -> int:
     """How many things are at or above ``fail_on``; 0 without a threshold.
 
-    Exploit-verified findings always count, known issues only with
-    ``include_issues``. A verified finding of unknown severity meets every
-    threshold: a gate does not pass on a finding it cannot rank.
+    Reportable findings always count, known issues only with ``include_issues``.
+    A proven finding the grader held or discarded does not count. A reportable
+    finding of unknown severity meets every threshold: a gate does not pass on a
+    finding it cannot rank.
     """
     if not fail_on:
         return 0
     at_or_above = SEVERITIES[: SEVERITIES.index(fail_on) + 1]
-    verified = result["findings"]["exploit_verified"]
-    count = sum(verified.get(severity, 0) for severity in at_or_above) + verified.get("unknown", 0)
+    reportable = result["findings"]["reportable"]
+    count = sum(reportable.get(severity, 0) for severity in at_or_above) + reportable.get(
+        "unknown", 0
+    )
     if include_issues:
         count += sum(result["issues"].get(severity, 0) for severity in at_or_above)
     return count

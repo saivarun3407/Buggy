@@ -22,7 +22,15 @@ import pytest
 
 from buggy.capture.store import REDACTED, Capture, sha256_hex
 from buggy.findings.model import finding_id
-from buggy.findings.report import EXCERPT_CHARS, build, md_inline, to_html, to_json, to_markdown
+from buggy.findings.report import (
+    EXCERPT_CHARS,
+    PROVEN_NOT_REPORTABLE,
+    build,
+    md_inline,
+    to_html,
+    to_json,
+    to_markdown,
+)
 
 ENG = "acme"
 BASE = "https://app.acme.test"
@@ -182,8 +190,8 @@ IDOR = finding(
     reasons=["all 2 assertion(s) passed on a fresh replay"],
     description="Bob reads Alice's order.",
     remediation="Check that the order belongs to the caller before returning it.",
-    grade="hold",
-    grade_reasons=["Rule 5 (duplicates): already reported by scanner template idor-check."],
+    grade="submit",
+    grade_reasons=["Rule 8 (submit): ready to submit."],
 )
 SQLI = finding(
     HOSTILE_TITLE,
@@ -221,6 +229,20 @@ INCONCLUSIVE = finding(
     reasons=["assertion[0] (cap-x): status 404, expected 200"],
     grade="hold",
     grade_reasons=["Rule 1 (verification): not exploit-verified: inconclusive."],
+)
+HELD = finding(
+    "Reflected XSS already filed",
+    "xss",
+    "medium",
+    f"{BASE}/profile",
+    "exploit_verified",
+    parameter="name",
+    assertions=[{"capture_id": "cap-sql", "identity": "", "expect": expect(status=200)}],
+    reasons=["all 1 assertion(s) passed on a fresh replay"],
+    description="Reflected XSS in the name field.",
+    remediation="Encode user input before reflecting it into the page.",
+    grade="hold",
+    grade_reasons=["Rule 5 (duplicates): already reported by scanner template xss-reflect."],
 )
 LEADS = [
     finding("Open redirect | next=", "open_redirect", "low", f"{BASE}/login", "candidate"),
@@ -384,6 +406,7 @@ class TestSectionsAndCounts:
             "complete": True,
             "verified": 2,
             "verified_by_severity": {"critical": 1, "high": 1, "medium": 0, "low": 0, "info": 0},
+            "held_proven": 0,
             "source_verified": 0,
             "inconclusive": 1,
             "candidates": 3,
@@ -452,13 +475,41 @@ class TestSectionsAndCounts:
 
     def test_grades_are_shown_with_their_reasons(self) -> None:
         texts = render_all(make())
-        reason = "Rule 5 (duplicates): already reported by scanner template idor-check."
-        assert md_inline(reason) in texts["md"]
+        reason = "Rule 8 (submit): ready to submit."
+        proven = md_section(texts["md"], "## Verified findings")
+        assert md_inline(reason) in proven
+        assert "**Grade:** submit" in proven
         assert html.escape(reason) in texts["html"]
         assert reason in texts["json"]
-        assert "**Grade:** hold" in texts["md"]
         held = "Rule 1 (verification): not exploit-verified: inconclusive."
         assert md_inline(held) in md_section(texts["md"], "## Not proven by replay")
+
+    def test_a_held_proven_finding_is_not_a_reportable_finding(self) -> None:
+        report = make([SQLI, HELD])
+        assert [item["id"] for item in report["findings"]] == [SQLI["id"]]
+        held = [u for u in report["unverified"] if u["id"] == HELD["id"]]
+        assert len(held) == 1 and held[0]["status"] == PROVEN_NOT_REPORTABLE
+        assert held[0]["label"].startswith("proven, not reportable")
+        assert report["summary"]["verified"] == 1 and report["summary"]["held_proven"] == 1
+
+    def test_a_held_proven_finding_is_out_of_the_findings_section_in_every_format(self) -> None:
+        texts = render_all(make([SQLI, HELD]))
+        reason = "Rule 5 (duplicates): already reported by scanner template xss-reflect."
+        assert md_inline(HELD["id"]) not in md_section(texts["md"], "## Verified findings")
+        assert md_inline(HELD["id"]) in md_section(texts["md"], "## Not proven by replay")
+        assert md_inline("Proven, not reportable: " + reason) in texts["md"]
+        assert html.escape(reason) in texts["html"]
+        parsed = json.loads(texts["json"])
+        assert [f["id"] for f in parsed["findings"]] == [SQLI["id"]]
+        assert HELD["id"] in [u["id"] for u in parsed["unverified"]]
+
+    def test_an_ungraded_exploit_verified_finding_is_reportable(self) -> None:
+        ungraded = finding(
+            "Ungraded XSS", "xss", "high", f"{BASE}/u", "exploit_verified", parameter="q"
+        )
+        report = make([ungraded])
+        assert [item["id"] for item in report["findings"]] == [ungraded["id"]]
+        assert report["summary"]["verified"] == 1 and report["summary"]["held_proven"] == 0
 
     def test_source_verified_is_listed_as_unverified_and_labelled(self) -> None:
         reviewed = finding(

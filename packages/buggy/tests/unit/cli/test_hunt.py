@@ -407,7 +407,14 @@ def _no_prompt(monkeypatch) -> None:
 
 
 ZERO = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
-NO_FINDINGS = {"available": False, "exploit_verified": ZERO, "inconclusive": 0, "candidates": 0}
+NO_FINDINGS = {
+    "available": False,
+    "exploit_verified": ZERO,
+    "reportable": ZERO,
+    "held_proven": 0,
+    "inconclusive": 0,
+    "candidates": 0,
+}
 CLEAN_RECORDS: dict[str, list[dict]] = {"http_service": RECORDS["http_service"]}
 INFO_ONLY_RECORDS: dict[str, list[dict]] = {
     "http_service": RECORDS["http_service"],
@@ -435,7 +442,7 @@ class _FakeCapture:
         return {"findings": self.findings}
 
 
-def _finding(number: int, severity: str, status: str) -> dict[str, Any]:
+def _finding(number: int, severity: str, status: str, grade: str | None = None) -> dict[str, Any]:
     return {
         "id": f"F-{number:012x}",
         "engagement": "acme",
@@ -443,7 +450,7 @@ def _finding(number: int, severity: str, status: str) -> dict[str, Any]:
         "class": "access_control",
         "severity": severity,
         "status": status,
-        "grade": None,
+        "grade": grade,
     }
 
 
@@ -920,6 +927,8 @@ class TestExitCodesAndTheResultFile:
         assert _result(tmp_path)["findings"] == {
             "available": True,
             "exploit_verified": {**ZERO, "medium": 2, "low": 1},
+            "reportable": {**ZERO, "medium": 2, "low": 1},
+            "held_proven": 0,
             "inconclusive": 1,
             "candidates": 1,
         }
@@ -934,6 +943,26 @@ class TestExitCodesAndTheResultFile:
         capture.findings = []
         assert _run(tmp_path, *self.BASE, "--fail-on", "info") == 0
         assert _result(tmp_path)["findings"]["available"] is True
+
+    def test_held_proven_findings_do_not_count_toward_the_fail_on_gate(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        _watch(monkeypatch, ["completed"], CLEAN_RECORDS)
+        capture = _FakeCapture(
+            [
+                _finding(1, "critical", "exploit_verified", "hold"),
+                _finding(2, "critical", "exploit_verified", "discard"),
+                _finding(3, "high", "exploit_verified", "submit"),
+            ]
+        )
+        monkeypatch.setattr(hunt, "_capture", capture)
+        # Two proven criticals are held or discarded; only the high is reportable.
+        assert _run(tmp_path, *self.BASE, "--fail-on", "critical") == 0
+        findings = _result(tmp_path)["findings"]
+        assert findings["exploit_verified"] == {**ZERO, "critical": 2, "high": 1}
+        assert findings["reportable"] == {**ZERO, "high": 1}
+        assert findings["held_proven"] == 2
+        assert _run(tmp_path, *self.BASE, "--fail-on", "high") == hunt.EXIT_FINDINGS
 
     def test_unreadable_findings_count_as_zero_and_say_so(
         self, tmp_path: Path, monkeypatch

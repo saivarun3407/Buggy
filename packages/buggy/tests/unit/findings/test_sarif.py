@@ -197,6 +197,20 @@ def test_only_exploit_verified_findings_become_results() -> None:
     }
 
 
+def test_a_held_proven_finding_is_not_a_result() -> None:
+    held = finding("Disputed XSS", "xss", "high", f"{BASE}/held", "exploit_verified")
+    held["grade"] = "hold"
+    held["grade_reasons"] = [
+        "Rule 9 (disprover): the disprover's verdict is false_positive: the param is not reflected."
+    ]
+    doc = to_sarif(make_report([SQLI, held]), tool_version="1")
+    assert_valid_sarif(doc)
+    assert {r["partialFingerprints"]["findingId"] for r in results_of(doc)} == {SQLI["id"]}
+    # build() moved it out of `findings`, so it is not a smuggled-in skip either.
+    assert doc["runs"][0]["properties"]["skipped_not_exploit_verified"] == 0
+    assert held["id"] not in json.dumps(results_of(doc))
+
+
 def test_unproven_findings_alone_produce_no_result() -> None:
     doc = to_sarif(make_report(UNPROVEN), tool_version="1")
     assert_valid_sarif(doc)
