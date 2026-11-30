@@ -138,6 +138,11 @@ class TestBrief:
         # A tool this agent does not have is not mentioned.
         assert "report_record_finding" not in text
 
+    def test_it_says_cited_http_send_captures_are_verifiable(self, tmp_path: Path) -> None:
+        text = agent_bridge.brief(scope(tmp_path), "acme")
+        assert "cannot be verified" not in text
+        assert "finding_verify also re-sends the http_send captures a finding cites" in text
+
     def test_targets_fall_back_to_the_enforced_scope(self, tmp_path: Path) -> None:
         control = scope(tmp_path)
         path = control / "acme" / "roe.json"
