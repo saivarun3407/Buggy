@@ -324,9 +324,11 @@ class CaptureStore:
         )
 
     def get(self, engagement: str, capture_id: str) -> Capture | None:
-        row = self._db.execute(
-            "SELECT * FROM captures WHERE id = ? AND engagement = ?", (capture_id, engagement)
-        ).fetchone()
+        # One connection serves every thread: a read must not interleave with another's write.
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM captures WHERE id = ? AND engagement = ?", (capture_id, engagement)
+            ).fetchone()
         return self._row(row) if row else None
 
     def list(
@@ -341,11 +343,12 @@ class CaptureStore:
             clauses.append("probe = ?")
             params.append(probe)
         params.append(max(1, min(int(limit), 500)))
-        rows = self._db.execute(
-            f"SELECT * FROM captures WHERE {' AND '.join(clauses)} "  # noqa: S608
-            "ORDER BY created_at DESC LIMIT ?",
-            params,
-        ).fetchall()
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT * FROM captures WHERE {' AND '.join(clauses)} "  # noqa: S608
+                "ORDER BY created_at DESC LIMIT ?",
+                params,
+            ).fetchall()
         return [self._row(row) for row in rows]
 
 

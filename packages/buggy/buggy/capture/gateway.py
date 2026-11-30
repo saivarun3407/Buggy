@@ -78,6 +78,8 @@ _BLOCKED_HEADERS = frozenset(
 APPROVAL_MAX_USES = 3
 # One approved probe run may send at most this many requests (the largest probe sends 11).
 PROBE_RUN_MAX_REQUESTS = 40
+#: The refusal of a parallel request whose release was broken by another copy's refusal.
+RACE_ABORTED = "RACE_ABORTED"
 # What a capture and its ledger line carry instead of an approval id when the
 # request was the gateway's own login for a declared identity.
 log = logging.getLogger("buggy.capture.gateway")
@@ -905,6 +907,7 @@ class CaptureGateway:
         internal: bool = False,
         grant: ProbeGrant | None = None,
         account_grant: AccountGrant | None = None,
+        release: threading.Barrier | None = None,
     ) -> Capture:
         """Send one request and return its capture, or raise :class:`GatewayRefusal`.
 
@@ -925,6 +928,11 @@ class CaptureGateway:
         (:meth:`account_creation_grant`); like ``internal`` it waives the
         approval hold only, for nothing but a request to the sign-up or a
         created account's login URL, and no tool argument reaches it.
+
+        ``release`` makes the request one of a recipe's parallel step: after
+        every check and its rate-limit slot it waits there for the others, and
+        they are sent together. A broken barrier (another request of the step
+        was refused) refuses it too, as ``RACE_ABORTED``, before a byte leaves.
         """
         return self._send(
             engagement,
@@ -939,6 +947,7 @@ class CaptureGateway:
             internal=internal,
             grant=grant,
             account_grant=account_grant,
+            release=release,
         )
 
     def _send(
@@ -957,8 +966,11 @@ class CaptureGateway:
         also_redact: tuple[str, ...] = (),
         grant: ProbeGrant | None = None,
         account_grant: AccountGrant | None = None,
+        release: threading.Barrier | None = None,
     ) -> Capture:
-        def exchange(session: Session | None) -> tuple[Capture, Session | None, bool]:
+        def exchange(
+            session: Session | None, release: threading.Barrier | None = None
+        ) -> tuple[Capture, Session | None, bool]:
             return self._exchange(
                 engagement,
                 method,
@@ -974,9 +986,17 @@ class CaptureGateway:
                 session=session,
                 grant=grant,
                 account_grant=account_grant,
+                release=release,
             )
 
-        capture, session, fresh = exchange(None)
+        # Only the first exchange is part of a parallel release; a renewed one is sent alone.
+        try:
+            capture, session, fresh = exchange(None, release)
+        except BaseException:
+            # A copy that cannot be sent breaks the release, so the others are not sent either.
+            if release is not None:
+                release.abort()
+            raise
         if session is None or session.identity.login is None or fresh or capture.status != 401:
             return capture
         # A cached session was rejected: it expired or was revoked. Log in once and
@@ -1061,6 +1081,7 @@ class CaptureGateway:
         session: Session | None,
         grant: ProbeGrant | None = None,
         account_grant: AccountGrant | None = None,
+        release: threading.Barrier | None = None,
     ) -> tuple[Capture, Session | None, bool]:
         """One request through every check. Returns the capture, the session used and
         whether that session was opened (logged in) for this request."""
@@ -1153,6 +1174,16 @@ class CaptureGateway:
         }
         clean.setdefault("User-Agent", USER_AGENT)
         self._limiter(engagement, scope.limits.rate_limit_rps).wait()
+        if release is not None:
+            try:
+                release.wait()
+            except threading.BrokenBarrierError:
+                self._refused(engagement, method, url, RACE_ABORTED)
+                raise GatewayRefusal(
+                    RACE_ABORTED,
+                    "another request of the same parallel step was not sent, so this one was "
+                    "not sent either",
+                ) from None
 
         request = urllib.request.Request(  # noqa: S310 - scheme and scope checked above
             url,

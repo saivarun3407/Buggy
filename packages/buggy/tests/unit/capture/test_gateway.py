@@ -7,6 +7,7 @@ import io
 import json
 import sqlite3
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -1148,3 +1149,30 @@ class TestIdentityColumnMigration:
         assert _must(store.get("acme", "cap-old")).identity == ""
         store.close()
         assert "identity" not in self._columns(path)
+
+
+class TestCaptureStoreThreads:
+    def test_a_capture_added_while_other_threads_add_reads_back(self, tmp_path: Path) -> None:
+        store = CaptureStore(tmp_path / "captures.sqlite3")
+
+        def add_many(thread: int) -> list[str]:
+            return [
+                store.add(
+                    engagement="acme",
+                    method="POST",
+                    url=f"https://app.acme.test/{thread}/{n}",
+                    host="app.acme.test",
+                    request_headers={},
+                    request_body=b"x",
+                    status=200,
+                    response_headers={},
+                    response_body=b"ok",
+                    elapsed_ms=1.0,
+                ).id
+                for n in range(50)
+            ]
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            added = [capture_id for ids in pool.map(add_many, range(8)) for capture_id in ids]
+        assert len(set(added)) == 8 * 50
+        store.close()

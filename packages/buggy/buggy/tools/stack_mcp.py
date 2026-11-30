@@ -376,7 +376,11 @@ async def recipe_check(recipe_json: str) -> str:
     (literal host), "headers", "body" (string, or object sent as JSON), "identity": a test
     account or "" for none, "extract": {"var": {"from": "json"|"header"|"regex"|"status",
     "path"|"name"|"pattern": ...}}, "expect": {"status", "body_contains",
-    "body_not_contains"}}], "verdict": {"vulnerable_if": [conditions], "control": [at least
+    "body_not_contains"}, "parallel": 2-10 copies released at the same moment for a race (no
+    extract, and no condition names it: read the result back in a later step), "files":
+    {"field": {"filename", "content_type", "content"}} sent as multipart/form-data with the
+    object body as the other fields}], "keep_cookies": true carries cookies between steps
+    sent as "", "verdict": {"vulnerable_if": [conditions], "control": [at least
     one condition showing the normal behaviour]}}. A condition is {"step": id} plus one of
     "status", "body_contains", "body_not_contains", "same_as": id, "differs_from": id, or
     "json": dotted path with "equals"|"gt"|"lt". {{var}} is a value extracted by an earlier

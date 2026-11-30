@@ -182,6 +182,26 @@ Worked example: can a second account read the first account's order?
 - Conditions: `status`, `body_contains`, `body_not_contains`, `same_as` /
   `differs_from` (another step; the verifier's thresholds), and `json` with
   `equals`, `gt` or `lt`.
+- **Races.** `"parallel": n` (2-10) on a step sends n copies of its request at
+  the same moment. Each copy passes every gateway check and takes its own
+  rate-limit slot, then waits until all n are ready; if any copy is refused,
+  none is sent. A parallel step has one response per copy, so it cannot
+  `extract` and no condition may name it: a later step reads the result back
+  (`{"step": "wallet", "json": "credit", "gt": 10}` after redeeming a 10-credit
+  coupon five times at once). Its `expect`, if any, must hold for every copy.
+- **Anonymous sessions.** `"keep_cookies": true` on the recipe carries the
+  `Set-Cookie` of each step sent as `""` to the later `""` steps, with the
+  browser's rules: a cookie set without a `Domain` goes back only to the host
+  that set it, one with a `Path` only under that path, and one the server
+  expires is dropped. A step that writes its own `Cookie`
+  header sends that header alone. Steps sent as an identity keep that
+  identity's session and neither give nor take these cookies.
+- **Uploads.** `"files": {"field": {"filename": ..., "content_type": ...,
+  "content": ...}}` sends the step as RFC 7578 `multipart/form-data`; an
+  object `body` holds the form's other fields (string values). Placeholders
+  work in names, filenames and content. A name or filename with a double
+  quote or a control character is refused, also when an extracted value would
+  put one there. Buggy sets the `Content-Type` and its boundary.
 - **A control is required.** A control is the step that shows the normal,
   expected behaviour (the owner reads the order; a request without
   credentials is refused), so a positive means more than "the page answered".
@@ -195,16 +215,18 @@ Worked example: can a second account read the first account's order?
   one). Where the engagement requires approval it is held and approved as
   **one run**, like a state-changing probe: the operator sees the recipe name,
   each step's method and URL template, the accounts used and a body preview
-  (header names only). One approval covers one run of that exact recipe, at
-  most its step count plus two requests, and one re-run by the verifier; an
-  edited recipe needs a new one.
+  (header names only), each parallel step's copy count and each file's name,
+  type, size and a preview. One approval covers one run of that exact recipe,
+  at most its request count (a parallel step counts each copy) plus two
+  requests, and one re-run by the verifier; an edited recipe needs a new one.
 - Extracted values are never returned to the agent and never stored; results
   name only the variables.
 - Tools: `recipe_check` (validate, sends nothing), `recipe_run` (a positive is
   queued as a candidate with source `recipe:<name>`), `recipe_save`,
   `recipe_list`, `recipe_get`; `recipe_run` with `{"use": "<name>"}` runs a
-  saved recipe. Limits: 12 steps, 20 conditions, 64 KiB per body, regexes of
-  200 characters at most.
+  saved recipe. Limits: 12 steps, 20 conditions, 64 KiB per body and per
+  step's files, 10 files per step, 10 parallel copies per step, regexes of 200
+  characters at most.
 
 ## Grading rules, in order
 
