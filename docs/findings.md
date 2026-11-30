@@ -196,8 +196,8 @@ Worked example: can a second account read the first account's order?
   **one run**, like a state-changing probe: the operator sees the recipe name,
   each step's method and URL template, the accounts used and a body preview
   (header names only). One approval covers one run of that exact recipe, at
-  most its step count plus two requests; an edited recipe needs a new one, and
-  so does the verifier's re-run.
+  most its step count plus two requests, and one re-run by the verifier; an
+  edited recipe needs a new one.
 - Extracted values are never returned to the agent and never stored; results
   name only the variables.
 - Tools: `recipe_check` (validate, sends nothing), `recipe_run` (a positive is
@@ -716,8 +716,20 @@ Approving still happens with `buggy-cli approvals allow` or in the dashboard.
   (header names only, never values). After `buggy-cli approvals allow
   <engagement> <id>`, the same `probe_run` call runs once; its requests are
   recorded under that approval. One approval is one run of at most 40
-  requests to the approved origin; verifying such a finding re-runs the probe
-  and needs its own approval.
+  requests to the approved origin, plus one re-run of the same probe by the
+  verifier (`finding_verify`); a second re-run needs its own approval.
+- **Standing rules for a class of actions.** `buggy-cli approvals allow-class
+  <engagement> <capability> [--identity NAME]` allows every run of the probes
+  or recipes whose name starts with the capability (`numeric_boundary`,
+  `xss_`, `recipe:checkout`), or every single request with a state-changing
+  method under an optional URL prefix (`POST`, `"POST https://app.test/api"`),
+  sent as that one test account (as no account when `--identity` is left
+  out). A recipe is covered when its POST/PUT/PATCH/DELETE steps all run as
+  that account. Nothing is filed for a covered action and it is recorded
+  under the rule's id; scope, the halt switch and the rate limit still apply,
+  and a request the operator denied stays denied. `buggy-cli approvals list`
+  shows the active rules; `buggy-cli approvals revoke-class <engagement>
+  <rule-id>` withdraws one.
 - **Lab coverage is partial.** See
   [benchmark/lab/results/coverage.md](../benchmark/lab/results/coverage.md):
   each known lab bug is listed as proven, pipeline-only, backlog or excluded.

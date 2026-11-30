@@ -35,7 +35,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -59,6 +59,7 @@ from buggy.pipeline.scope import ScopeError, ScopeFilter
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 ALLOWED_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
+HELD_METHODS = ALLOWED_METHODS - SAFE_METHODS
 MAX_RESPONSE = 5 * 1024 * 1024
 MAX_REQUEST_BODY = 1024 * 1024
 USER_AGENT = "buggy-capture/1 (authorized security testing)"
@@ -236,6 +237,90 @@ def origin_of(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}".lower()
 
 
+class CapabilityError(ValueError):
+    """A capability rule names nothing the gateway can match."""
+
+
+@dataclass(frozen=True, slots=True)
+class CapabilityRule:
+    """The operator's standing approval for one class of state-changing actions as one identity.
+
+    A method rule (``POST``, ``POST https://app.test/api``) covers single
+    requests with that method, under the URL prefix when one is given. A run
+    rule (``numeric_boundary``, ``xss_``, ``recipe:checkout``) covers whole runs
+    of the probes or recipes whose label starts with it. ``identity`` is the one
+    test account the actions run as; ``""`` covers only actions sent as no
+    account. Scope, the halt switch, the internal-address block and the rate
+    limit still apply to every request a rule covers.
+    """
+
+    rule_id: str
+    method: str
+    prefix: str
+    identity: str
+
+    @classmethod
+    def parse(cls, rule_id: str, capability: str, identity: str) -> CapabilityRule:
+        words = capability.split()
+        if not 1 <= len(words) <= 2:
+            raise CapabilityError(
+                "give a probe or recipe label prefix, or a method and an optional URL prefix"
+            )
+        method = words[0].upper()
+        if method in HELD_METHODS:
+            prefix = words[1] if len(words) == 2 else ""
+            if prefix and not origin_of(prefix):
+                raise CapabilityError(f"{prefix!r} is not an absolute http(s) URL")
+            return cls(rule_id, method, prefix, identity)
+        if len(words) == 2:
+            raise CapabilityError(
+                f"{words[0]!r} is not one of {', '.join(sorted(HELD_METHODS))}, so it takes no URL"
+            )
+        return cls(rule_id, "", words[0], identity)
+
+    @property
+    def capability(self) -> str:
+        return f"{self.method} {self.prefix}".strip()
+
+    def covers_request(self, method: str, url: str, identity: str) -> bool:
+        if self.method != method or self.identity != identity:
+            return False
+        if not self.prefix:
+            return True
+        base = urlsplit(self.prefix).path or "/"
+        path = urlsplit(url).path
+        return origin_of(url) == origin_of(self.prefix) and (
+            path == base or path.startswith(base if base.endswith("/") else base + "/")
+        )
+
+    def covers_run(self, label: str, actors: frozenset[str]) -> bool:
+        """``actors`` are the identities the run's state-changing requests are sent as."""
+        return not self.method and label.startswith(self.prefix) and actors == {self.identity}
+
+
+def capability_rules(decisions_path: Path) -> list[CapabilityRule]:
+    """The standing rules in the operator's decisions file that were not revoked.
+
+    A line that does not parse grants nothing.
+    """
+    rows = _read_jsonl(decisions_path)
+    revoked = {str(r.get("rule_id")) for r in rows if r.get("kind") == "capability_revoke"}
+    rules: list[CapabilityRule] = []
+    for row in rows:
+        rule_id = str(row.get("rule_id") or "")
+        if row.get("kind") != "capability_rule" or not rule_id or rule_id in revoked:
+            continue
+        try:
+            rules.append(
+                CapabilityRule.parse(
+                    rule_id, str(row.get("capability") or ""), str(row.get("identity") or "")
+                )
+            )
+        except CapabilityError:
+            continue
+    return rules
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
         return None
@@ -300,7 +385,8 @@ class CaptureGateway:
         # Called with the request record when a NEW approval request is filed
         # (the capture server sets it to notify the operator). Never raises here.
         self.on_approval_request: Any = None
-        self._grants: dict[str, ProbeGrant] = {}
+        # Keyed by the grant object itself: runs under one standing rule share a request id.
+        self._grants: dict[int, ProbeGrant] = {}
         self._account_grants: dict[str, AccountGrant] = {}
 
     # ── scope / policy ──────────────────────────────────────────────
@@ -394,6 +480,13 @@ class CaptureGateway:
         pending = [r for r in mine if str(r.get("request_id")) not in decisions]
         return "", (str(pending[-1]["request_id"]) if pending else "")
 
+    def _capability_rule(
+        self, engagement: str, covers: Callable[[CapabilityRule], bool]
+    ) -> CapabilityRule | None:
+        """The first standing rule of the engagement that covers an action."""
+        _requests, decisions_path = self._approval_paths(engagement)
+        return next((r for r in capability_rules(decisions_path) if covers(r)), None)
+
     def _file_request(self, engagement: str, record: dict[str, Any]) -> None:
         requests_path, _ = self._approval_paths(engagement)
         requests_path.parent.mkdir(parents=True, exist_ok=True)
@@ -426,6 +519,9 @@ class CaptureGateway:
         approved, request_id = self._approval_state(engagement, fingerprint, spent)
         if approved:
             return approved
+        rule = self._capability_rule(engagement, lambda r: r.covers_request(method, url, identity))
+        if rule is not None:
+            return rule.rule_id
         if not request_id:
             request_id = f"apr-{uuid.uuid4().hex[:12]}"
             self._file_request(
@@ -468,7 +564,13 @@ class CaptureGateway:
         return self.roots.audit / engagement / "approvals" / "probe-runs-used.jsonl"
 
     def probe_grant(
-        self, engagement: str, probe: str, params: dict[str, Any], *, sends: str = ""
+        self,
+        engagement: str,
+        probe: str,
+        params: dict[str, Any],
+        *,
+        sends: str = "",
+        replay: bool = False,
     ) -> ProbeGrant | None:
         """The operator's approval for one run of a state-changing probe.
 
@@ -478,7 +580,8 @@ class CaptureGateway:
         run approved as one test account does not cover the same run as another).
         Returns ``None`` when the engagement does not require approval; otherwise
         the grant, or a refusal that names the request the operator has to decide. One approval is one
-        run: it is used up the moment the grant is issued.
+        run plus one re-run by the verifier (``replay``); each is used up the moment its grant is
+        issued. A standing capability rule for this probe and identity covers every run.
         """
         scope, document = self.scope_for(engagement)
         if not self.approval_required(document):
@@ -504,6 +607,8 @@ class CaptureGateway:
             fingerprint,
             frozenset({origin}),
             PROBE_RUN_MAX_REQUESTS,
+            actors=frozenset({str(params.get("identity") or "")}),
+            replay=replay,
             tool_name="probe_run",
             shown={
                 "probe": probe,
@@ -534,6 +639,9 @@ class CaptureGateway:
         urls: Iterable[str],
         shown: dict[str, Any],
         max_requests: int,
+        *,
+        actors: frozenset[str],
+        replay: bool = False,
     ) -> ProbeGrant | None:
         """The operator's approval for one run of a state-changing recipe (``buggy.capture.recipes``).
 
@@ -543,6 +651,7 @@ class CaptureGateway:
         URLs and capped at ``max_requests``. Every step URL must be in scope
         before anything is filed. Returns ``None`` when the engagement does not
         require approval. ``shown`` is what the operator reads (no header values).
+        ``actors`` are the identities its state-changing steps are sent as.
         """
         scope, document = self.scope_for(engagement)
         url_list = [str(u) for u in urls]
@@ -565,6 +674,8 @@ class CaptureGateway:
             fingerprint,
             origins,
             max(1, int(max_requests)),
+            actors=actors,
+            replay=replay,
             tool_name="recipe_run",
             shown={
                 **shown,
@@ -603,32 +714,49 @@ class CaptureGateway:
         origins: frozenset[str],
         cap: int,
         *,
+        actors: frozenset[str],
+        replay: bool,
         tool_name: str,
         shown: dict[str, Any],
         reason: str,
         refusal: str,
         again: str,
     ) -> ProbeGrant:
-        """Issue the grant for an allowed run, or file (once) and refuse with the request id."""
+        """Issue the grant for an allowed run, or file (once) and refuse with the request id.
+
+        An approval buys one run and one verifier re-run (``replay``), each used
+        up on its own. A capability rule covering this run and ``actors`` needs no
+        request and is never used up.
+        """
         used_path = self._used_runs_path(engagement)
 
         def spent(request_id: str) -> bool:
-            return any(str(u.get("request_id")) == request_id for u in _read_jsonl(used_path))
+            return any(
+                str(u.get("request_id")) == request_id and bool(u.get("replay")) == replay
+                for u in _read_jsonl(used_path)
+            )
 
         with self._lock:
             approved, request_id = self._approval_state(engagement, fingerprint, spent)
             if approved:
                 used_path.parent.mkdir(parents=True, exist_ok=True)
                 with used_path.open("a", encoding="utf-8") as handle:
-                    handle.write(
-                        json.dumps({"request_id": approved, "probe": probe, "used_at": time.time()})
-                        + "\n"
-                    )
+                    used = {
+                        "request_id": approved,
+                        "probe": probe,
+                        "used_at": time.time(),
+                        "replay": replay,
+                    }
+                    handle.write(json.dumps(used) + "\n")
+            else:
+                rule = self._capability_rule(engagement, lambda r: r.covers_run(probe, actors))
+                approved = rule.rule_id if rule is not None else ""
+            if approved:
                 primary = sorted(origins)[0] if origins else ""
                 grant = ProbeGrant(
                     approved, engagement, probe, primary, cap, origins=origins, cap=cap
                 )
-                self._grants[approved] = grant
+                self._grants[id(grant)] = grant
                 return grant
         if not request_id:
             request_id = f"apr-{uuid.uuid4().hex[:12]}"
@@ -655,7 +783,7 @@ class CaptureGateway:
         raise GatewayRefusal(
             "APPROVAL_REQUIRED",
             f"{refusal} (buggy-cli approvals allow {engagement} {request_id}). Nothing was sent. "
-            f"{again}; one approval covers one run.",
+            f"{again}; one approval covers one run and one re-run by the verifier.",
             request_id=request_id,
         )
 
@@ -665,7 +793,7 @@ class CaptureGateway:
         """The approval id a grant gives this request, or ``""`` when it does not cover it."""
         if (
             grant is None
-            or self._grants.get(grant.request_id) is not grant
+            or self._grants.get(id(grant)) is not grant
             or grant.engagement != engagement
             or grant.probe != probe
             or origin_of(url) not in (grant.origins | {grant.origin})
@@ -1156,11 +1284,15 @@ class CaptureGateway:
 __all__ = [
     "ACCOUNT_CREATION",
     "ALLOWED_METHODS",
+    "HELD_METHODS",
     "INTERNAL_LOGIN",
     "SAFE_METHODS",
     "AccountGrant",
+    "CapabilityError",
+    "CapabilityRule",
     "CaptureGateway",
     "GatewayRefusal",
     "Roots",
+    "capability_rules",
     "internal_address_block",
 ]

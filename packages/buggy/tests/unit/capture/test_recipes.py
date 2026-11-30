@@ -18,7 +18,7 @@ import pytest
 from buggy.capture import recipes
 from buggy.capture.gateway import CaptureGateway, Roots
 from buggy.capture.workbench import Workbench
-from buggy.cli.approvals import paths_for, pending, record_decision
+from buggy.cli.approvals import paths_for, pending, record_capability, record_decision
 from buggy.findings import verifier
 
 BASE = "https://shop.acme.test"
@@ -612,12 +612,28 @@ class TestApproval:
             [s.url for s in recipe.steps],
             recipe.approval_view(),
             recipe.max_requests(),
+            actors=recipe.actors(),
         )
         assert grant is not None and grant.remaining == 6 and grant.probe == recipe.probe
         grant.remaining = 1
         result = recipes.run(held.gateway, "acme", recipe, grant=grant)
         assert result["status"] == "refused" and result["code"] == "APPROVAL_SPENT", result
         assert result["step"] == "owner" and len(result["evidence_capture_ids"]) == 1
+
+    def test_a_recipe_rule_covers_runs_whose_state_changing_steps_use_its_identity(
+        self, held
+    ) -> None:
+        _requests, decisions = paths_for(held.roots.control, held.roots.audit, "acme")
+        rule = record_capability(decisions, "recipe:order-", identity="alice")["rule_id"]
+        done = run(held, order_recipe())
+        assert done["status"] == "completed" and done["vulnerable"] is True, done
+        captures = [held.gateway.store.get("acme", c) for c in done["evidence_capture_ids"]]
+        assert all(c.approval_id == rule for c in captures)
+
+    def test_a_recipe_rule_for_another_identity_covers_nothing(self, held) -> None:
+        _requests, decisions = paths_for(held.roots.control, held.roots.audit, "acme")
+        record_capability(decisions, "recipe:", identity="bob")
+        assert run(held, order_recipe())["code"] == "APPROVAL_REQUIRED" and held.shop.seen == []
 
 
 # ── secrets, queue and verification ──────────────────────────────────
@@ -661,12 +677,21 @@ class TestQueueAndVerification:
         assert outcome["finding"]["status"] == "inconclusive"
         assert outcome["verification"]["reasons"] == [verifier.PROBE_NOT_REPRODUCED]
 
-    def test_a_state_changing_rerun_needs_its_own_approval(self, held) -> None:
+    def test_an_approved_run_includes_the_verifiers_rerun(self, held) -> None:
         first = run(held, order_recipe())
         decide(held, first["request_id"])
         result = run(held, order_recipe())
         outcome = held.bench.finding_verify("acme", result["finding_id"])
-        assert outcome["finding"]["status"] == "inconclusive"
+        assert outcome["finding"]["status"] == "exploit_verified", outcome
+        requests_path, decisions_path = paths_for(held.roots.control, held.roots.audit, "acme")
+        assert pending(requests_path, decisions_path) == []
+
+    def test_a_second_verifier_rerun_needs_its_own_approval(self, held) -> None:
+        first = run(held, order_recipe())
+        decide(held, first["request_id"])
+        result = run(held, order_recipe())
+        held.bench.finding_verify("acme", result["finding_id"])
+        outcome = held.bench.finding_verify("acme", result["finding_id"])
         (reason,) = outcome["verification"]["reasons"]
         requests_path, decisions_path = paths_for(held.roots.control, held.roots.audit, "acme")
         (request,) = pending(requests_path, decisions_path)

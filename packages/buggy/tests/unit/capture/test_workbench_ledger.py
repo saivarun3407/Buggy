@@ -49,7 +49,7 @@ def bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     wb = Workbench(gateway, None, tools._engagement)  # noqa: SLF001
     tools.workbench = wb
 
-    def fake_probe(gw, engagement, name, params, *, canary=None):  # noqa: ARG001
+    def fake_probe(gw, engagement, name, params, *, canary=None, replay=False):  # noqa: ARG001
         capture = gw.send(engagement, "GET", params["url"], probe=name)
         return {
             "status": "completed",

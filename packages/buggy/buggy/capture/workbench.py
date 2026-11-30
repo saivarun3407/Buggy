@@ -397,7 +397,9 @@ class Workbench:
                 finding,
                 probe,
                 url,
-                lambda: run_probe(self.gateway, engagement, probe, params, canary=self.canary),
+                lambda: run_probe(
+                    self.gateway, engagement, probe, params, canary=self.canary, replay=True
+                ),
             )
 
         return prove
@@ -409,8 +411,8 @@ class Workbench:
 
         The same rule as a probe: the recorded run must be about the finding's
         endpoint, and anything but a fresh ``vulnerable: true`` (controls
-        included) leaves it inconclusive. A state-changing recipe needs its own
-        approval for the re-run; the reason then names the request id.
+        included) leaves it inconclusive. The run's approval covers one re-run;
+        after that a re-run needs its own approval, and the reason names its id.
         """
 
         def rerun() -> dict[str, Any]:
@@ -418,7 +420,7 @@ class Workbench:
                 recipe = recipes.validate(params.get("recipe"))
             except recipes.RecipeError as exc:
                 return {"vulnerable": None, "summary": f"the stored recipe is invalid ({exc})"}
-            return recipes.execute(self.gateway, engagement, recipe)
+            return recipes.execute(self.gateway, engagement, recipe, replay=True)
 
         return verifier.verify_by_probe(finding, label, url, rerun)
 

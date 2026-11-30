@@ -113,6 +113,13 @@ docker compose --profile operator run --rm operator buggy-cli approvals list <en
 docker compose --profile operator run --rm operator buggy-cli approvals allow <engagement> <request-id>
 ```
 
+To allow a whole class of actions as one test account instead of each run,
+for example every `numeric_boundary` run as `alice`:
+
+```bash
+docker compose --profile operator run --rm operator buggy-cli approvals allow-class <engagement> numeric_boundary --identity alice
+```
+
 Useful switches: `--rps N` (max 50), `--port-scan`, `--crawl-exclude REGEX`,
 `--internal` (target on a private network), `--allow-sandbox-network` (lets the
 agent's shell reach the target; requests sent that way are not held for

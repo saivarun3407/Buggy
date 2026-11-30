@@ -374,6 +374,7 @@ def run_probe(
     params: dict[str, Any],
     *,
     canary: Canary | None = None,
+    replay: bool = False,
 ) -> dict[str, Any]:
     """Run one probe; refusals and bad input come back as structured results.
 
@@ -406,7 +407,9 @@ def run_probe(
         if declared or needs_run_approval(spec, probe_params):
             # The declaration is part of what the operator approves.
             approved = {**probe_params, **named, **({DECLARED_FLAG: True} if declared else {})}
-            grant = gateway.probe_grant(engagement, name, approved, sends=spec.summary)
+            grant = gateway.probe_grant(
+                engagement, name, approved, sends=spec.summary, replay=replay
+            )
         context = Context(gateway, engagement, name, canary, grant, identity)
         result = spec.run(context, probe_params)
     except ProbeInputError as exc:

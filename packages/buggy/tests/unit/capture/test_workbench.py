@@ -42,7 +42,7 @@ def bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     state = {"vulnerable": True, "runs": 0}
 
-    def fake_probe(gw, engagement, name, params, *, canary=None):  # noqa: ARG001
+    def fake_probe(gw, engagement, name, params, *, canary=None, replay=False):  # noqa: ARG001
         """A probe whose proof is not in the response (like an out-of-band callback)."""
         state["runs"] += 1
         capture = gw.send(engagement, "GET", params["url"], probe=name)

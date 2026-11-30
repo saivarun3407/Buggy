@@ -169,6 +169,39 @@ class TestApprovals:
         self._cli(roots, "list", "acme")
         assert "no pending" in capsys.readouterr().out
 
+    def test_allow_class_records_a_standing_rule_that_list_shows(self, roots, capsys) -> None:
+        rc = self._cli(
+            roots, "allow-class", "acme", "numeric_boundary", "--identity", "alice", "--note", "qa"
+        )
+        assert rc == 0
+        decisions = roots["control"] / "acme" / "approvals" / "decisions.jsonl"
+        record = json.loads(decisions.read_text().strip())
+        assert record["kind"] == "capability_rule" and record["capability"] == "numeric_boundary"
+        assert record["identity"] == "alice" and record["operator_note"] == "qa"
+        assert record["rule_id"] in capsys.readouterr().out
+        self._cli(roots, "list", "acme")
+        listed = capsys.readouterr().out
+        assert record["rule_id"] in listed and "numeric_boundary" in listed and "alice" in listed
+
+    @pytest.mark.parametrize(
+        "capability", ["no_such_probe", "POST not-a-url", "POST https://a.test/ extra", "GET"]
+    )
+    def test_allow_class_refuses_a_capability_that_names_nothing(
+        self, roots, capability: str
+    ) -> None:
+        assert self._cli(roots, "allow-class", "acme", capability) == approvals_cli.EXIT_CONFIG
+        assert not (roots["control"] / "acme" / "approvals" / "decisions.jsonl").exists()
+
+    def test_revoke_class_removes_the_rule_from_list(self, roots, capsys) -> None:
+        self._cli(roots, "allow-class", "acme", "recipe:checkout")
+        decisions = roots["control"] / "acme" / "approvals" / "decisions.jsonl"
+        rule_id = json.loads(decisions.read_text().strip())["rule_id"]
+        assert self._cli(roots, "revoke-class", "acme", rule_id) == 0
+        capsys.readouterr()
+        self._cli(roots, "list", "acme")
+        assert rule_id not in capsys.readouterr().out
+        assert self._cli(roots, "revoke-class", "acme", "cap-nope") == approvals_cli.EXIT_CONFIG
+
     def test_unknown_request_is_rejected(self, roots) -> None:
         self._request(roots)
         assert self._cli(roots, "deny", "acme", "nope") == approvals_cli.EXIT_CONFIG

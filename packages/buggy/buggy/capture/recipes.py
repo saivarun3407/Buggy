@@ -195,6 +195,12 @@ class Recipe:
     def identities(self) -> list[str]:
         return sorted({s.identity for s in self.steps if s.identity})
 
+    def actors(self) -> frozenset[str]:
+        """Who the run changes state as: its state-changing steps' identities, or every step's
+        when only the agent's declaration makes it state-changing."""
+        changing = [s for s in self.steps if s.method not in SAFE_METHODS] or self.steps
+        return frozenset(s.identity for s in changing)
+
     def max_requests(self) -> int:
         return len(self.steps) + RUN_MARGIN
 
@@ -900,13 +906,16 @@ def run(
     )
 
 
-def execute(gateway: CaptureGateway, engagement: str, recipe: Recipe) -> dict[str, Any]:
+def execute(
+    gateway: CaptureGateway, engagement: str, recipe: Recipe, *, replay: bool = False
+) -> dict[str, Any]:
     """Check identities and scope, get the run approved if it can change state, then run it.
 
     Nothing is sent and no approval is filed when a named identity is unknown
     or a step's host is out of scope. A state-changing recipe, where the
     engagement requires approval, is approved as one run (one decision, capped
-    at its step count plus :data:`RUN_MARGIN`).
+    at its step count plus :data:`RUN_MARGIN`). ``replay`` marks the verifier's
+    re-run, which the run's approval covers once more.
     """
     try:
         for identity in recipe.identities():
@@ -921,6 +930,8 @@ def execute(gateway: CaptureGateway, engagement: str, recipe: Recipe) -> dict[st
                 urls,
                 recipe.approval_view(),
                 recipe.max_requests(),
+                actors=recipe.actors(),
+                replay=replay,
             )
         else:
             for step in recipe.steps:
