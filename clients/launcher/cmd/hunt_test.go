@@ -129,6 +129,15 @@ func TestHuntArgv_WithoutLiteIsUnchanged(t *testing.T) {
 	}
 }
 
+func TestHuntRPSHelpNamesTheCLIDefault(t *testing.T) {
+	// The launcher passes nothing when --rps is unset, so the hunt CLI's own
+	// default (10) applies; the help must name that, not the stale 5.
+	usage := huntCmd.Flags().Lookup("rps").Usage
+	if !strings.Contains(usage, "default 10") {
+		t.Errorf("--rps help should name the CLI default (10); got %q", usage)
+	}
+}
+
 func TestHuntArgv_LiteUsesTheLiteFileAndForcesNoAgent(t *testing.T) {
 	home := stackHome(t)
 	want := []string{

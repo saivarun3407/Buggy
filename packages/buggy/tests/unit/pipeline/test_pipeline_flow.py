@@ -300,6 +300,23 @@ class TestFullRun:
         assert set(called[5:9]) == {"katana", "gau", "waybackurls", "nuclei"}
         assert called[9:] == ["gitleaks"]  # 9 issues (6-8 are built in)
 
+    def test_an_explicit_seed_port_is_probed_with_the_port_scan_off(self, env) -> None:
+        # A target given as https://host:8443/... names its own port; the live
+        # stage must probe it even when the port scan is off and never ran.
+        roe = {
+            "machine_enforcement": {
+                "mode": "enforce",
+                "in_scope": ["*.acme.test", "acme.test"],
+                "out_of_scope": ["admin.acme.test"],
+            },
+            "pipeline": {"port_scan": False, "seed_urls": ["https://www.acme.test:8443/app"]},
+        }
+        _pipeline(env, roe).run()
+        called = _called(env)
+        assert "naabu" not in called  # the port scan is off, so nothing discovered 8443
+        httpx_inputs = next(inputs for name, inputs, _ in env["tools"].calls if name == "httpx")
+        assert "www.acme.test:8443" in httpx_inputs
+
     def test_out_of_scope_assets_never_reach_a_tool(self, env) -> None:
         _pipeline(env).run()
         for name, inputs, argv in env["tools"].calls:

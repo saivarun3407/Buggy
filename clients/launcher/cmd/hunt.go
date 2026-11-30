@@ -89,7 +89,7 @@ func init() {
 	huntCmd.Flags().BoolVar(&huntInternal, "internal", false, "Target is on a private network")
 	huntCmd.Flags().BoolVar(&huntAllowSandbox, "allow-sandbox-network", false, "Let the agent shell reach in-scope targets directly (not held for approval)")
 	huntCmd.Flags().BoolVar(&huntPortScan, "port-scan", false, "Scan the top 100 ports")
-	huntCmd.Flags().IntVar(&huntRPS, "rps", 0, "Requests per second (default 5)")
+	huntCmd.Flags().IntVar(&huntRPS, "rps", 0, "Requests per second (default 10, max 50)")
 	huntCmd.Flags().BoolVar(&huntLite, "lite", false, liteFlagHelp)
 	huntCmd.Flags().StringVar(&huntEngagement, "engagement-name", "", "Name of the engagement (default: derived from the target)")
 	huntCmd.Flags().StringVar(&huntResume, "resume", "", "Continue the named engagement with its stored targets and options (no TARGET needed)")
