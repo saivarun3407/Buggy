@@ -129,8 +129,12 @@ before the check means anything.
   compare JSON by value, so two users' own records are not "the same".
 - At least one cited capture must be on the endpoint the finding names.
   Evidence from another endpoint proves nothing about this one.
-- A capture that can change state is not re-sent by the verifier; the finding
-  stays `inconclusive` ("needs operator-approved replay").
+- A capture that can change state is re-sent through the gateway's approval
+  hold. In lab mode (`approvals.state_changing: not_required`) it is sent; a
+  request the operator allowed is sent under that approval. Otherwise the
+  gateway files an approval request and the finding stays `inconclusive`
+  ("needs operator-approved replay"), naming the request id. Verify again
+  after `buggy-cli approvals allow`.
 - A cited capture that does not exist in this engagement, or is out of scope
   now, discards the finding.
 - **A finding that came from a recipe** (below) is verified by running the
@@ -178,6 +182,26 @@ Worked example: can a second account read the first account's order?
 - Conditions: `status`, `body_contains`, `body_not_contains`, `same_as` /
   `differs_from` (another step; the verifier's thresholds), and `json` with
   `equals`, `gt` or `lt`.
+- **Races.** `"parallel": n` (2-10) on a step sends n copies of its request at
+  the same moment. Each copy passes every gateway check and takes its own
+  rate-limit slot, then waits until all n are ready; if any copy is refused,
+  none is sent. A parallel step has one response per copy, so it cannot
+  `extract` and no condition may name it: a later step reads the result back
+  (`{"step": "wallet", "json": "credit", "gt": 10}` after redeeming a 10-credit
+  coupon five times at once). Its `expect`, if any, must hold for every copy.
+- **Anonymous sessions.** `"keep_cookies": true` on the recipe carries the
+  `Set-Cookie` of each step sent as `""` to the later `""` steps, with the
+  browser's rules: a cookie set without a `Domain` goes back only to the host
+  that set it, one with a `Path` only under that path, and one the server
+  expires is dropped. A step that writes its own `Cookie`
+  header sends that header alone. Steps sent as an identity keep that
+  identity's session and neither give nor take these cookies.
+- **Uploads.** `"files": {"field": {"filename": ..., "content_type": ...,
+  "content": ...}}` sends the step as RFC 7578 `multipart/form-data`; an
+  object `body` holds the form's other fields (string values). Placeholders
+  work in names, filenames and content. A name or filename with a double
+  quote or a control character is refused, also when an extracted value would
+  put one there. Buggy sets the `Content-Type` and its boundary.
 - **A control is required.** A control is the step that shows the normal,
   expected behaviour (the owner reads the order; a request without
   credentials is refused), so a positive means more than "the page answered".
@@ -191,16 +215,35 @@ Worked example: can a second account read the first account's order?
   one). Where the engagement requires approval it is held and approved as
   **one run**, like a state-changing probe: the operator sees the recipe name,
   each step's method and URL template, the accounts used and a body preview
-  (header names only). One approval covers one run of that exact recipe, at
-  most its step count plus two requests; an edited recipe needs a new one, and
-  so does the verifier's re-run.
+  (header names only), each parallel step's copy count and each file's name,
+  type, size and a preview. One approval covers one run of that exact recipe,
+  at most its request count (a parallel step counts each copy) plus two
+  requests, and one re-run by the verifier; an edited recipe needs a new one.
 - Extracted values are never returned to the agent and never stored; results
   name only the variables.
 - Tools: `recipe_check` (validate, sends nothing), `recipe_run` (a positive is
   queued as a candidate with source `recipe:<name>`), `recipe_save`,
   `recipe_list`, `recipe_get`; `recipe_run` with `{"use": "<name>"}` runs a
-  saved recipe. Limits: 12 steps, 20 conditions, 64 KiB per body, regexes of
-  200 characters at most.
+  saved recipe. Limits: 12 steps, 20 conditions, 64 KiB per body and per
+  step's files, 10 files per step, 10 parallel copies per step, regexes of 200
+  characters at most.
+
+**Browser recipes** (`buggy/capture/browser_recipe.py`) are the same idea for
+client-side leads no probe covers: an SPA route that shows what it should not,
+a message listener that trusts any origin, prototype pollution from the URL, a
+WebSocket that accepts any origin. A recipe has 1-4 `runs` instead of steps:
+a URL, an optional `identity`, `"origin": "foreign"` to open the URL in a
+window of a cross-site page the browser serves itself, and up to 6 steps
+(`click`, `fill`, `post_message` from the foreign page, `websocket` with an
+optional `send`, `wait_ms`). Conditions name a run and read `js`, `selector`,
+`text_contains`, `dialog_contains`, `hook` (a marker passed to `__buggyHit`),
+`request` (a recorded exchange by URL and status) or `websocket` (opened, and
+received text). The verdict and the control rule are the HTTP recipe's.
+Every page, XHR, fetch and answered WebSocket handshake is a capture (a socket's
+frames are its bodies, one per line). `browser_recipe_check` validates,
+`browser_recipe_run` queues a positive, and `finding_verify` loads the pages
+again. A test account's cookies carry no SameSite attribute, so a cross-site
+request or socket carries them only where Chromium would send such a cookie.
 
 ## Grading rules, in order
 
@@ -449,6 +492,12 @@ for that kind of object, answered 2xx). `owners_infer` takes `owned` as
 evidence of ownership: those objects are swapped between accounts in the
 access-control matrix and judged by content, without a marker.
 
+The user walk sends plain `GET`s, so it never sees what the front end's own
+scripts call. Each account therefore also opens the live services in the
+scoped browser (`browser_walk`, at most six pages): every page, XHR and fetch
+is a capture, and the JSON calls the pages made go to recon by name only (see
+"Observed by the browser walk" in [pipeline.md](pipeline.md)).
+
 ## Accounts Buggy creates itself
 
 **When Buggy needs you.** Buggy registers and signs in by itself wherever it
@@ -626,6 +675,31 @@ bytes. The report contains:
 Text from the target is XML-escaped. Characters that XML cannot hold, such as
 a NUL in a response, are removed, so they cannot corrupt the file.
 
+### Narrative (`--polish-report`)
+
+`buggy hunt <target> --polish-report` (or `buggy-cli hunt --polish-report` in
+the operator container) has a model (the `analyst` role, through the LiteLLM
+proxy) add, in `report.md`, `report.html`, `report.json` and `report.docx`:
+
+- an executive summary;
+- per proven finding, its business impact and a remediation example in the
+  language and framework recon found (`technologies.json`).
+
+The model is given the findings' facts (title, severity, class, CWE,
+parameter, description, remediation) and the technologies, never a request,
+a response or a proof. Its reply is kept under `narrative` in `report.json`
+and every other field is left as the verifier wrote it. A reply that names a
+finding the report does not prove, leaves one out, adds any other field, or
+writes something shaped like evidence (a URL, a SHA-256 hash, a curl command,
+a finding ID) is refused; the model is asked once more, and if that reply is
+refused too, or the model cannot be reached, the reports stay as written and
+`hunt` says why. Every narrative section is labelled as written by a model,
+and its text is escaped like any other finding text
+(`buggy.findings.narrative`). The launcher passes the flag to whichever step
+writes the final reports (the hunt itself, or the finalize step after a
+Claude Code or disprover stage), so the model is asked once. It is refused
+with `--lite`, whose stack has no model proxy.
+
 ## Retest
 
 ```bash
@@ -712,8 +786,20 @@ Approving still happens with `buggy-cli approvals allow` or in the dashboard.
   (header names only, never values). After `buggy-cli approvals allow
   <engagement> <id>`, the same `probe_run` call runs once; its requests are
   recorded under that approval. One approval is one run of at most 40
-  requests to the approved origin; verifying such a finding re-runs the probe
-  and needs its own approval.
+  requests to the approved origin, plus one re-run of the same probe by the
+  verifier (`finding_verify`); a second re-run needs its own approval.
+- **Standing rules for a class of actions.** `buggy-cli approvals allow-class
+  <engagement> <capability> [--identity NAME]` allows every run of the probes
+  or recipes whose name starts with the capability (`numeric_boundary`,
+  `xss_`, `recipe:checkout`), or every single request with a state-changing
+  method under an optional URL prefix (`POST`, `"POST https://app.test/api"`),
+  sent as that one test account (as no account when `--identity` is left
+  out). A recipe is covered when its POST/PUT/PATCH/DELETE steps all run as
+  that account. Nothing is filed for a covered action and it is recorded
+  under the rule's id; scope, the halt switch and the rate limit still apply,
+  and a request the operator denied stays denied. `buggy-cli approvals list`
+  shows the active rules; `buggy-cli approvals revoke-class <engagement>
+  <rule-id>` withdraws one.
 - **Lab coverage is partial.** See
   [benchmark/lab/results/coverage.md](../benchmark/lab/results/coverage.md):
   each known lab bug is listed as proven, pipeline-only, backlog or excluded.

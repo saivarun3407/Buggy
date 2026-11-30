@@ -40,6 +40,8 @@ from buggy.capture.probes.base import (
     set_path,
     similarity,
     text,
+    with_cookie,
+    with_header,
 )
 from buggy.capture.store import Capture
 
@@ -53,7 +55,7 @@ REMEDIATION = (
 )
 
 MAX_REQUESTS = 9
-LOCATIONS = ("query", "json", "form")
+LOCATIONS = ("query", "json", "form", "header", "cookie")
 
 # Two baselines less alike than this: the page changes by itself, nothing can be compared.
 STABLE_SIMILARITY = 0.98
@@ -206,7 +208,11 @@ class _Target:
         raw_body: str | None = None
         found: Any = _MISSING
 
-        if location == "query":
+        if location in ("header", "cookie"):
+            # Nothing in the request reveals a baseline for a header or cookie,
+            # so the caller must give ``value``; url and body stay untouched.
+            raw_body = None if body in (None, "") else _as_text(body)
+        elif location == "query":
             raw_body = None if body in (None, "") else _as_text(body)
             for key, old in parse_qsl(urlsplit(url).query, keep_blank_values=True):
                 if key == parameter:
@@ -260,6 +266,8 @@ class _Target:
 
     def request(self, value: Any) -> tuple[str, str | None]:
         """``(url, body)`` of the request that carries ``value`` in the parameter."""
+        if self.location in ("header", "cookie"):
+            return self.url, self.raw_body  # the value rides in the headers, not here
         if self.location == "query":
             parts = urlsplit(self.url)
             pairs = parse_qsl(parts.query, keep_blank_values=True)
@@ -268,6 +276,14 @@ class _Target:
         if self.location == "json":
             return self.url, json.dumps(set_path(self.json_body or {}, self.parameter, value))
         return self.url, urlencode(_replace_pair(self.form_pairs, self.parameter, str(value)))
+
+    def headers_for(self, value: Any) -> dict[str, str]:
+        """The request headers for one sent value: the payload goes here for a header or cookie."""
+        if self.location == "header":
+            return with_header(self.headers, self.parameter, str(value))
+        if self.location == "cookie":
+            return with_cookie(self.headers, self.parameter, str(value))
+        return self.headers
 
 
 def _as_text(body: Any) -> str:
@@ -298,7 +314,7 @@ class _Run:
         url, body = self.target.request(value)
         self.payloads[role] = value
         capture = self.ctx.send(
-            self.target.method, url, headers=self.target.headers, body=body, note=note
+            self.target.method, url, headers=self.target.headers_for(value), body=body, note=note
         )
         self.evidence.append(capture.id)
         self.captures[role] = capture.id

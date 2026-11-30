@@ -234,6 +234,37 @@ def track_blind(app: App, *, safe: bool = False) -> Handler:
     return handler
 
 
+def by_header_injectable(app: App) -> Handler:
+    """Concatenated SQL built from a request header value."""
+
+    def handler(_method, _query, headers, _body):
+        try:
+            rows = app.rows(f"SELECT ref FROM visits WHERE ref = '{headers.get('x-ref', '')}'")
+        except sqlite3.Error:
+            rows = []
+        return 200, {"visits": names(rows)}
+
+    return handler
+
+
+def by_cookie_injectable(app: App) -> Handler:
+    """Concatenated SQL built from a cookie value."""
+
+    def handler(_method, _query, headers, _body):
+        jar = dict(
+            pair.strip().partition("=")[::2]
+            for pair in headers.get("cookie", "").split(";")
+            if pair.strip()
+        )
+        try:
+            rows = app.rows(f"SELECT ref FROM visits WHERE ref = '{jar.get('ref', '')}'")
+        except sqlite3.Error:
+            rows = []
+        return 200, {"visits": names(rows)}
+
+    return handler
+
+
 # ── (a) boolean ──────────────────────────────────────────────────────
 
 
@@ -761,3 +792,47 @@ class TestContract:
                 "LOAD_FILE", "OUTFILE", "XP_", "UTL_", "COPY", "BENCHMARK", "WAITFOR",
             ):  # fmt: skip
                 assert forbidden not in upper, payload
+
+
+class TestHeaderAndCookie:
+    def test_injection_in_a_request_header_is_found(self, env) -> None:
+        env.app.handlers["/track"] = by_header_injectable(env.app)
+        result = probe(
+            env,
+            {"url": f"{BASE}/track", "parameter": "X-Ref", "location": "header", "value": "home"},
+        )
+        assert result["vulnerable"] is True, result
+        assert result["details"]["location"] == "header"
+        sent = [headers.get("x-ref", "") for _m, _u, headers, _b in env.site.seen]
+        assert any("'" in value for value in sent)  # the payload rode in the header
+
+    def test_injection_in_a_cookie_is_found(self, env) -> None:
+        env.app.handlers["/track"] = by_cookie_injectable(env.app)
+        result = probe(
+            env,
+            {"url": f"{BASE}/track", "parameter": "ref", "location": "cookie", "value": "home"},
+        )
+        assert result["vulnerable"] is True, result
+        assert result["details"]["location"] == "cookie"
+        cookies = [headers.get("cookie", "") for _m, _u, headers, _b in env.site.seen]
+        assert any("ref=home'" in cookie for cookie in cookies)
+
+    def test_a_cookie_run_keeps_the_other_cookies(self, env) -> None:
+        env.app.handlers["/track"] = by_cookie_injectable(env.app)
+        probe(
+            env,
+            {
+                "url": f"{BASE}/track",
+                "parameter": "ref",
+                "location": "cookie",
+                "value": "home",
+                "headers": {"Cookie": "theme=dark; ref=home"},
+            },
+        )
+        cookies = [headers.get("cookie", "") for _m, _u, headers, _b in env.site.seen]
+        assert cookies and all("theme=dark" in cookie for cookie in cookies)
+
+    def test_a_header_run_needs_a_baseline_value(self, env) -> None:
+        env.app.handlers["/track"] = by_header_injectable(env.app)
+        result = probe(env, {"url": f"{BASE}/track", "parameter": "X-Ref", "location": "header"})
+        assert result["status"] == "error" and "value is required" in result["detail"]

@@ -8,6 +8,15 @@ operator can write. An unanswered request times out to *deny*.
     buggy-cli approvals list  <engagement>
     buggy-cli approvals allow <engagement> <request-id> [--note "..."]
     buggy-cli approvals deny  <engagement> <request-id> [--note "..."]
+    buggy-cli approvals allow-class  <engagement> <capability> [--identity NAME] [--note "..."]
+    buggy-cli approvals revoke-class <engagement> <rule-id>
+
+``allow-class`` writes a standing rule instead of answering one request. The
+capability is a probe or recipe label prefix (``numeric_boundary``, ``xss_``,
+``recipe:checkout``), which covers whole runs, or a state-changing method with
+an optional URL prefix (``POST``, ``"POST https://app.test/api"``), which
+covers single requests. A rule covers only actions sent as ``--identity``
+(none when it is left out) and lasts until ``revoke-class``.
 """
 
 from __future__ import annotations
@@ -17,9 +26,12 @@ import getpass
 import json
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
+from buggy.capture.gateway import CapabilityError, CapabilityRule, capability_rules
+from buggy.capture.probes import REGISTRY
 from buggy.cli import _paths
 
 EXIT_OK = 0
@@ -42,6 +54,14 @@ def _build_parser() -> argparse.ArgumentParser:
         s.add_argument("engagement")
         s.add_argument("request_id")
         s.add_argument("--note", default="")
+    allow_class = sub.add_parser("allow-class", help="Allow a class of actions as one identity.")
+    allow_class.add_argument("engagement")
+    allow_class.add_argument("capability")
+    allow_class.add_argument("--identity", default="")
+    allow_class.add_argument("--note", default="")
+    revoke = sub.add_parser("revoke-class", help="Withdraw a rule allow-class wrote.")
+    revoke.add_argument("engagement")
+    revoke.add_argument("rule_id")
     return p
 
 
@@ -87,10 +107,55 @@ def record_decision(
         "operator_note": note,
         "decided_at": time.time(),
     }
-    decisions_path.parent.mkdir(parents=True, exist_ok=True)
-    with decisions_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record) + "\n")
+    _append(decisions_path, record)
     return record
+
+
+def record_capability(
+    decisions_path: Path,
+    capability: str,
+    *,
+    identity: str = "",
+    note: str = "",
+    operator: str = "",
+) -> dict[str, Any]:
+    """Write a standing rule, or raise :class:`CapabilityError` when it would match nothing."""
+    rule = CapabilityRule.parse(f"cap-{uuid.uuid4().hex[:12]}", capability, identity)
+    if not rule.method and not (
+        rule.prefix.startswith("recipe:") or any(n.startswith(rule.prefix) for n in REGISTRY)
+    ):
+        raise CapabilityError(
+            f"{rule.prefix!r} names no probe ({', '.join(sorted(REGISTRY))}) and no recipe "
+            "(recipe:<name>)"
+        )
+    record = {
+        "kind": "capability_rule",
+        "rule_id": rule.rule_id,
+        "capability": rule.capability,
+        "identity": identity,
+        "operator": operator or getpass.getuser(),
+        "operator_note": note,
+        "decided_at": time.time(),
+    }
+    _append(decisions_path, record)
+    return record
+
+
+def revoke_capability(decisions_path: Path, rule_id: str, *, operator: str = "") -> dict[str, Any]:
+    record = {
+        "kind": "capability_revoke",
+        "rule_id": rule_id,
+        "operator": operator or getpass.getuser(),
+        "decided_at": time.time(),
+    }
+    _append(decisions_path, record)
+    return record
+
+
+def _append(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -106,13 +171,34 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_OK
         if not rows:
             print("no pending approval requests")
-            return EXIT_OK
         for row in rows:
             print(
                 f"{row.get('request_id')}  tool={row.get('tool_name')}  agent={row.get('agent_name')}"
             )
             print(f"    reason: {row.get('reason')}")
             print(f"    args:   {json.dumps(row.get('tool_args_redacted'))[:400]}")
+        for rule in capability_rules(decisions_path):
+            who = rule.identity or "no identity"
+            print(f"{rule.rule_id}  allow-class {rule.capability!r} as {who}")
+        return EXIT_OK
+
+    if args.command == "allow-class":
+        try:
+            record = record_capability(
+                decisions_path, args.capability, identity=args.identity, note=args.note
+            )
+        except CapabilityError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
+        print(f"rule {record['rule_id']} recorded in {decisions_path}")
+        return EXIT_OK
+
+    if args.command == "revoke-class":
+        if args.rule_id not in {r.rule_id for r in capability_rules(decisions_path)}:
+            print(f"error: no active rule {args.rule_id!r} in {decisions_path}", file=sys.stderr)
+            return EXIT_CONFIG
+        revoke_capability(decisions_path, args.rule_id)
+        print(f"rule {args.rule_id} revoked in {decisions_path}")
         return EXIT_OK
 
     known = {str(r.get("request_id")) for r in _read_jsonl(requests_path)}

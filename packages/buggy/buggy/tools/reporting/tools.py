@@ -131,6 +131,30 @@ def gateway_verifier(engagement: str) -> Verifier:
     return verify
 
 
+def _verified_capture_ids(
+    finding: dict[str, Any], engagement: str, verifier: Verifier | None = None
+) -> list[str]:
+    """The finding's cited capture ids that the evidence gateway confirms.
+
+    A capture confirmed here is live proof on any engagement, program or not:
+    capture-mcp recorded it against the target and, for a safe method, re-sent it
+    to the same result (the independent re-check ``finding_verify`` runs). An id
+    that does not verify is dropped, not fatal, so a finding may still rely on an
+    ``http_exchange_ids`` proxy id instead.
+    """
+    verify = verifier or gateway_verifier(engagement)
+    target = str(finding.get("target") or "")
+    confirmed: list[str] = []
+    for capture_id in finding.get("capture_ids") or []:
+        cid = str(capture_id).strip()
+        if not cid:
+            continue
+        result = verify(cid, target)
+        if result.get("valid") and result.get("reproduced") is not False:
+            confirmed.append(cid)
+    return confirmed
+
+
 def _unproven(node: Any) -> str | None:
     """Why a graph node may not be reported to a program, or ``None``.
 
@@ -346,11 +370,19 @@ def record_finding(
         )
         if problems:
             return {"success": False, "error": "Program rules not met", "errors": problems}
+        # finding_errors confirmed the cited captures against the in-scope target.
+        captures_verified = True
+    else:
+        # Off-program a capture the evidence gateway confirms is the live proof;
+        # Caido (http_exchange_ids) is not required when capture-mcp vouches for it.
+        captures_verified = bool(
+            _verified_capture_ids(finding, program_engagement, program_verifier)
+        )
 
     result = verify_finding(finding, client=client, strict=strict)
-    if not result.accepted and program is not None:
-        # The gateway capture is the live evidence on a program engagement; the
-        # proxy-id requirement is the one check it replaces.
+    if not result.accepted and captures_verified:
+        # The gateway capture is the live evidence; the proxy-id requirement is the
+        # one check it replaces. Any other proof error still rejects the finding.
         remaining = [e for e in result.errors if e != LIVE_EVIDENCE_REQUIRED_ERROR]
         if not remaining:
             result = GateResult(accepted=True, http_exchange_ids=[], live_verified=True)
@@ -378,7 +410,12 @@ def record_finding(
             proof_accepted=result.accepted,
             corroborations=corroborations,
             contradictions=contradictions,
-            evidence_resolves=evidence_resolves,
+            # A gateway-verified capture is capture-mcp's own independent re-check of
+            # the live evidence against an immutable record, so it stands in for the
+            # corroboration count and the evidence-resolves check. A contradiction
+            # recorded against the finding still rules it out.
+            evidence_resolves=evidence_resolves or captures_verified,
+            min_independent=0 if captures_verified else 2,
         )
         if not verdict.published:
             persisted_state = persist_closure_state(
@@ -453,24 +490,28 @@ def report_record_finding(
 
     This is the proof gate: a finding is REJECTED (never written to the KG)
     unless it carries a working PoC (``poc_script_code``), a PoC description
-    (``poc_description``), and concrete ``evidence``, AND cites at least one
-    ``http_exchange_ids`` entry, AND every cited id is positively confirmed in
-    the live proxy capture. Fabricated findings whose evidence references
-    requests that were never sent — or that cite no live request — are
-    blocked here. An LLM / prompt-injection finding must also name the sink
-    its injected instruction reached in ``sink_demonstrated``.
+    (``poc_description``), and concrete ``evidence``, AND cites live proof the
+    gate confirms. Live proof is either a ``capture_ids`` entry the evidence
+    gateway verifies (capture-mcp recorded it against ``target`` and re-sent a
+    safe request to the same result) or an ``http_exchange_ids`` proxy id the
+    live capture confirms. A capture the gateway vouches for needs no Caido
+    proxy id. Fabricated findings whose evidence references requests that were
+    never sent — or that cite no live request at all — are blocked here. An
+    LLM / prompt-injection finding must also name the sink its injected
+    instruction reached in ``sink_demonstrated``.
 
     Only a transport failure (CLI missing, timeout, connection refused) keeps
     the cited ids with an "unverified evidence" warning rather than rejecting —
     an unreachable proxy must never silently delete a real finding. An id the
     proxy reports absent, or answers for without confirming, is rejected.
 
-    A proven finding is then published only when at least two independent
-    sources (distinct agent and tool family) corroborate it, nothing
-    contradicts it, and its evidence resolves to raw tool output. Otherwise it
-    is held (``open_proof_gap``) or ruled out (``ruled_out``) and NOT
-    published; your own proof does not count as corroboration.
-    ``BUGGY_CORROBORATION_REQUIRED=0`` disables this second gate.
+    A proven finding is then published only when nothing contradicts it and an
+    independent source backs it. A ``capture_ids`` entry the gateway verifies is
+    that independent re-check (capture-mcp did not make the claim), so it
+    publishes on its own; a finding proven only by a proxy id still needs two
+    independent sources (distinct agent and tool family) to corroborate it.
+    Otherwise it is held (``open_proof_gap``) or ruled out (``ruled_out``) and
+    NOT published. ``BUGGY_CORROBORATION_REQUIRED=0`` disables this second gate.
 
     Strictness follows ``BUGGY_PROOF_GATE_STRICT`` (default strict → proof
     required). Set ``analysis_only=True`` to file a source/static finding

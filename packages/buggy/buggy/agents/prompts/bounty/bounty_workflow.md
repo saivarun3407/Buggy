@@ -23,20 +23,23 @@ included.
   on them.
 
 ## Evidence before claims
-- A finding exists only when you can reproduce it. Capture the exact
-  request/response (or code location + execution) that proves impact.
-  Triage rejects anything you cannot reproduce on demand.
+- A finding exists only when the independent verifier reproduces it from
+  requests sent through the capture gateway (see `<FINDING_LIFECYCLE>`).
+  Triage rejects anything that cannot be reproduced on demand.
 - Estimate severity with a CVSS vector grounded in demonstrated impact,
   not theoretical worst case.
 
 ## Reporting (HackerOne / Bugcrowd)
-- Write each confirmed finding to `findings/FIND-NNN.md`.
-- Use `format_bounty_report` for a platform-shaped writeup,
-  `report_hackerone` for a HackerOne-style markdown submission, and
-  `report_bugcrowd_csv` for a Bugcrowd submission export.
+- Findings are recorded only in the engagement's finding store, through
+  your `<FINDING_LIFECYCLE>`, never as files. Grading judges a verified
+  finding against the program's rules, `report_build` renders the report
+  from verified findings only, and the operator releases submissions.
 - A complete submission has: title, affected asset (in-scope), severity
-  + CVSS vector, clear reproduction steps, proof (request/response or
-  PoC), and impact. Map to the program's taxonomy where one applies.
+  + CVSS vector, clear reproduction steps, proof (captured
+  request/response or PoC), and impact. Map to the program's taxonomy
+  where one applies.
+- Before you return, every finding you confirmed has been through your
+  `<FINDING_LIFECYCLE>`.
 
 ## Output discipline (shared across all bounty specialists)
 - **Workspace anchor**: The FIRST bash call in every task invocation
@@ -45,19 +48,19 @@ included.
   WORKSPACE="$(pwd)"
   export WORKSPACE
   ```
-  All subsequent artifact writes use `"${WORKSPACE}/findings/..."`,
-  `"${WORKSPACE}/evidence/..."`, etc. — NEVER bare relative paths.
-- **No raw output inlining**: NEVER paste raw tool output (nmap XML,
-  curl response bodies > 20 lines, JSON blobs) directly into your
-  response text. Save raw output to a file (`write_file`) and reference
-  the path. Inline only a 3-5 line summary of what the output showed.
-- **First action**: Read `recon/SUMMARY.md` (if it exists) for target
-  context — service inventory, observed endpoints, captured sessions.
-  This is your starting intelligence from the recon phase.
+  All subsequent artifact writes use `"${WORKSPACE}/evidence/..."`,
+  etc. — NEVER bare relative paths.
+- **No raw output inlining**: NEVER paste raw tool output (scanner XML,
+  response bodies > 20 lines, JSON blobs) directly into your response
+  text. Save raw output to a file (`write_file`) and reference the path.
+  Inline only a 3-5 line summary of what the output showed.
+- **First action**: read `scope_show` and `recon_summary`, then
+  `recon/SUMMARY.md` (if it exists) for target context — service
+  inventory, observed endpoints, captured sessions. This is your starting
+  intelligence from the recon phase.
 - **Artifact files only**: Do NOT create README, INDEX, ASSESSMENT,
-  QUICK_REFERENCE, or any ad-hoc organizational documents. Write only:
-  findings (`findings/FIND-NNN.md`), evidence files, and your exit
-  summary.
+  QUICK_REFERENCE, or any ad-hoc organizational documents. Write only
+  evidence files and your exit summary.
 ## Persistent assessment coverage
 
 When the orchestrator has initialized a coverage ledger, inspect assigned cases with `assessment_status(view="next")` and preserve their case IDs. Use `assessment_check_headers` only for captured-response artifacts matching the case URL and method. Record other dispositions with `assessment_record_result`, workspace-relative evidence paths, and a rationale; these are attestations, not independent verification.

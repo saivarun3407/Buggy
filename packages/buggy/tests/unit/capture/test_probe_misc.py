@@ -712,3 +712,71 @@ class TestContract:
                 assert rest.count("../") == depth
                 assert rest.replace("../", "") in {"etc/passwd", "windows/win.ini",
                                                    "etc/passwd.txt", "windows/win.ini.txt"}  # fmt: skip
+
+
+# ── graphql transport ────────────────────────────────────────────────
+
+
+def graphql_endpoint(*, get_allowed: bool = True) -> Handler:
+    """A GraphQL endpoint that serves introspection; a GET carries ``?query=``."""
+    schema = {
+        "data": {
+            "__schema": {
+                "queryType": {"name": "Query", "fields": [{"name": "users"}]},
+                "mutationType": None,
+                "types": [{"name": "User"}],
+            }
+        }
+    }
+
+    def handler(_path: str, query: dict[str, str], _headers: dict[str, str]) -> Reply:
+        if "query" in query and not get_allowed:  # the server rejects a GET query
+            return 405, {}, "method not allowed"
+        return 200, {"Content-Type": "application/json"}, json.dumps(schema)
+
+    return handler
+
+
+def _held_env(tmp_path: Path):
+    """A gateway whose engagement holds state-changing (POST) requests for approval."""
+    roots = Roots(control=tmp_path / "control", audit=tmp_path / "audit", data=tmp_path / "data")
+    (roots.control / "acme").mkdir(parents=True)
+    (roots.control / "acme" / "roe.json").write_text(
+        json.dumps({"machine_enforcement": {"mode": "enforce", "in_scope": ["app.acme.test"]}})
+    )
+    origin = Origin()
+    return CaptureGateway(roots, opener=origin, sleep=lambda _s: None), origin
+
+
+class TestGraphQLTransport:
+    def _methods(self, origin: Origin) -> list[str]:
+        return [method for method, url, _h, _b in origin.seen if "/graphql" in url]
+
+    def test_introspection_uses_get_when_the_server_answers_it(self, env) -> None:
+        env.origin.handlers["/graphql"] = graphql_endpoint(get_allowed=True)
+        result = probe(env, "graphql_checks", {"url": f"{BASE}/graphql"})
+        assert result["status"] == "completed"
+        assert result["details"]["introspection_enabled"] is True
+        methods = self._methods(env.origin)
+        assert "GET" in methods and "POST" not in methods
+
+    def test_a_server_that_rejects_get_queries_is_probed_over_post(self, env) -> None:
+        env.origin.handlers["/graphql"] = graphql_endpoint(get_allowed=False)
+        result = probe(env, "graphql_checks", {"url": f"{BASE}/graphql"})
+        assert result["status"] == "completed"
+        assert result["details"]["introspection_enabled"] is True
+        methods = self._methods(env.origin)
+        assert "GET" in methods and "POST" in methods  # tried GET (405), then POST
+
+    def test_get_introspection_is_not_held_when_post_needs_approval(self, tmp_path: Path) -> None:
+        # The reason GET matters: a POST introspection is held for approval in a
+        # non-lab engagement, so the read-only check would stall. GET is not held.
+        gateway, origin = _held_env(tmp_path)
+        origin.handlers["/graphql"] = graphql_endpoint(get_allowed=True)
+        try:
+            result = run_probe(gateway, "acme", "graphql_checks", {"url": f"{BASE}/graphql"})
+            assert result["status"] == "completed", result
+            assert result["details"]["introspection_enabled"] is True
+            assert "POST" not in self._methods(origin)  # nothing was held: GET carried it
+        finally:
+            gateway.store.close()

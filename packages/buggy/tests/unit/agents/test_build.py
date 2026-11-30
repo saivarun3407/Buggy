@@ -12,6 +12,7 @@ These pin the contract the 16 agent factories rely on:
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -416,6 +417,46 @@ def test_skills_sources_appends_plugin_paths():
     # Plugin paths appended at the end (so OSS skills aren't pushed out
     # of progressive-disclosure budget by an over-eager plugin).
     assert sources[-2:] == plugin_paths
+
+
+def test_buggy_role_resolves_the_orchestrator_skill_dir():
+    """The ``buggy`` orchestrator loads ``/skills/standard/buggy-orchestrator/``.
+
+    The role name and its on-disk skill directory diverge (every other
+    standard role matches). Templating ``/skills/standard/{role}/`` produced
+    the non-existent ``/skills/standard/buggy/`` (#24), so the orchestrator's
+    engagement-startup and final-report skills never loaded.
+    """
+    from buggy.agents.middleware_slots import skills_sources_for
+
+    sources = skills_sources_for("buggy")
+    assert "/skills/standard/buggy-orchestrator/" in sources
+    assert "/skills/standard/buggy/" not in sources
+    # The mirror the RoleRegistry audit view uses must agree with the runtime.
+    from buggy._boot import _oss_skill_sources_for
+
+    assert _oss_skill_sources_for("buggy")[0] == "/skills/standard/buggy-orchestrator/"
+
+
+def test_buggy_orchestrator_prompt_has_no_crash_or_stall_dispatch():
+    """The orchestrator prompt must not wedge a headless built-in run (#24).
+
+    It must not delegate to ``soundwave`` (not a sub-agent — ``task()`` would
+    crash), must not cite the broken ``/skills/standard/buggy/`` path, and must
+    not tell a shell-less orchestrator to run a ``bash``/``curl`` liveness probe.
+    """
+    import buggy
+
+    prompts = Path(buggy.__file__).resolve().parent / "agents" / "prompts"
+    workflow = (prompts / "workflows" / "buggy.md").read_text(encoding="utf-8")
+    standard = (prompts / "standard" / "buggy.md").read_text(encoding="utf-8")
+
+    assert 'task("soundwave"' not in workflow
+    for text in (workflow, standard):
+        assert "/skills/standard/buggy/" not in text
+        assert "/skills/standard/buggy-orchestrator/" in text
+    # The orchestrator has no shell; the liveness probe must not be a bash curl.
+    assert "curl -sSo" not in standard
 
 
 def test_skills_sources_filters_non_string_plugin_returns():

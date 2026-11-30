@@ -28,21 +28,40 @@ FINDING = {
 PNG = bytes.fromhex("89504e470d0a1a0a") + b"\x00" * 16
 
 
-def setup(tmp_path: Path, findings: list[dict]) -> tuple[Path, Path]:
+def setup(
+    tmp_path: Path,
+    findings: list[dict],
+    *,
+    unverified: list[dict] | None = None,
+    summary: dict | None = None,
+) -> tuple[Path, Path]:
     control, audit = tmp_path / "control", tmp_path / "audit"
     (control / "acme").mkdir(parents=True)
     report = {
         "engagement": "acme",
         "generated_at": "2026-11-22T00:00:00+00:00",
         "findings": findings,
-        "unverified": [],
+        "unverified": unverified or [],
         "leads": [],
-        "summary": {},
+        "summary": summary or {},
         "scope": ["app.test"],
         "complete": True,
     }
     (control / "acme" / "report.json").write_text(json.dumps(report))
     return control, audit
+
+
+def held_item(finding_id: str, title: str, reason: str) -> dict:
+    """A proven-but-held finding in the shape build() leaves in ``unverified``."""
+    return {
+        "id": finding_id,
+        "title": title,
+        "status": "proven, not reportable",
+        "severity": "high",
+        "class": "injection",
+        "endpoint": "https://app.test/dup",
+        "verifier_reasons": ["Proven, not reportable: " + reason],
+    }
 
 
 def servers(monkeypatch, audit: Path, *, video: bool = True, logs: bool = True) -> list[tuple]:
@@ -157,28 +176,29 @@ def test_a_missing_or_damaged_report_is_reported(tmp_path, monkeypatch) -> None:
     assert out["word"] == "" and out["errors"] == ["report.json: not a report"]
 
 
-def test_only_valid_bugs_get_evidence(tmp_path, monkeypatch) -> None:
-    held = {
-        **FINDING,
-        "id": "F-00000000aaaa",
-        "title": "Duplicate of a scanner hit",
-        "grade": {"decision": "hold", "reasons": ["rule 5: the scanner already reported this"]},
-    }
-    ungraded = {**FINDING, "id": "F-00000000bbbb", "title": "Never graded", "grade": {}}
-    control, audit = setup(tmp_path, [FINDING, held, ungraded])
+def test_only_reportable_bugs_get_evidence_and_held_ones_stay_in_the_report(
+    tmp_path, monkeypatch
+) -> None:
+    # build() already split the report: the reportable finding is in `findings`,
+    # the held ones in `unverified`. Evidence is for the reportable one only.
+    held = [
+        held_item("F-00000000aaaa", "Duplicate of a scanner hit", "rule 5: scanner already has it"),
+        held_item("F-00000000bbbb", "Out of scope now", "rule 2: out of scope now"),
+    ]
+    control, audit = setup(tmp_path, [FINDING], unverified=held, summary={"held_proven": 2})
     calls = servers(monkeypatch, audit)
     out = hunt.write_proof_and_word(control, audit, "acme", RESULT)
     assert (out["valid"], out["held"], out["videos"], out["logs"]) == (1, 2, 1, 1)
     touched = {c[2]["finding_id"] for c in calls}
-    assert touched == {FINDING["id"]}  # nothing was recorded or exported for the other two
+    assert touched == {FINDING["id"]}  # nothing was recorded or exported for the held two
     text = document(control)
-    assert "Proven, not reportable: rule 5: the scanner already reported this" in text
-    assert "Proven, not reportable: not graded yet" in text
+    assert "Proven, not reportable: rule 5: scanner already has it" in text
+    assert "Proven, not reportable: rule 2: out of scope now" in text
 
 
-def test_no_valid_bug_means_no_evidence_step(tmp_path, monkeypatch) -> None:
-    held = {**FINDING, "grade": {"decision": "discard", "reasons": ["rule 2: out of scope now"]}}
-    control, audit = setup(tmp_path, [held])
+def test_no_reportable_bug_means_no_evidence_step(tmp_path, monkeypatch) -> None:
+    held = [held_item("F-00000000cccc", "Out of scope now", "rule 2: out of scope now")]
+    control, audit = setup(tmp_path, [], unverified=held, summary={"held_proven": 1})
     calls = servers(monkeypatch, audit)
     out = hunt.write_proof_and_word(control, audit, "acme", RESULT)
     assert calls == [] and (out["valid"], out["held"], out["videos"]) == (0, 1, 0)

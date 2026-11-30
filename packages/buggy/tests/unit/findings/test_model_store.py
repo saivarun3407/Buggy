@@ -57,6 +57,7 @@ CONTRACT_KEYS = [
     "updated_at",
     "invariant",
     "entry_point",
+    "chains_findings",
 ]
 
 
@@ -359,6 +360,14 @@ class TestStore:
         assert [f.id for f in store.list("acme", grade="hold")] == [first.id]
         assert store.list("acme", grade="submit") == []
         assert store.list("acme", status="inconclusive", grade="hold") == []
+
+    def test_chains_findings_round_trips_through_the_store(self, store: FindingStore) -> None:
+        saved = store.upsert(
+            _finding(chains_findings=["F-00000000a001", "F-00000000b002"]), "agent:chainer"
+        )
+        assert saved.chains_findings == ("F-00000000a001", "F-00000000b002")
+        read = store.get("acme", saved.id)
+        assert read is not None and read.chains_findings == saved.chains_findings
 
     def test_one_row_per_id_and_created_at_is_kept(self, store: FindingStore) -> None:
         first = store.upsert(_finding(), "agent:hunter")

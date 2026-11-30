@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import urlencode, urlsplit
 
 from buggy.capture.probes.base import (
     Context,
@@ -20,6 +21,7 @@ from buggy.capture.probes.base import (
     similarity,
     text,
 )
+from buggy.capture.store import Capture
 
 # ── authentication / session ─────────────────────────────────────────
 
@@ -325,6 +327,49 @@ _INTROSPECTION = (
 )
 
 
+def _graphql_got_answer(capture: Capture) -> bool:
+    """Whether a GET reached the GraphQL resolver, rather than being method-rejected."""
+    if capture.error or capture.status is None or capture.status == 405:
+        return False
+    body = json_of(capture)
+    return isinstance(body, dict) and ("data" in body or "errors" in body)
+
+
+def _graphql_send(
+    ctx: Context,
+    url: str,
+    headers: dict[str, str],
+    query: str,
+    note: str,
+    *,
+    anonymous: bool = False,
+) -> Capture:
+    """Send a read-only GraphQL query, trying GET first so a POST hold is avoided.
+
+    A query has no side effects, so GET is the safe transport, while the gateway
+    holds a POST where the engagement requires approval. GET is used when the
+    server answers it; a server that allows only POST (405 on GET) falls back.
+    """
+    separator = "&" if urlsplit(url).query else "?"
+    get = ctx.send(
+        "GET",
+        f"{url}{separator}{urlencode({'query': query})}",
+        headers=headers,
+        note=f"{note} (GET)",
+        anonymous=anonymous,
+    )
+    if _graphql_got_answer(get):
+        return get
+    return ctx.send(
+        "POST",
+        url,
+        headers=headers,
+        body=json.dumps({"query": query}),
+        note=note,
+        anonymous=anonymous,
+    )
+
+
 def graphql_checks(ctx: Context, params: dict[str, Any]) -> ProbeResult:
     """Introspection, field suggestions, and an optional unauthenticated-data check."""
     require(params, "url")
@@ -334,13 +379,7 @@ def graphql_checks(ctx: Context, params: dict[str, Any]) -> ProbeResult:
     findings: list[str] = []
     details: dict[str, Any] = {}
 
-    intro = ctx.send(
-        "POST",
-        url,
-        headers=headers,
-        body=json.dumps({"query": _INTROSPECTION}),
-        note="introspection",
-    )
+    intro = _graphql_send(ctx, url, headers, _INTROSPECTION, "introspection")
     evidence.append(intro.id)
     schema = (
         ((json_of(intro) or {}).get("data") or {}).get("__schema")
@@ -364,12 +403,12 @@ def graphql_checks(ctx: Context, params: dict[str, Any]) -> ProbeResult:
     candidates = [f"{name}z" for name in known[:2]] or ["userz", "usersz", "nodez"]
     details["field_suggestions"] = False
     for candidate in candidates:
-        typo = ctx.send(
-            "POST",
+        typo = _graphql_send(
+            ctx,
             url,
-            headers=headers,
-            body=json.dumps({"query": f"query {{ {candidate} }}"}),
-            note=f"misspelled field {candidate!r} (suggestions)",
+            headers,
+            f"query {{ {candidate} }}",
+            f"misspelled field {candidate!r} (suggestions)",
         )
         evidence.append(typo.id)
         if "did you mean" in text(typo).lower():
@@ -379,11 +418,14 @@ def graphql_checks(ctx: Context, params: dict[str, Any]) -> ProbeResult:
 
     query = params.get("unauthenticated_query")
     if query:
-        anonymous = ctx.send(
-            "POST", url, headers={"Content-Type": "application/json"},
-            body=json.dumps({"query": str(query)}), note="sensitive query without credentials",
+        anonymous = _graphql_send(
+            ctx,
+            url,
+            {"Content-Type": "application/json"},
+            str(query),
+            "sensitive query without credentials",
             anonymous=True,
-        )  # fmt: skip
+        )
         evidence.append(anonymous.id)
         data = (
             (json_of(anonymous) or {}).get("data") if isinstance(json_of(anonymous), dict) else None

@@ -92,6 +92,8 @@ def hunt_result(
         "findings": {
             "available": True,
             "exploit_verified": {s: (verified or {}).get(s, 0) for s in hunt.SEVERITIES},
+            "reportable": {s: (verified or {}).get(s, 0) for s in hunt.SEVERITIES},
+            "held_proven": 0,
             "inconclusive": 0,
             "candidates": 0,
         },

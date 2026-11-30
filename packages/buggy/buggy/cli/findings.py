@@ -12,27 +12,24 @@ the agents' queue and the decision is listed here and in the report. The
 operator then extends it (a new review date), closes it (the decision stands
 for good) or reopens it (the lead is back now).
 
-Runs where the capture data is reachable (the operator side, or inside the
-capture service): the store is ``$BUGGY_CAPTURE_DATA/findings.sqlite3``.
-Nothing is sent to a target.
+Reaches the findings store through the capture MCP server
+(``BUGGY_MCP_CAPTURE_URL``), the same source the Web UI and the launcher
+read, so it works from the operator container, where the store itself is not
+mounted. Nothing is sent to a target.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 import sys
 from datetime import UTC, datetime
 from typing import Any
 
-from buggy.capture.gateway import Roots
-from buggy.findings.ruled_out import DAY, MAX_REVIEW_DAYS, Ledger, brief, review_days_from_env
-from buggy.findings.store import STATE_CLOSED, STATE_REOPENED, FindingStore
+from buggy.pipeline.mcp_client import call_mcp_sync
 
 EXIT_OK = 0
 EXIT_USAGE = 2
-ACTOR = "operator"
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -86,86 +83,76 @@ def _line(entry: dict[str, Any]) -> str:
     )
 
 
+def _failed(result: dict[str, Any]) -> bool:
+    """A tool refusal (``status: refused``) or a transport error (``error``)."""
+    return result.get("status") == "refused" or "error" in result
+
+
+def _fail(result: dict[str, Any]) -> int:
+    """Print a capture-server refusal or a transport error, and exit non-zero."""
+    message = (
+        result.get("detail")
+        or result.get("error")
+        or result.get("code")
+        or "the capture server call failed"
+    )
+    print(f"findings: {message}", file=sys.stderr)
+    return EXIT_USAGE
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return EXIT_OK if exc.code == 0 else EXIT_USAGE
-    roots = Roots.from_env()
-    try:
-        store = FindingStore(roots.data / "findings.sqlite3")
-    except (OSError, sqlite3.Error) as exc:
-        print(
-            f"findings: cannot open the findings store under {roots.data}: {exc}", file=sys.stderr
-        )
-        return EXIT_USAGE
-    try:
-        ledger = Ledger(store, review_days=review_days_from_env())
-        if args.command == "due":
-            rows = ledger.due(args.engagement)
-            if args.json:
-                print(json.dumps({"engagement": args.engagement, "due": rows}, indent=2))
-            elif not rows:
-                print(f"nothing is due for review in {args.engagement}")
-            else:
-                print(f"{len(rows)} decision(s) due for review in {args.engagement}:")
-                for row in rows:
-                    print(_line(row))
-            return EXIT_OK
-        if args.command == "ruled-out":
-            listed = ledger.listed(args.engagement, args.query)
-            if args.json:
-                print(json.dumps(listed, indent=2))
-                return EXIT_OK
-            print(f"ruled out ({listed['ruled_out_total']}):")
-            for row in listed["ruled_out"]:
-                print("  " + _line(row))
-            print(f"failed attempts, nothing retired ({listed['failed_attempts_total']}):")
-            for row in listed["failed_attempts"]:
-                print("  " + _line(row))
-            return EXIT_OK
-        entry = store.ledger_get(args.engagement, args.entry_id)
-        if entry is None:
-            print(
-                f"findings: no ledger entry {args.entry_id!r} in engagement {args.engagement!r}",
-                file=sys.stderr,
-            )
-            return EXIT_USAGE
-        if args.command == "extend":
-            days = ledger.review_days if args.days is None else args.days
-            if not 0 < days <= MAX_REVIEW_DAYS:
-                print(
-                    f"findings: --days must be between 0 and {MAX_REVIEW_DAYS:g}", file=sys.stderr
-                )
-                return EXIT_USAGE
-            updated = store.ledger_set_state(
-                args.engagement,
-                args.entry_id,
-                actor=ACTOR,
-                state="open",
-                review_at=ledger.now() + days * DAY,
-                note=args.note or f"extended by {days:g} days",
-            )
-        elif args.command == "close":
-            if not args.note.strip():
-                print("findings: close needs --note saying why it stands", file=sys.stderr)
-                return EXIT_USAGE
-            updated = store.ledger_set_state(
-                args.engagement, args.entry_id, actor=ACTOR, state=STATE_CLOSED, note=args.note
-            )
+    engagement = args.engagement
+    if args.command == "due":
+        result = call_mcp_sync("capture", "findings_due", {"engagement": engagement})
+        if _failed(result):
+            return _fail(result)
+        rows = result.get("due") or []
+        if args.json:
+            print(json.dumps({"engagement": engagement, "due": rows}, indent=2))
+        elif not rows:
+            print(f"nothing is due for review in {engagement}")
         else:
-            updated = store.ledger_set_state(
-                args.engagement,
-                args.entry_id,
-                actor=ACTOR,
-                state=STATE_REOPENED,
-                note=args.note or "reopened by the operator",
-            )
-        print(_line(brief(updated)) + f"  [{updated['state']}]")
+            print(f"{len(rows)} decision(s) due for review in {engagement}:")
+            for row in rows:
+                print(_line(row))
         return EXIT_OK
-    finally:
-        store.close()
+    if args.command == "ruled-out":
+        result = call_mcp_sync(
+            "capture", "leads_ruled_out", {"engagement": engagement, "query": args.query}
+        )
+        if _failed(result):
+            return _fail(result)
+        if args.json:
+            print(json.dumps(result, indent=2))
+            return EXIT_OK
+        print(f"ruled out ({result.get('ruled_out_total', 0)}):")
+        for row in result.get("ruled_out") or []:
+            print("  " + _line(row))
+        print(f"failed attempts, nothing retired ({result.get('failed_attempts_total', 0)}):")
+        for row in result.get("failed_attempts") or []:
+            print("  " + _line(row))
+        return EXIT_OK
+    tool = {"extend": "ledger_extend", "close": "ledger_close", "reopen": "ledger_reopen"}[
+        args.command
+    ]
+    payload: dict[str, Any] = {
+        "engagement": engagement,
+        "entry_id": args.entry_id,
+        "note": args.note,
+    }
+    if args.command == "extend" and args.days is not None:
+        payload["days"] = args.days
+    result = call_mcp_sync("capture", tool, payload)
+    if _failed(result):
+        return _fail(result)
+    entry = result.get("entry") or {}
+    print(_line(entry) + f"  [{result.get('state') or entry.get('state') or ''}]")
+    return EXIT_OK
 
 
 if __name__ == "__main__":

@@ -322,6 +322,7 @@ class FindingService:
             remediation=existing.remediation or incoming.remediation,
             invariant=existing.invariant or incoming.invariant,
             entry_point=existing.entry_point or incoming.entry_point,
+            chains_findings=existing.chains_findings or incoming.chains_findings,
         )
         if fresh:
             # New evidence has not been verified: back in the queue.

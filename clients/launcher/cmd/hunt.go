@@ -43,6 +43,8 @@ var (
 	huntFailOnIssues   bool
 	huntNoWeb          bool
 	huntAgentAttempts  int
+	huntDisproverModel string
+	huntPolishReport   bool
 )
 
 var huntCmd = &cobra.Command{
@@ -83,12 +85,12 @@ func init() {
 	huntCmd.Flags().BoolVar(&huntCreateAccounts, "create-accounts", false, "Allow Buggy to register up to two test accounts on the target (your approval for those requests); needs --account-email unless --lab")
 	huntCmd.Flags().StringVar(&huntAccountEmail, "account-email", "", "Email pattern you control for created accounts, with {tag}, e.g. you+{tag}@your-domain.example")
 	huntCmd.Flags().BoolVar(&huntNoProbes, "no-probes", false, "Do not run the automatic read-only probe sweep after recon")
-	huntCmd.Flags().StringVar(&huntProbeBudget, "probe-budget", "", "Most probe runs the automatic sweep makes (default 40; 0 turns it off)")
+	huntCmd.Flags().StringVar(&huntProbeBudget, "probe-budget", "", "Most probe runs the automatic sweep makes (default 120; 0 turns it off)")
 	huntCmd.Flags().BoolVar(&huntLab, "lab", false, "Training target you own: no approval holds, private addresses allowed")
 	huntCmd.Flags().BoolVar(&huntInternal, "internal", false, "Target is on a private network")
 	huntCmd.Flags().BoolVar(&huntAllowSandbox, "allow-sandbox-network", false, "Let the agent shell reach in-scope targets directly (not held for approval)")
 	huntCmd.Flags().BoolVar(&huntPortScan, "port-scan", false, "Scan the top 100 ports")
-	huntCmd.Flags().IntVar(&huntRPS, "rps", 0, "Requests per second (default 5)")
+	huntCmd.Flags().IntVar(&huntRPS, "rps", 0, "Requests per second (default 10, max 50)")
 	huntCmd.Flags().BoolVar(&huntLite, "lite", false, liteFlagHelp)
 	huntCmd.Flags().StringVar(&huntEngagement, "engagement-name", "", "Name of the engagement (default: derived from the target)")
 	huntCmd.Flags().StringVar(&huntResume, "resume", "", "Continue the named engagement with its stored targets and options (no TARGET needed)")
@@ -96,6 +98,8 @@ func init() {
 	huntCmd.Flags().BoolVar(&huntFailOnIssues, "fail-on-issues", false, "With --fail-on: also count known issues from the recon report")
 	huntCmd.Flags().BoolVar(&huntNoWeb, "no-web", false, noWebFlagHelp)
 	huntCmd.Flags().IntVar(&huntAgentAttempts, "agent-attempts", defaultAttempts, attemptsFlagHelp)
+	huntCmd.Flags().StringVar(&huntDisproverModel, "disprover-model", "", disproverModelHelp)
+	huntCmd.Flags().BoolVar(&huntPolishReport, "polish-report", false, "Have a model add an executive summary, business impact and a fix example per proven finding to the reports (IDs, severities, URLs, hashes and proofs unchanged)")
 	rootCmd.AddCommand(huntCmd)
 }
 
@@ -127,6 +131,8 @@ type huntFlags struct {
 	createAccounts bool
 	accountEmail   string
 	claudeCode     bool   // decided once: Claude Code runs the agent stage
+	disprover      bool   // decided once: the built-in agents' disprover stage finalizes the run
+	polishReport   bool   // the model-written narrative (--polish-report), added by whichever step writes the final reports
 	probeBudget    string // a number; empty: not set
 	lab            bool
 	internal       bool
@@ -138,8 +144,9 @@ type huntFlags struct {
 	resume         string
 	failOn         string
 	failOnIssues   bool
-	noWeb          bool // Claude Code agent stage: no web search, no research_fetch
-	attempts       int  // Claude Code agent stage: most short attempts
+	noWeb          bool   // Claude Code agent stage: no web search, no research_fetch
+	attempts       int    // Claude Code agent stage: most short attempts
+	disproverModel string // model the disprover runs on (--disprover-model); empty: the agent's
 }
 
 func currentHuntFlags() huntFlags {
@@ -171,6 +178,8 @@ func currentHuntFlags() huntFlags {
 		failOnIssues:   huntFailOnIssues,
 		noWeb:          huntNoWeb,
 		attempts:       huntAgentAttempts,
+		disproverModel: huntDisproverModel,
+		polishReport:   huntPolishReport,
 	}
 }
 
@@ -178,6 +187,15 @@ func currentHuntFlags() huntFlags {
 // not be refused for lacking a model provider.
 func (f huntFlags) skipsModelAuth() bool {
 	return f.lite || f.claudeCode
+}
+
+// builtinWantsDisprover reports whether a hunt whose agents are Buggy's own
+// (not Claude Code) runs the disprover after the agent stage (#12, Option B).
+// The skeptic session needs the `claude` command; without it the cross-model
+// disprover (#23) is the path and disproverNote says the pass was skipped.
+// claudeCode is already decided when this is read.
+func builtinWantsDisprover(f huntFlags) bool {
+	return !f.claudeCode && !f.noAgent && !f.lite && !f.planOnly && claudeAvailable()
 }
 
 // huntCompose returns the stack a hunt runs on: the lite file of the Buggy
@@ -237,6 +255,8 @@ func huntOperatorCommand(targets []string, f huntFlags) []string {
 		{"--internal", f.internal},
 		{"--allow-sandbox-network", f.allowSandbox},
 		{"--port-scan", f.portScan},
+		// A finalize step after the operator's hunt rewrites the reports; it polishes them then.
+		{"--polish-report", f.polishReport && !f.claudeCode && !f.disprover},
 	} {
 		if toggle.on {
 			cliArgs = append(cliArgs, toggle.flag)
@@ -305,6 +325,10 @@ func runHunt(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	flags.claudeCode = claude
+	if flags.polishReport && flags.lite {
+		return errors.New("--polish-report needs a model: the lite stack has none (drop --lite)")
+	}
+	flags.disprover = builtinWantsDisprover(flags)
 	_, env, err := prepareStackFor(cmd, flags.skipsModelAuth())
 	if err != nil {
 		return err
@@ -345,16 +369,18 @@ func runHunt(cmd *cobra.Command, args []string) error {
 	// other services can only read.
 	var operatorEnv map[string]string
 	pointer := ""
-	if flags.claudeCode {
+	if flags.claudeCode || flags.disprover {
 		// The engagement name is derived inside the operator's hunt; it writes
-		// it to this one-time file so the agent stage knows which one to run.
+		// it to this one-time file so the agent and disprover stages know which
+		// one to run.
 		if pointer, err = newHuntPointer(); err != nil {
 			return err
 		}
 		operatorEnv = map[string]string{pointerEnvKey: pointer}
 	}
 	runErr := c.RunInteractive([]string{compose.Profiles.Operator}, "operator", operatorEnv, cliArgs...)
-	if flags.claudeCode {
+	switch {
+	case flags.claudeCode:
 		slug := readHuntPointer(controlDir(env), pointer)
 		code, _, known := huntVerdict(runErr)
 		// Recon finished (exit 0, or 10 when the gate already trips): the agent
@@ -363,10 +389,27 @@ func runHunt(cmd *cobra.Command, args []string) error {
 			runErr = claudeAgentStage(c, slug, agentStageOptions{
 				FailOn: flags.failOn, FailOnIssues: flags.failOnIssues, Web: !flags.noWeb,
 				Attempts: flags.attempts, AuditDir: auditDir(env),
+				DisproverModel: disproverModel(flags.disproverModel),
+				PolishReport:   flags.polishReport,
 			})
 		}
-	} else if note := disproverNote(flags, claudeAvailable()); note != "" {
-		ui.DimText(note)
+	case flags.disprover:
+		slug := readHuntPointer(controlDir(env), pointer)
+		code, _, known := huntVerdict(runErr)
+		// Buggy's own agents ran inside the operator's hunt; after it, the
+		// disprover challenges their findings and the re-finalize gives the
+		// run's verdict (#12, Option B).
+		if slug != "" && (runErr == nil || (known && code == huntExitGate)) {
+			runErr = builtinDisproverStage(c, slug, agentStageOptions{
+				FailOn: flags.failOn, FailOnIssues: flags.failOnIssues, AuditDir: auditDir(env),
+				DisproverModel: disproverModel(flags.disproverModel),
+				PolishReport:   flags.polishReport,
+			})
+		}
+	default:
+		if note := disproverNote(flags, claudeAvailable()); note != "" {
+			ui.DimText(note)
+		}
 	}
 	if runErr != nil {
 		code, message, ok := huntVerdict(runErr)
@@ -384,7 +427,8 @@ func runHunt(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 	ui.DimText("Hunt finished. Recon report: ~/.buggy/control/<engagement>/recon-report.md. " +
-		"Findings: ~/.buggy/workspace/<engagement>/findings/. " +
+		"Findings report: ~/.buggy/control/<engagement>/report.md. " +
+		"Evidence: ~/.buggy/audit/<engagement>/evidence/. " +
 		"Run 'buggy' to open the UI, or 'buggy stop' to shut the stack down.")
 	return nil
 }

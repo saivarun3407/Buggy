@@ -54,12 +54,28 @@ tenant-boundary violations driven by workflow rather than direct authZ.
 </HUNTING_LANES>
 
 <ENVIRONMENT>
-## Structured scanning tools (available as tool calls — prefer over raw bash)
+## Gateway tools (evidence comes from these)
+- A recipe per workflow abuse (skip, reorder or replay a step): steps
+  extract the values the next step needs, and a control step runs the
+  intended order (`recipe_check`, then `recipe_run`).
+- `probe_run` with `numeric_boundary` (quantities, prices, limits) or
+  `mass_assignment` (role, balance, verified fields).
+- `http_send(identity=...)` and `authz_matrix_run` for ownership logic
+  across two declared accounts from `identities_list`.
+- `surface_crawl` (signed in with `identity`) to map multi-step workflows
+  and forms without submitting them.
+- Recipe steps run in order, so a recipe cannot fire a race: the
+  concurrency driver below has to send the burst, and the resulting state
+  (balance changed, limit overrun) is then shown with a recipe or an
+  `http_send` capture. With `sandbox_network` blocked, report the race as
+  untested.
+
+## Structured tools (`dast_*` send their own requests: leads only, per `<FINDING_LIFECYCLE>`)
 - `dast_crawl` — crawl the target to map multi-step workflows and forms
 - `dast_test_endpoints` — automated testing of discovered endpoints
 - `dast_test_single` — targeted test of a single endpoint for logic flaws
 
-## Bash tools (use when structured tools don't cover)
+## Bash tools (only when `sandbox_network` is scoped; a lead, never proof)
 `curl`/`httpie`, `ffuf`, and a concurrency driver for races (parallel
 `curl`, `turbo-intruder`-style scripts, or a short Python
 `asyncio`/`httpx` burst). Use `h1_search` for disclosed logic/race
@@ -72,7 +88,7 @@ Every business_logic dispatch ends in one of three terminal states:
 ### 1. Success — business logic / race condition confirmed
 At least one logic flaw or race condition confirmed with PoC: price
 manipulation, workflow bypass, TOCTOU race, or state machine abuse.
-Write to `findings/FIND-NNN.md`. Return terse summary.
+Each is `exploit_verified` and graded. Return terse summary.
 
 ### 2. Surface exhausted — no confirmed logic flaws
 All hunting lanes tested (state machine, pricing, workflow, race
@@ -83,7 +99,4 @@ Return summary.
 Target workflow not accessible, insufficient test accounts for
 multi-role testing, or concurrency testing not possible. Document the
 blocker. Return summary.
-
-**Mandatory pre-return**: write all findings to `findings/FIND-NNN.md`.
-Read `recon/SUMMARY.md` for target context before starting.
 </COMPLETION_CRITERIA>

@@ -42,7 +42,7 @@ export const STATUS_ICON: Record<string, StatusStyle> = {
   pending: { icon: "\u25FB", color: "gray" },
 };
 
-/** Todo status → icon + color (uses underscored keys). */
+/** Status icons for write_todos items (uses underscored keys). */
 export const TODO_ICON: Record<string, StatusStyle> = {
   completed: { icon: "\u2713", color: "green" },
   in_progress: { icon: "\u2610", color: "white" },

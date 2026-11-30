@@ -24,6 +24,9 @@ URLs asked for and their status), ``own_data`` (URLs whose answer carried the
 account's own marker) and ``owned`` (filled URLs whose identifier the target
 gave this account as its own, for the same kind of object, and that answered
 2xx). Owner inference reads ``urls`` and ``owned``; nothing else is needed.
+
+:func:`browser_walk` is the walk's browser half: the account's pages loaded in
+the scoped browser, and the JSON API calls their scripts made, by name.
 """
 
 from __future__ import annotations
@@ -31,12 +34,12 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
-from buggy.capture import accounts, crawl
+from buggy.capture import accounts, browser, crawl
 from buggy.capture.gateway import CaptureGateway, GatewayRefusal
 from buggy.capture.store import Capture
-from buggy.pipeline.tools import apirecon
+from buggy.pipeline.tools import apirecon, contracts
 
 PROBE = "user_walk"
 NOTE = "user walk"
@@ -53,6 +56,10 @@ MAX_IDS = 500
 MAX_FILLED = 200
 
 _PLACEHOLDER = re.compile(r"^(?:\{[^}/]*\}|:[A-Za-z_]\w*|<[^>/]*>|%7B.*%7D)$", re.IGNORECASE)
+BROWSER_PROBE = "browser_walk"
+#: Pages a browser walk loads (one browser check), and captures kept per operation.
+MAX_BROWSER_PAGES = 6
+MAX_OPERATION_CAPTURES = 5
 
 
 # ── what to walk, read off recon records (pure) ─────────────────────
@@ -380,10 +387,77 @@ def walk(
     return state.result()
 
 
+def _json_value(body: bytes) -> Any:
+    """``body`` as a JSON object or array, or ``None``."""
+    if body.lstrip()[:1] not in (b"{", b"["):
+        return None
+    try:
+        return json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+
+
+def browser_walk(
+    gateway: CaptureGateway, engagement: str, pages: list[str], *, identity: str
+) -> dict[str, Any]:
+    """Load ``pages`` in the scoped browser as ``identity``; name the JSON API calls they made.
+
+    Every page, XHR and fetch is a capture (:func:`buggy.capture.browser.load`).
+    An operation is one of those exchanges, other than a page itself, whose
+    request or response body is JSON: its method, its URL with id-like path
+    segments as ``{id}``, the names of its query parameters and of the
+    properties of both bodies, its status and capture ids. Never a value.
+    Raises :class:`GatewayRefusal` for an unknown account, a failed login or a
+    browser that did not run the pages.
+    """
+    name = str(identity or "").strip()
+    if not name:
+        raise GatewayRefusal("BAD_ARGUMENT", "a browser walk needs a test account (identity)")
+    loads = [
+        browser.PageLoad(f"page-{i}", url, name) for i, url in enumerate(pages[:MAX_BROWSER_PAGES])
+    ]
+    views = browser.load(gateway, engagement, loads, probe=BROWSER_PROBE)
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+    for view in views:
+        for capture_id in view.capture_ids:
+            capture = gateway.store.get(engagement, capture_id)
+            if capture is None or capture_id == view.document_capture_id:
+                continue
+            sent, answered = _json_value(capture.request_body), _json_value(capture.response_body)
+            if sent is None and answered is None:
+                continue
+            parts = urlsplit(capture.url)
+            url = f"{parts.scheme}://{crawl.template_of(capture.url)}"
+            seen = found.setdefault(
+                (capture.method, url),
+                {"status": capture.status, "query": {}, "sent": {}, "answered": {}, "ids": []},
+            )
+            query = parse_qsl(parts.query, keep_blank_values=True)
+            seen["query"].update(dict.fromkeys(key for key, _value in query))
+            seen["sent"].update(dict.fromkeys(contracts.property_names(sent)))
+            seen["answered"].update(dict.fromkeys(contracts.property_names(answered)))
+            seen["ids"] = [*seen["ids"], capture_id][:MAX_OPERATION_CAPTURES]
+    operations = [
+        {
+            "method": method,
+            "url": url,
+            "status": seen["status"],
+            "query": list(seen["query"]),
+            "request_properties": list(seen["sent"]),
+            "response_properties": list(seen["answered"]),
+            "captures": seen["ids"],
+        }
+        for (method, url), seen in found.items()
+    ]
+    pages_seen = [{"url": v.url, "status": v.status, "error": v.error} for v in views]
+    return {"identity": name, "pages": pages_seen, "operations": operations}
+
+
 __all__ = [
     "DEFAULT_MAX_REQUESTS",
     "FILL_PER_TEMPLATE",
     "MAX_REQUESTS",
+    "browser_walk",
     "walk",
     "walk_plan",
 ]

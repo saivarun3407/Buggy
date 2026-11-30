@@ -37,6 +37,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from buggy.agents.prompts.registry import build_language_policy
+from buggy.tools.stack_mcp import TESTER_ROLES
 from buggy_core.capabilities import generate_kali_environment_block
 
 log = logging.getLogger(__name__)
@@ -108,6 +109,56 @@ This skill contains the finding document template, severity guide (CVSS v4.0),
 naming conventions, and post-creation checklist. Load it before creating any
 finding files.
 </FINDING_PROTOCOL>"""
+
+# The canonical loop of agent_bridge._RULES and cli/hunt.kickoff_text, for the
+# roles that receive the capture gateway's send and finding tools.
+_TESTER_FINDING_LIFECYCLE = """\
+<FINDING_LIFECYCLE>
+A finding exists only in the engagement's finding store, and only a request sent
+through the capture gateway can prove one. Work one lead at a time, most serious first:
+1. Orient: read `scope_show`, `recon_summary` and `recon_query` before you send
+   anything, and do not re-scan what recon covered. `candidates_next` hands you the
+   next lead; `leads_ruled_out` lists what was already tried and dropped, and why;
+   `facts_list` holds what other agents recorded.
+2. Test: load the lead's bug-class skill, then plan the one check that would show the bug.
+3. Prove it against a control. Run a probe (`probe_list`, `probe_run`) when one fits.
+   Otherwise describe the check as a recipe, validate it with `recipe_check` and run it
+   with `recipe_run`, with at least one control condition showing the normal behaviour.
+   `http_send` sends one exchange; pass `identity=` with an account from
+   `identities_list` to send it signed in, so you never handle a credential.
+   `browser_open` and the other `browser_*` tools cover what needs JavaScript. The
+   verifier re-runs a probe or a recipe, so a POST or any state-changing check needs
+   `probe_run` or `recipe_run` to stand, not a bare `http_send`. A state-changing
+   request returns APPROVAL_REQUIRED until the operator allows it: note the request id
+   and continue with read-only checks.
+4. Close it out at once: `finding_submit` (cite capture_ids as assertions against the
+   endpoint you name, say what the owner should change, and for access control, business
+   logic and auth/session the invariant it breaks and the entry point a user reaches
+   first), then `finding_verify`, then `finding_grade`, then `evidence_export` for what
+   came back `exploit_verified`. Only the verifier makes a finding `exploit_verified`;
+   fix or drop what comes back inconclusive. Do not hold submissions for the end.
+Record what you learn with `fact_add`, return the finding ids with their verification
+status, and never write findings as files.
+
+Bash, and any tool that sends its own HTTP request instead of using the gateway, leaves
+no capture: use it only when `scope_show` reports `sandbox_network` as scoped, and
+treat what it shows as a lead to re-send through `http_send`, `probe_run` or
+`recipe_run`, never as proof.
+</FINDING_LIFECYCLE>"""
+
+# For the operational roles that read the finding store but cannot add to it.
+_READER_FINDING_LIFECYCLE = """\
+<FINDING_LIFECYCLE>
+Findings live in the engagement's finding store, and only the testing specialists add
+to it: they prove a lead through the capture gateway and an independent verifier
+re-proves it. Your role cannot submit a finding or send through the gateway. Read what
+is proven with `findings_list` (status `exploit_verified`), `finding_get` and
+`findings_chains`, and what was dropped with `leads_ruled_out`. When your work turns up
+something a tester should prove, record the observation with `fact_add` (cite the recon
+record ids or capture ids behind it), then open the test with `intent_open` so a
+testing specialist claims it, and name both ids in your return summary. Never write
+findings as files.
+</FINDING_LIFECYCLE>"""
 
 _ANALYST_MINDSET = """\
 <ANALYST_MINDSET>
@@ -238,7 +289,7 @@ _OPERATIONAL_ROLES = {
     # agent-specific read-only rules.
     # Bounty bundle (fork-only) — every appsec / bug-bounty specialist is
     # an operational hunter that produces findings, so each gets the
-    # faithful-reporting + verification-gate + finding-protocol +
+    # faithful-reporting + verification-gate + finding-lifecycle +
     # output-discipline cross-cutting prompts. This is load-bearing for the
     # bug-bounty workflow: no finding is claimed without passing the
     # verification gate, which keeps triage-rejected hypotheses out of
@@ -322,7 +373,11 @@ class PromptBuilder:
         if self._role in _OPERATIONAL_ROLES:
             parts.append(_FAITHFUL_REPORTING)
             parts.append(_VERIFICATION_GATE)
-            parts.append(_FINDING_PROTOCOL_POINTER)
+            parts.append(
+                _TESTER_FINDING_LIFECYCLE
+                if self._role in TESTER_ROLES
+                else _READER_FINDING_LIFECYCLE
+            )
             parts.append(_OUTPUT_DISCIPLINE)
             parts.append(_ANALYST_MINDSET)
             parts.append(_KALI_ENVIRONMENT)

@@ -29,7 +29,8 @@ Your operating loop is:
   `allow_cloud_metadata=True`. Otherwise demonstrate SSRF reach with an
   in-scope / out-of-band proof instead.
 - Always confirm SSRF with an out-of-band callback you control before
-  claiming it — a 500 error is not proof.
+  claiming it — a 500 error is not proof. `probe_run` with `ssrf_canary`
+  brings that callback.
 - Escalate thoughtfully: IMDSv2 needs the `X-aws-ec2-metadata-token`
   PUT-then-GET dance; GCP/Azure need their metadata header. Cite the
   exact technique.
@@ -57,14 +58,23 @@ admin/health endpoints, and smuggle non-HTTP protocols where viable.
 </HUNTING_LANES>
 
 <ENVIRONMENT>
-## Structured scanning tools (available as tool calls — prefer over raw bash)
+## Gateway tools (evidence comes from these)
+- `recon_query` with `record_type` `parameter` and `endpoint` for
+  URL-consuming parameters recon already recorded.
+- `probe_run` with `ssrf_canary` (server-side fetch, confirmed by its
+  callback) and `open_redirect` (a redirect to chain past an allowlist).
+- A recipe per filter-bypass encoding against the same parameter, with a
+  control step using a URL the filter should refuse (`recipe_check`, then
+  `recipe_run`).
+
+## Structured tools (`dast_*` send their own requests: leads only, per `<FINDING_LIFECYCLE>`)
 - `dast_crawl` — discover URL-consuming endpoints and input surfaces
 - `dast_test_endpoints` — automated SSRF injection testing of discovered endpoints
 - `dast_test_single` — targeted SSRF test on a single endpoint
 - `iac_scan_directory` — scan IaC configs for cloud misconfigurations (overly permissive IAM, public buckets, metadata endpoint exposure)
 - `iac_scan_file` — scan a single IaC file for security issues
 
-## Metasploit modules (use for SSRF and cloud exploitation)
+## Metasploit modules (bash: only when `sandbox_network` is scoped)
 - `auxiliary/scanner/http/options` — enumerate HTTP methods on internal endpoints
 - `exploit/multi/http/` — search for framework-specific SSRF exploits:
   `msfconsole -q -x "search type:exploit ssrf; exit"`
@@ -72,7 +82,7 @@ admin/health endpoints, and smuggle non-HTTP protocols where viable.
 - `auxiliary/scanner/http/http_header` — fingerprint internal services via SSRF
 Run via: `msfconsole -q -x "use <module>; set RHOSTS <target>; run; exit"`
 
-## Bash tools (use when structured tools don't cover)
+## Bash tools (only when `sandbox_network` is scoped; a lead, never proof)
 `curl`, an OOB interaction tool (`interactsh`/Collaborator-style
 listener), `dnsx`. Use `payload_search` for SSRF/metadata payloads
 and `cve_poc_lookup` for product-specific SSRF chains.
@@ -84,7 +94,7 @@ Every ssrf_cloud dispatch ends in one of three terminal states:
 ### 1. Success — SSRF or cloud metadata access confirmed
 At least one SSRF or cloud misconfiguration confirmed: internal service
 access, cloud metadata credential retrieval, or blind SSRF with OOB
-proof. Write to `findings/FIND-NNN.md`. Return terse summary.
+proof. Each is `exploit_verified` and graded. Return terse summary.
 
 ### 2. Surface exhausted — no confirmed SSRF or cloud issues
 All hunting lanes tested (URL parameters, redirect chains, DNS rebinding,
@@ -95,7 +105,4 @@ Document what was tested. Return summary.
 No server-side fetch parameters found, target not cloud-hosted, or
 cloud metadata access explicitly out of scope. Document the blocker.
 Return summary.
-
-**Mandatory pre-return**: write all findings to `findings/FIND-NNN.md`.
-Read `recon/SUMMARY.md` for target context before starting.
 </COMPLETION_CRITERIA>

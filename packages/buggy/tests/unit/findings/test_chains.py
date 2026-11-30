@@ -247,3 +247,39 @@ class TestChains:
         )
         assert bare["chains"] == [] and bare["due_for_review"] == []
         assert "Possible chains" not in to_markdown(bare)
+
+    def test_a_proven_finding_that_declares_chains_findings_is_a_proven_chain(self) -> None:
+        a = _finding("F-a", "probe:idor", "access_control")
+        b = _finding("F-b", "probe:jwt_alg_none", "auth_session")
+        chain = _finding(
+            "F-chain", "agent:x", "access_control", severity="critical",
+            chains_findings=["F-a", "F-b"],
+        )  # fmt: skip
+        proven = [c for c in chains.chains([a, b, chain])["chains"] if c["proven"]]
+        assert len(proven) == 1
+        assert (proven[0]["from"], proven[0]["to"]) == ("F-a", "F-b")
+        assert proven[0]["findings"] == ["F-a", "F-b"]
+        assert proven[0]["finding_id"] == "F-chain"
+
+    def test_a_declared_chain_is_proven_only_once_its_finding_is_verified(self) -> None:
+        a = _finding("F-a", "probe:idor", "access_control")
+        unverified = _finding(
+            "F-u", "agent:x", "access_control", status="candidate", chains_findings=["F-a"],
+        )  # fmt: skip
+        assert not any(c["proven"] for c in chains.chains([a, unverified])["chains"])
+
+    def test_the_report_lists_a_proven_chain_under_its_own_heading(self) -> None:
+        a = _finding("F-a", "probe:idor", "access_control")
+        chain = _finding(
+            "F-chain", "agent:x", "access_control", severity="critical",
+            chains_findings=["F-a", "F-chain"],
+        )  # fmt: skip
+        found = chains.chains([a, chain])
+        report = build(
+            "acme", [a, chain], recon_summary=None, scope=[],
+            captures=lambda _c: None, generated_at=0, chains=found,
+        )  # fmt: skip
+        assert [c["proven"] for c in report["chains"] if c["proven"]] == [True]
+        markdown = to_markdown(report)
+        assert "## Proven attack chains" in markdown and "proven end to end" in markdown
+        assert "Proven attack chains" in to_html(report)

@@ -39,17 +39,29 @@ Extracted values are never returned, only the names of the variables.
 from __future__ import annotations
 
 import base64
+import email.message
 import json
 import re
 import secrets
 import string
+import threading
 import time
 import urllib.parse
+import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from http.cookiejar import CookieJar, DefaultCookiePolicy
+from types import SimpleNamespace
 from typing import Any
 
-from buggy.capture.gateway import SAFE_METHODS, CaptureGateway, GatewayRefusal, ProbeGrant
+from buggy.capture.gateway import (
+    RACE_ABORTED,
+    SAFE_METHODS,
+    CaptureGateway,
+    GatewayRefusal,
+    ProbeGrant,
+)
 from buggy.capture.probes.base import similarity, text
 from buggy.capture.store import Capture
 from buggy.findings.model import CLASSES
@@ -73,8 +85,11 @@ MIN_REMEDIATION = 30
 #: How much of a response body an extraction regex or a comparison looks at.
 SCAN_LIMIT = 256 * 1024
 MAX_VALUE = 4096
-#: Requests one approved run may send beyond its step count (a session renewed after a 401).
+#: Requests one approved run may send beyond its request count (a session renewed after a 401).
 RUN_MARGIN = 2
+#: Copies of one request a parallel step may release at once; enough to win a race window.
+MAX_PARALLEL = 10
+MAX_FILES = 10
 
 SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
 VAR = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,40}$")
@@ -86,6 +101,9 @@ IDENTITY = re.compile(r"^[A-Za-z0-9_.@:-]{1,64}$")
 _NESTED_REPEAT = re.compile(r"\([^()]*[+*][^()]*\)\s*(?:[+*]|\{\d*,\d*\})")
 PLACEHOLDER = re.compile(r"\{\{(.*?)\}\}", re.DOTALL)
 _AUTHORITY = re.compile(r"^(https?)://([^/?#]*)", re.IGNORECASE)
+#: What would end a quoted name or filename in a multipart part's header early.
+_BREAKS_PART_HEADER = re.compile(r'["\x00-\x1f\x7f]')
+MEDIA_TYPE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]{1,64}/[A-Za-z0-9!#$&^_.+-]{1,64}$")
 
 BUILTINS = ("rand", "ts")
 PIPES: dict[str, Callable[[str], str]] = {
@@ -120,10 +138,19 @@ RECIPE_KEYS = frozenset(
         "state_changing",
         # The rule the check tests ("a user can read only their own order"); optional.
         "invariant",
+        # Ids of the findings this recipe chains together when it proves them; optional.
+        "chains_findings",
+        "keep_cookies",
     }
 )
-STEP_KEYS = frozenset({"id", "method", "url", "headers", "body", "identity", "extract", "expect"})
+#: Findings a recipe's declared chain may name; a longer chain is not a real path.
+MAX_CHAINS_FINDINGS = 16
+STEP_KEYS = frozenset(
+    {"id", "method", "url", "headers", "body", "identity", "extract", "expect", "parallel", "files"}
+)
 EXPECT_KEYS = frozenset({"status", "body_contains", "body_not_contains"})
+FILE_KEYS = frozenset({"filename", "content_type", "content"})
+RACE_VERDICT = "a parallel step has one response per copy; read the result back in a later step"
 
 CONTROL_REQUIRED = (
     "a recipe needs at least one control condition: a control is the step that shows the "
@@ -151,6 +178,16 @@ class RecipeError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class FilePart:
+    """One file of a step's ``multipart/form-data`` body, sent as form field ``field``."""
+
+    field: str
+    filename: str
+    content_type: str
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
 class Step:
     id: str
     method: str
@@ -160,6 +197,9 @@ class Step:
     identity: str
     extract: dict[str, dict[str, str]]
     expect: dict[str, Any]
+    # How many copies of the request are released at the same moment (1: an ordinary step).
+    parallel: int
+    files: tuple[FilePart, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +216,8 @@ class Recipe:
     vulnerable_if: tuple[dict[str, Any], ...]
     control: tuple[dict[str, Any], ...]
     declared_state_changing: bool
+    # Steps sent as no identity carry the cookies earlier such steps were given.
+    keep_cookies: bool
     data: dict[str, Any]
 
     @property
@@ -195,8 +237,14 @@ class Recipe:
     def identities(self) -> list[str]:
         return sorted({s.identity for s in self.steps if s.identity})
 
+    def actors(self) -> frozenset[str]:
+        """Who the run changes state as: its state-changing steps' identities, or every step's
+        when only the agent's declaration makes it state-changing."""
+        changing = [s for s in self.steps if s.method not in SAFE_METHODS] or self.steps
+        return frozenset(s.identity for s in changing)
+
     def max_requests(self) -> int:
-        return len(self.steps) + RUN_MARGIN
+        return sum(s.parallel for s in self.steps) + RUN_MARGIN
 
     def approval_view(self) -> dict[str, Any]:
         """What the operator reads before allowing a run: header names, never values."""
@@ -214,6 +262,19 @@ class Recipe:
                     "body_preview": preview[:400],
                 }
             )
+            if step.parallel > 1:
+                steps[-1]["parallel"] = step.parallel
+            if step.files:
+                steps[-1]["files"] = [
+                    {
+                        "field": f.field,
+                        "filename": f.filename,
+                        "content_type": f.content_type,
+                        "bytes": len(f.content.encode()),
+                        "preview": f.content[:400],
+                    }
+                    for f in step.files
+                ]
         return {
             "recipe": self.name,
             "class": self.vuln_class,
@@ -287,6 +348,16 @@ def _strings(value: Any, path: str) -> list[str]:
     for index, item in enumerate(value):
         _str(item, f"{path}[{index}]", MAX_SHORT)
     return list(value)
+
+
+def _chains_findings(value: Any) -> list[str]:
+    """The optional ids of the findings a recipe chains together; ``[]`` when absent."""
+    if value is None:
+        return []
+    found = _strings(value, "chains_findings")
+    if len(found) > MAX_CHAINS_FINDINGS:
+        raise RecipeError("chains_findings", f"must name at most {MAX_CHAINS_FINDINGS} findings")
+    return found
 
 
 def placeholders(template: str) -> list[tuple[str, list[str]]]:
@@ -407,6 +478,66 @@ def _expect(value: Any, path: str, defined: set[str]) -> dict[str, Any]:
     return out
 
 
+def _part_name(value: Any, path: str, defined: set[str]) -> str:
+    """A form field name or file name, written inside quotes in a multipart part's header."""
+    name = _str(value, path, MAX_SHORT)
+    if _BREAKS_PART_HEADER.search(name):
+        raise RecipeError(path, "must not contain a double quote or a control character")
+    _check_template(name, path, defined)
+    return name
+
+
+def _files(value: Any, path: str, defined: set[str]) -> tuple[FilePart, ...]:
+    given = _obj(value, path)
+    if not 1 <= len(given) <= MAX_FILES:
+        raise RecipeError(path, f"must map 1-{MAX_FILES} form field names to files")
+    parts = []
+    for field, spec in given.items():
+        where = f"{path}.{field}"
+        _part_name(field, where, defined)
+        spec = _obj(spec, where)
+        _no_unknown(spec, FILE_KEYS, where)
+        filename = _part_name(spec.get("filename"), f"{where}.filename", defined)
+        content_type = spec.get("content_type", "application/octet-stream")
+        if not isinstance(content_type, str) or not MEDIA_TYPE.match(content_type):
+            raise RecipeError(f"{where}.content_type", "must be a media type such as image/png")
+        content = _str(spec.get("content"), f"{where}.content", MAX_BODY, required=False)
+        _check_template(content, f"{where}.content", defined)
+        parts.append(FilePart(field, filename, content_type, content))
+    if sum(len(p.content.encode()) for p in parts) > MAX_BODY:
+        raise RecipeError(path, f"the files are larger than {MAX_BODY} bytes together")
+    return tuple(parts)
+
+
+def _check_form(
+    path: str, method: str, headers: dict[str, str], body: Any, defined: set[str]
+) -> None:
+    """A step with files is sent as ``multipart/form-data``; its body holds the other fields."""
+    if method in ("GET", "HEAD"):
+        raise RecipeError(f"{path}.files", f"a {method} request carries no body")
+    if any(name.lower() == "content-type" for name in headers):
+        raise RecipeError(
+            f"{path}.headers", "a step with files sets its own multipart Content-Type"
+        )
+    if body is not None and not isinstance(body, dict):
+        raise RecipeError(f"{path}.body", "with files, the body is an object of form fields")
+    for name, field_value in (body or {}).items():
+        _part_name(name, f"{path}.body.{name}", defined)
+        if not isinstance(field_value, str):
+            raise RecipeError(f"{path}.body.{name}", "a form field's value must be a string")
+
+
+def _parallel(raw: dict[str, Any], path: str) -> int:
+    if "parallel" not in raw:
+        return 1
+    count = raw["parallel"]
+    if isinstance(count, bool) or not isinstance(count, int) or not 2 <= count <= MAX_PARALLEL:
+        raise RecipeError(f"{path}.parallel", f"must be a count of copies from 2 to {MAX_PARALLEL}")
+    if "extract" in raw:
+        raise RecipeError(f"{path}.extract", "a parallel step has one response per copy")
+    return count
+
+
 def _step(value: Any, path: str, defined: set[str], seen: set[str]) -> Step:
     raw = _obj(value, path)
     _no_unknown(raw, STEP_KEYS, path)
@@ -453,18 +584,26 @@ def _step(value: Any, path: str, defined: set[str], seen: set[str]) -> Step:
             f"{path}.identity", 'must be the name of a declared test account, or "" for none'
         )
 
+    files = _files(raw["files"], f"{path}.files", defined) if "files" in raw else ()
+    if files:
+        _check_form(path, method, headers, body, defined)
+    parallel = _parallel(raw, path)
     expect = _expect(raw["expect"], f"{path}.expect", defined) if "expect" in raw else {}
     extract = _extract(raw["extract"], f"{path}.extract", defined) if "extract" in raw else {}
     seen.add(step_id)
     defined.update(extract)
-    return Step(step_id, method, url, headers, body, identity, extract, expect)
+    return Step(step_id, method, url, headers, body, identity, extract, expect, parallel, files)
 
 
-def _condition(value: Any, path: str, steps: list[str], defined: set[str]) -> dict[str, Any]:
+def _condition(
+    value: Any, path: str, steps: list[str], defined: set[str], racing: set[str]
+) -> dict[str, Any]:
     raw = _obj(value, path)
     step = raw.get("step")
     if step not in steps:
         raise RecipeError(f"{path}.step", f"must name a step of this recipe ({', '.join(steps)})")
+    if step in racing:
+        raise RecipeError(f"{path}.step", RACE_VERDICT)
     kinds = [k for k in CONDITION_KINDS if k in raw]
     if len(kinds) != 1:
         raise RecipeError(path, f"needs exactly one of {', '.join(CONDITION_KINDS)}")
@@ -483,6 +622,8 @@ def _condition(value: Any, path: str, steps: list[str], defined: set[str]) -> di
             raise RecipeError(f"{path}.{kind}", f"must name a step ({', '.join(steps)})")
         if other == step:
             raise RecipeError(f"{path}.{kind}", "must name another step")
+        if other in racing:
+            raise RecipeError(f"{path}.{kind}", RACE_VERDICT)
         out[kind] = other
     else:
         out["json"] = _str(raw["json"], f"{path}.json", MAX_PATH)
@@ -517,9 +658,13 @@ def validate(recipe: Any) -> Recipe:
     parameter = _str(raw.get("parameter"), "parameter", MAX_SHORT, required=False)
     remediation = _str(raw.get("remediation"), "remediation", MAX_TEXT, minimum=MIN_REMEDIATION)
     invariant = _str(raw.get("invariant"), "invariant", MAX_TITLE, required=False).strip()
+    chains_findings = _chains_findings(raw.get("chains_findings"))
     declared = raw.get("state_changing", False)
     if not isinstance(declared, bool):
         raise RecipeError("state_changing", "must be true or false")
+    keep_cookies = raw.get("keep_cookies", False)
+    if not isinstance(keep_cookies, bool):
+        raise RecipeError("keep_cookies", "must be true or false")
 
     steps_raw = raw.get("steps")
     if not isinstance(steps_raw, list) or not 1 <= len(steps_raw) <= MAX_STEPS:
@@ -528,6 +673,7 @@ def validate(recipe: Any) -> Recipe:
     seen: set[str] = set()
     steps = [_step(s, f"steps[{i}]", defined, seen) for i, s in enumerate(steps_raw)]
     step_ids = [s.id for s in steps]
+    racing = {s.id for s in steps if s.parallel > 1}
 
     if _authority(endpoint) not in {_authority(s.url) for s in steps}:
         raise RecipeError("endpoint", "must be an absolute URL on a host one of the steps sends to")
@@ -545,7 +691,8 @@ def validate(recipe: Any) -> Recipe:
                 CONTROL_REQUIRED if key == "control" else "needs at least one condition",
             )
         conditions[key] = [
-            _condition(c, f"verdict.{key}[{i}]", step_ids, defined) for i, c in enumerate(items)
+            _condition(c, f"verdict.{key}[{i}]", step_ids, defined, racing)
+            for i, c in enumerate(items)
         ]
     if len(conditions["vulnerable_if"]) + len(conditions["control"]) > MAX_CONDITIONS:
         raise RecipeError("verdict", f"at most {MAX_CONDITIONS} conditions in all")
@@ -563,8 +710,12 @@ def validate(recipe: Any) -> Recipe:
         data["parameter"] = parameter
     if invariant:
         data["invariant"] = invariant
+    if chains_findings:
+        data["chains_findings"] = chains_findings
     if declared:
         data["state_changing"] = True
+    if keep_cookies:
+        data["keep_cookies"] = True
     return Recipe(
         name=name,
         vuln_class=str(vuln_class),
@@ -576,6 +727,7 @@ def validate(recipe: Any) -> Recipe:
         vulnerable_if=tuple(conditions["vulnerable_if"]),
         control=tuple(conditions["control"]),
         declared_state_changing=declared,
+        keep_cookies=keep_cookies,
         data=data,
     )
 
@@ -592,6 +744,13 @@ def _step_data(step: Step) -> dict[str, Any]:
         out["extract"] = step.extract
     if step.expect:
         out["expect"] = step.expect
+    if step.parallel > 1:
+        out["parallel"] = step.parallel
+    if step.files:
+        out["files"] = {
+            f.field: {"filename": f.filename, "content_type": f.content_type, "content": f.content}
+            for f in step.files
+        }
     return out
 
 
@@ -650,6 +809,78 @@ def builtins_for_run() -> dict[str, str]:
         "rand": "".join(secrets.choice(alphabet) for _ in range(8)),
         "ts": str(int(time.time())),
     }
+
+
+def multipart(fields: dict[str, str], files: list[FilePart]) -> tuple[bytes, str]:
+    """An RFC 7578 ``multipart/form-data`` body of ``fields`` then ``files``, and its boundary.
+
+    The caller has refused names that would break a part header; the boundary
+    is 128 random bits, so no content can contain it by chance.
+    """
+    boundary = f"buggy-{secrets.token_hex(16)}"
+    parts = [(f'name="{name}"', value) for name, value in fields.items()]
+    parts += [
+        (f'name="{f.field}"; filename="{f.filename}"\r\nContent-Type: {f.content_type}', f.content)
+        for f in files
+    ]
+    body = b"".join(
+        f"--{boundary}\r\nContent-Disposition: form-data; {head}\r\n\r\n".encode()
+        + content.encode()
+        + b"\r\n"
+        for head, content in parts
+    )
+    return body + f"--{boundary}--\r\n".encode(), boundary
+
+
+def _request(
+    step: Step, variables: dict[str, str], jar: CookieJar | None
+) -> tuple[str, dict[str, str], str | bytes | None] | str:
+    """The step's URL, headers and body filled in, or why a filled-in value cannot be sent."""
+    url = render(step.url, variables)
+    if any(ord(ch) < 0x20 or ch in " \x7f" for ch in url):
+        return "a value taken from an earlier response cannot be placed in its URL"
+    headers = {name: render(value, variables) for name, value in step.headers.items()}
+    if jar is not None and not step.identity and not any(k.lower() == "cookie" for k in headers):
+        carrier = urllib.request.Request(url)
+        jar.add_cookie_header(carrier)
+        if carrier.has_header("Cookie"):
+            headers["Cookie"] = str(carrier.get_header("Cookie"))
+    if step.files:
+        fields = _render_body(step.body or {}, variables)
+        files = [
+            FilePart(
+                render(f.field, variables),
+                render(f.filename, variables),
+                f.content_type,
+                render(f.content, variables),
+            )
+            for f in step.files
+        ]
+        names = [*fields, *(f.field for f in files), *(f.filename for f in files)]
+        if any(_BREAKS_PART_HEADER.search(name) for name in names):
+            return "a value taken from an earlier response cannot be placed in a form field or file name"
+        body, boundary = multipart(fields, files)
+        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+        return url, headers, body
+    if isinstance(step.body, str):
+        return url, headers, render(step.body, variables)
+    if step.body is None:
+        return url, headers, None
+    if not any(k.lower() == "content-type" for k in headers):
+        headers["Content-Type"] = "application/json"
+    return url, headers, json.dumps(_render_body(step.body, variables))
+
+
+def _keep_cookies(jar: CookieJar, capture: Capture) -> None:
+    """Put the response's ``Set-Cookie`` headers in the run's jar (expired ones leave it)."""
+    message = email.message.Message()
+    for name, value in capture.response_headers.items():
+        if name.lower() == "set-cookie":
+            for line in value.split("\n"):  # the gateway keeps one Set-Cookie per line
+                message["Set-Cookie"] = line
+    response = SimpleNamespace(info=lambda: message)
+    # The documented contract is "an object with info() returning a Message"; the stub says HTTPResponse.
+    jar.extract_cookies(response, urllib.request.Request(capture.url))  # pyright: ignore[reportArgumentType]
 
 
 # ── extraction and conditions ────────────────────────────────────────
@@ -762,6 +993,47 @@ def _expect_failure(expect: dict[str, Any], capture: Capture, variables: dict[st
 # ── running ──────────────────────────────────────────────────────────
 
 
+def _send_step(
+    gateway: CaptureGateway,
+    engagement: str,
+    recipe: Recipe,
+    step: Step,
+    request: tuple[str, dict[str, str], str | bytes | None],
+    grant: ProbeGrant | None,
+) -> list[Capture]:
+    """The step's request sent once, or ``step.parallel`` times released at the same moment.
+
+    The gateway holds each copy after its checks until every copy has passed
+    them. If one is refused, none is sent, and that refusal is raised.
+    """
+    url, headers, body = request
+
+    def send(release: threading.Barrier | None) -> Capture:
+        return gateway.send(
+            engagement,
+            step.method,
+            url,
+            headers=headers,
+            body=body,
+            identity=step.identity,
+            probe=recipe.probe,
+            note=f"recipe {recipe.name} step {step.id}",
+            grant=grant,
+            release=release,
+        )
+
+    if step.parallel == 1:
+        return [send(None)]
+    release = threading.Barrier(step.parallel)
+    with ThreadPoolExecutor(max_workers=step.parallel) as pool:
+        futures = [pool.submit(send, release) for _ in range(step.parallel)]
+    errors = [e for e in (f.exception() for f in futures) if e is not None]
+    if errors:
+        aborted = [e for e in errors if isinstance(e, GatewayRefusal) and e.code == RACE_ABORTED]
+        raise next((e for e in errors if e not in aborted), errors[0])
+    return [f.result() for f in futures]
+
+
 def run(
     gateway: CaptureGateway,
     engagement: str,
@@ -776,9 +1048,15 @@ def run(
     never part of the result: only the variables' names are.
     """
     variables = builtins_for_run()
-    captures: dict[str, Capture] = {}
+    # RFC 6265 host-only cookies: one set without a Domain goes back to that host only.
+    policy = DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain)
+    jar = CookieJar(policy) if recipe.keep_cookies else None
+    # Every step sent so far, with its captures: one, or one per copy of a parallel step.
+    sent: dict[str, list[Capture]] = {}
     steps_out: list[dict[str, Any]] = []
-    order: list[str] = []
+
+    def evidence() -> list[str]:
+        return [c.id for captures in sent.values() for c in captures]
 
     def finish(
         outcome: str, summary: str, conditions: list[dict[str, Any]] | None = None
@@ -791,61 +1069,54 @@ def run(
             "vulnerable": vulnerable,
             "outcome": outcome,
             "summary": summary,
-            "evidence_capture_ids": [captures[s].id for s in order],
+            "evidence_capture_ids": evidence(),
             "steps": steps_out,
             "conditions": conditions or [],
             "variables": sorted(v for v in variables if v not in BUILTINS),
-            "details": {"captures": {s: captures[s].id for s in order}},
+            "details": {
+                "captures": {
+                    s: [c.id for c in cs] if len(cs) > 1 else cs[0].id for s, cs in sent.items()
+                }
+            },
         }
 
     for step in recipe.steps:
-        url = render(step.url, variables)
-        if any(ord(ch) < 0x20 or ch in " \x7f" for ch in url):
-            return finish(
-                PRECONDITION_FAILED,
-                f"Step {step.id} was not sent: a value taken from an earlier response "
-                "cannot be placed in its URL.",
-            )
-        headers = {name: render(value, variables) for name, value in step.headers.items()}
-        body: str | None = None
-        if isinstance(step.body, str):
-            body = render(step.body, variables)
-        elif step.body is not None:
-            body = json.dumps(_render_body(step.body, variables))
-            if not any(k.lower() == "content-type" for k in headers):
-                headers["Content-Type"] = "application/json"
+        request = _request(step, variables, jar)
+        if isinstance(request, str):
+            return finish(PRECONDITION_FAILED, f"Step {step.id} was not sent: {request}.")
         try:
-            capture = gateway.send(
-                engagement,
-                step.method,
-                url,
-                headers=headers,
-                body=body,
-                identity=step.identity,
-                probe=recipe.probe,
-                note=f"recipe {recipe.name} step {step.id}",
-                grant=grant,
-            )
+            captures = _send_step(gateway, engagement, recipe, step, request, grant)
         except GatewayRefusal as refusal:
             return {
                 "recipe": recipe.name,
                 "step": step.id,
                 **refusal.to_dict(),
-                "evidence_capture_ids": [captures[s].id for s in order],
+                "evidence_capture_ids": evidence(),
             }
-        captures[step.id] = capture
-        order.append(step.id)
+        sent[step.id] = captures
+        if jar is not None and not step.identity:
+            for capture in captures:
+                _keep_cookies(jar, capture)
+        capture = captures[0]
         entry: dict[str, Any] = {
             "id": step.id,
             "capture_id": capture.id,
             "status": capture.status,
             "expect_ok": True,
         }
+        if step.parallel > 1:
+            entry = {
+                "id": step.id,
+                "capture_ids": [c.id for c in captures],
+                "statuses": [c.status for c in captures],
+                "expect_ok": True,
+            }
         steps_out.append(entry)
-        if not _has_response(capture):
+        if not all(_has_response(c) for c in captures):
             entry["expect_ok"] = not step.expect
             return finish(NOT_SENT, f"Step {step.id} got no response from the target.")
-        failure = _expect_failure(step.expect, capture, variables) if step.expect else ""
+        failures = [_expect_failure(step.expect, c, variables) for c in captures if step.expect]
+        failure = next((f for f in failures if f), "")
         if failure:
             entry["expect_ok"] = False
             return finish(
@@ -864,6 +1135,8 @@ def run(
                 )
             variables[name] = value
 
+    # A condition never names a parallel step, so every step it can name has one capture.
+    single = {step_id: captures[0] for step_id, captures in sent.items()}
     conditions: list[dict[str, Any]] = []
     for role, group in (("control", recipe.control), ("vulnerable_if", recipe.vulnerable_if)):
         for condition in group:
@@ -872,7 +1145,7 @@ def run(
                     "role": role,
                     "kind": _kind(condition),
                     "step": condition["step"],
-                    "held": condition_holds(condition, captures, variables),
+                    "held": condition_holds(condition, single, variables),
                 }
             )
     failed_controls = [c for c in conditions if c["role"] == "control" and not c["held"]]
@@ -900,13 +1173,16 @@ def run(
     )
 
 
-def execute(gateway: CaptureGateway, engagement: str, recipe: Recipe) -> dict[str, Any]:
+def execute(
+    gateway: CaptureGateway, engagement: str, recipe: Recipe, *, replay: bool = False
+) -> dict[str, Any]:
     """Check identities and scope, get the run approved if it can change state, then run it.
 
     Nothing is sent and no approval is filed when a named identity is unknown
     or a step's host is out of scope. A state-changing recipe, where the
     engagement requires approval, is approved as one run (one decision, capped
-    at its step count plus :data:`RUN_MARGIN`).
+    at its request count plus :data:`RUN_MARGIN`). ``replay`` marks the verifier's
+    re-run, which the run's approval covers once more.
     """
     try:
         for identity in recipe.identities():
@@ -921,6 +1197,8 @@ def execute(gateway: CaptureGateway, engagement: str, recipe: Recipe) -> dict[st
                 urls,
                 recipe.approval_view(),
                 recipe.max_requests(),
+                actors=recipe.actors(),
+                replay=replay,
             )
         else:
             for step in recipe.steps:

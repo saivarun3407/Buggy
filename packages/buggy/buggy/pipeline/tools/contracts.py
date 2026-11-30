@@ -18,6 +18,11 @@ A contract is input data, not an instruction:
   value and no URL userinfo is ever put in a record, and a Postman variable
   whose name says it holds a credential is never substituted into a URL.
 
+The hunt command adds contracts of its own under ``contracts/observed/``: the
+JSON API calls the scoped browser saw a signed-in front end make, as names only
+(:func:`buggy.capture.journey.browser_walk`). They need no scope-document entry
+and become ``api_operation`` records with ``attrs.source = "browser"``.
+
 Standard library only, plus PyYAML for a YAML file.
 """
 
@@ -52,6 +57,8 @@ STAGE = "apispec"
 #: ``apispec`` stage's own per-origin rows, and the owner of their records.
 CACHE_STAGE = "apispec:contracts"
 DIRNAME = "contracts"
+OBSERVED = "observed"
+MAX_OBSERVED = 20
 DEFAULT_CONTROL_ROOT = "/control"
 
 MAX_BYTES = 10 * 1024 * 1024
@@ -409,6 +416,13 @@ def _postman_url(
     return normalize_url(f"{origin}{path}"), queries
 
 
+def property_names(value: Any) -> list[str]:
+    """Dotted names of the leaf properties of a JSON value (``a.b``, ``items[].id``)."""
+    names: dict[str, None] = {}
+    _json_names(value, "", 0, names)
+    return list(names)
+
+
 def _json_names(value: Any, prefix: str, depth: int, names: dict[str, None]) -> None:
     """Dotted names of the leaf properties of a JSON value, as ``params`` names a schema's."""
     if depth > MAX_BODY_DEPTH or len(names) >= MAX_NAMES:
@@ -444,9 +458,7 @@ def _body(body: Any) -> dict[str, Any]:
             except (ValueError, RecursionError):
                 continue
         if isinstance(document, dict | list):
-            names: dict[str, None] = {}
-            _json_names(document, "", 0, names)
-            out["request_body_properties"] = list(names)
+            out["request_body_properties"] = property_names(document)
             language = "json"
         out["request_body_types"] = [_RAW_TYPES[language]] if language in _RAW_TYPES else []
         return out
@@ -580,6 +592,53 @@ def _postman(
     return [*specs.values(), *operations.values()]
 
 
+# ── observed by the browser walk ─────────────────────────────────────────
+
+
+def observed_entries(control_dir: Path) -> list[dict[str, str]]:
+    """The contracts the hunt's browser walk wrote under ``contracts/observed/``."""
+    found = sorted((Path(control_dir) / DIRNAME / OBSERVED).glob("*.json"))[:MAX_OBSERVED]
+    return [{"path": f"{OBSERVED}/{path.name}", "format": OBSERVED} for path in found]
+
+
+def _observed(document: dict[str, Any], scope: ScopeFilter, extra: dict[str, Any]) -> list[Record]:
+    """One ``api_operation`` per method and URL a signed-in page called. Names only."""
+    identity = str(document.get("identity") or "")[:64]
+    operations: dict[tuple[str, str], Record] = {}
+    for raw in as_list_of(document.get("operations"))[:MAX_OPERATIONS]:
+        operation = as_dict(raw)
+        method = str(operation.get("method") or "").upper()
+        url = normalize_url(str(operation.get("url") or ""))
+        if not _METHOD.match(method) or not _base(url):
+            _leave_out(scope, url, NOT_ABSOLUTE_URL)
+            continue
+        if not _admit(scope, [url]):
+            continue
+        status = operation.get("status")
+        sent = _names(as_list_of(operation.get("request_properties")))
+        attrs = {
+            "method": method,
+            "url": url,
+            "path": urlsplit(url).path,
+            "parameters": [
+                {"name": name, "in": "query", "required": False}
+                for name in _names(as_list_of(operation.get("query")))
+            ],
+            "request_body_types": ["application/json"] if sent else [],
+            "request_body_properties": sent,
+            "response_body_properties": _names(as_list_of(operation.get("response_properties"))),
+            "status": status if isinstance(status, int) and not isinstance(status, bool) else None,
+            "identity": identity,
+            "captures": _names(as_list_of(operation.get("captures"))),
+            **extra,
+        }
+        record = Record(
+            RecordType.API_OPERATION, host_of(url), f"{method} {url}", NAME, attrs=attrs
+        )
+        operations.setdefault((record.asset, record.value), record)
+    return list(operations.values())
+
+
 # ── entry points ─────────────────────────────────────────────────────────
 
 
@@ -595,11 +654,13 @@ def parse(data: bytes, entry: dict[str, Any], scope: ScopeFilter) -> list[Record
     if declared == "auto":
         kind = "postman" if _is_postman(document) else "openapi" if _is_openapi(document) else ""
     extra = {
-        "source": "operator",
+        "source": "browser" if kind == OBSERVED else "operator",
         "contract": str(entry.get("path") or ""),
         "contract_sha256": hashlib.sha256(data).hexdigest(),
     }
     try:
+        if kind == OBSERVED:
+            return _observed(document, scope, extra)
         if kind == "openapi" and _is_openapi(document):
             return _openapi(document, entry, scope, extra)
         if kind == "postman" and isinstance(document.get("item"), list):
@@ -629,7 +690,9 @@ __all__ = [
     "control_dir_for",
     "key",
     "load",
+    "observed_entries",
     "parse",
+    "property_names",
     "read",
     "ref",
 ]

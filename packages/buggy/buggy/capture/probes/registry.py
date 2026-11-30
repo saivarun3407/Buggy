@@ -8,6 +8,7 @@ from buggy.capture.canary import Canary
 from buggy.capture.gateway import SAFE_METHODS, CaptureGateway, GatewayRefusal
 from buggy.capture.probes import checks
 from buggy.capture.probes.base import Context, ProbeInputError, ProbeSpec
+from buggy.capture.probes.dom import xss_dom
 from buggy.capture.probes.execution import command_injection, ssti
 from buggy.capture.probes.injection import sqli
 from buggy.capture.probes.misc import cors, open_redirect, path_traversal
@@ -216,6 +217,19 @@ REGISTRY: dict[str, ProbeSpec] = {
             False, cors,
         ),
         ProbeSpec(
+            "xss_dom", "xss", "CWE-79",
+            "Does a value in the page's URL run as script in a real browser? The scoped "
+            "browser loads the page with a plain control marker, then once per payload (4); "
+            "a payload only calls a hook function with its own marker. Proof is that call.",
+            {
+                "url": "the page (its query string may already carry the parameter)",
+                "parameter": "the query parameter, or the fragment parameter (#name=value); "
+                "for location fragment leave it out to make the whole fragment the value",
+                "location": "where the value goes: query | fragment (default query)",
+            },
+            False, xss_dom,
+        ),
+        ProbeSpec(
             "xss_stored", "xss", "CWE-79",
             "Does markup written through one text field come back unescaped on a page? Reads "
             "the read-back pages, writes <b data-buggy=MARKER>MARKER</b> (nothing runs), reads "
@@ -374,6 +388,7 @@ def run_probe(
     params: dict[str, Any],
     *,
     canary: Canary | None = None,
+    replay: bool = False,
 ) -> dict[str, Any]:
     """Run one probe; refusals and bad input come back as structured results.
 
@@ -406,7 +421,9 @@ def run_probe(
         if declared or needs_run_approval(spec, probe_params):
             # The declaration is part of what the operator approves.
             approved = {**probe_params, **named, **({DECLARED_FLAG: True} if declared else {})}
-            grant = gateway.probe_grant(engagement, name, approved, sends=spec.summary)
+            grant = gateway.probe_grant(
+                engagement, name, approved, sends=spec.summary, replay=replay
+            )
         context = Context(gateway, engagement, name, canary, grant, identity)
         result = spec.run(context, probe_params)
     except ProbeInputError as exc:

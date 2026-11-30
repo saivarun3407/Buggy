@@ -70,15 +70,14 @@ class TestParameters:
                 "location": "query",
             }
 
-    def test_only_get_query_parameters_are_planned(self) -> None:
+    def test_body_and_non_get_query_parameters_are_not_planned(self) -> None:
+        # Bodies and non-GET requests are left to the state-changing sweep; path,
+        # header and cookie locations are covered by their own tests below.
         url = "https://a.test/items"
         records = {
             "parameter": [
                 parameter(url, "body_field", location="body", method="POST"),
                 parameter(url, "posted", method="POST"),
-                parameter(url, "id", location="path", hints=["id-like"]),
-                parameter(url, "X-Trace", location="header"),
-                parameter(url, "sid", location="cookie"),
             ]
         }
         assert steps(records) == []
@@ -127,16 +126,29 @@ class TestParameters:
             ("sqli", "https://a.test/c?id=1"),
         ]
 
-    def test_one_name_is_probed_on_two_urls_of_a_host_at_most(self) -> None:
+    def test_distinct_endpoints_sharing_a_name_are_each_probed(self) -> None:
+        # /api/users, /api/orders and /api/invoices are different resources that
+        # happen to share the id parameter: each must be probed, not capped away.
         records = {
             "parameter": [
-                parameter(f"https://a.test/p{n}", "id", hints=["id-like"], example="1")
-                for n in range(6)
+                parameter(f"https://a.test/api/{resource}", "id", hints=["id-like"], example="1")
+                for resource in ("users", "orders", "invoices")
             ]
-            + [parameter("https://b.test/p", "id", hints=["id-like"], example="1")]
         }
-        plan = steps(records)
-        hosts = [s["host"] for s in plan]
+        probed = {urlsplit(s["params"]["url"]).path for s in steps(records) if s["probe"] == "sqli"}
+        assert probed == {"/api/users", "/api/orders", "/api/invoices"}
+
+    def test_one_route_template_is_probed_on_a_bounded_number_of_urls(self) -> None:
+        # /product/1, /product/2, ... are the same endpoint under different ids;
+        # the shared ref parameter is probed on at most MAX_URLS_PER_NAME of them.
+        records = {
+            "parameter": [
+                parameter(f"https://a.test/product/{n}", "ref", example="x") for n in range(6)
+            ]
+            + [parameter("https://b.test/product/1", "ref", example="x")]
+        }
+        sqli = [s for s in steps(records) if s["probe"] == "sqli"]
+        hosts = [s["host"] for s in sqli]
         assert hosts.count("a.test") == sweep.MAX_URLS_PER_NAME and hosts.count("b.test") == 1
 
     def test_malformed_records_are_ignored(self) -> None:
@@ -148,6 +160,109 @@ class TestParameters:
                 parameter("https://a.test/x?already=1", "q"),
                 parameter("https://a.test/x", ""),
             ]
+        }
+        assert steps(records) == []
+
+
+class TestPathParameters:
+    def test_a_file_path_parameter_gets_the_path_capable_probes(self) -> None:
+        records = {
+            "parameter": [
+                parameter(
+                    "https://a.test/download/{file}", "file", location="path", hints=["file-like"]
+                )
+            ]
+        }
+        plan = steps(records)
+        assert sorted(s["probe"] for s in plan) == ["path_traversal", "rfi"]
+        for step in plan:
+            assert step["params"] == {
+                "url": "https://a.test/download/{file}",
+                "parameter": "file",
+                "method": "GET",
+                "location": "path",
+                "value": "index.html",
+            }
+
+    def test_a_concrete_id_segment_is_templated_into_a_placeholder(self) -> None:
+        # Recon records a crawled /files/report.pdf as a path parameter whose
+        # url is concrete; the plan turns the segment back into a placeholder.
+        records = {
+            "parameter": [
+                parameter(
+                    "https://a.test/files/report.pdf",
+                    "files_id",
+                    location="path",
+                    example="report.pdf",
+                    hints=["file-like"],
+                )
+            ]
+        }
+        urls = {s["params"]["url"] for s in steps(records)}
+        assert urls == {"https://a.test/files/{files_id}"}
+
+    def test_an_id_path_parameter_gets_no_injection_probe(self) -> None:
+        # sqli cannot inject a path segment; an id in the path is left to the
+        # access-control candidates, not the read-only injection sweep.
+        records = {
+            "parameter": [
+                parameter("https://a.test/users/{id}", "id", location="path", hints=["id-like"])
+            ]
+        }
+        assert steps(records) == []
+
+
+class TestHeaderAndCookieParameters:
+    def test_a_plain_header_parameter_gets_the_text_probes(self) -> None:
+        records = {
+            "parameter": [
+                parameter(
+                    "https://a.test/track", "X-Forwarded-For", location="header", example="1.2.3.4"
+                )
+            ]
+        }
+        plan = steps(records)
+        assert sorted(s["probe"] for s in plan) == ["sqli", "ssti", "xss_reflected"]
+        for step in plan:
+            assert step["params"] == {
+                "url": "https://a.test/track",
+                "parameter": "X-Forwarded-For",
+                "method": "GET",
+                "location": "header",
+                "value": "1.2.3.4",
+            }
+
+    def test_a_plain_cookie_parameter_is_probed(self) -> None:
+        records = {
+            "parameter": [parameter("https://a.test/", "theme", location="cookie", example="dark")]
+        }
+        plan = steps(records)
+        assert {s["params"]["location"] for s in plan} == {"cookie"}
+        assert all(s["params"]["value"] == "dark" for s in plan)
+
+    def test_a_file_like_header_gets_the_path_probes(self) -> None:
+        records = {
+            "parameter": [
+                parameter("https://a.test/r", "X-Template", location="header", hints=["file-like"])
+            ]
+        }
+        assert sorted(s["probe"] for s in steps(records)) == ["path_traversal", "rfi"]
+
+    @pytest.mark.parametrize(
+        ("name", "location", "hints"),
+        [
+            ("Authorization", "header", []),
+            ("X-Api-Key", "header", []),
+            ("Cookie", "header", []),
+            ("sessionid", "cookie", []),
+            ("sid", "cookie", []),
+            ("csrf_token", "cookie", []),
+            ("access_token", "cookie", ["auth-like"]),
+        ],
+    )
+    def test_a_credential_header_or_cookie_is_never_probed(self, name, location, hints) -> None:
+        records = {
+            "parameter": [parameter("https://a.test/x", name, location=location, hints=hints)]
         }
         assert steps(records) == []
 
@@ -204,10 +319,44 @@ class TestBudget:
         assert steps(self.records(), budget=-5) == []
         assert len(steps(self.records(), budget=10**9)) == 18
 
+    def test_the_default_budget_tests_a_medium_surface_without_dropping_it(self) -> None:
+        assert sweep.DEFAULT_BUDGET == 120
+        records = {
+            "parameter": [
+                parameter(f"https://a.test/api/{resource}", "id", hints=["id-like"], example="1")
+                for resource in (f"r{n}" for n in range(60))
+            ]
+        }
+        planned = sweep.plan(records)
+        assert len(planned["steps"]) == planned["considered"] == 60 and planned["left_out"] == 0
+
     def test_the_plan_is_deterministic(self) -> None:
         records = self.records()
         again = {"parameter": list(reversed(records["parameter"]))}
         assert steps(records) == steps(again)
+
+
+class TestLeftOutParametersStaySurfaced:
+    def test_a_high_priority_parameter_dropped_by_the_budget_is_still_a_candidate(self) -> None:
+        # A budget too small to probe every parameter must not hide the
+        # high-priority ones from the agents: rank_candidates surfaces them from
+        # the recon records, independent of the sweep budget.
+        from buggy.pipeline.report import rank_candidates
+
+        records = {
+            "parameter": [
+                parameter("https://a.test/a", "file", hints=["file-like"], example="x"),
+                parameter("https://a.test/b", "next", hints=["url-like"], example="x"),
+                parameter("https://a.test/c", "uid", hints=["id-like"], example="1"),
+            ]
+        }
+        assert sweep.plan(records, budget=1)["left_out"] >= 1
+        surfaced = {(c["class"], c["where"]) for c in rank_candidates(records)}
+        assert {
+            ("file_handling", "GET https://a.test/a"),
+            ("ssrf", "GET https://a.test/b"),
+            ("access_control", "GET https://a.test/c"),
+        } <= surfaced
 
 
 class TestFraming:
@@ -254,8 +403,9 @@ class TestFraming:
 class TestTestingOrder:
     def test_probes_run_in_the_owners_order(self) -> None:
         assert sweep.PROBE_ORDER == (
-            "idor", "sqli", "xss_reflected", "xss_stored", "xss_blind", "command_injection",
-            "ssti", "path_traversal", "rfi", "clickjacking", "csrf", "ssrf_canary",
+            "idor", "sqli", "xss_reflected", "xss_stored", "xss_blind", "xss_dom",
+            "command_injection", "ssti", "path_traversal", "rfi", "clickjacking", "csrf",
+            "ssrf_canary",
             "open_redirect", "numeric_boundary", "mass_assignment", "graphql_checks", "cors",
             "jwt_alg_none",
         )  # fmt: skip
@@ -264,7 +414,7 @@ class TestTestingOrder:
         shuffled.append({"probe": "sqli", "n": 99})
         ordered = sweep.by_class(shuffled)
         assert [s["probe"] for s in ordered][:3] == ["idor", "sqli", "sqli"]
-        assert [s["n"] for s in ordered if s["probe"] == "sqli"] == [16, 99]  # order kept
+        assert [s["n"] for s in ordered if s["probe"] == "sqli"] == [17, 99]  # order kept
         assert [s["probe"] for s in ordered][-1] == "jwt_alg_none"
 
     def test_classes_follow_the_probe_order_and_access_control_is_first(self) -> None:

@@ -30,6 +30,7 @@ from buggy.pipeline import service  # noqa: E402
 from buggy.pipeline.mcp_http import McpStartupError, build_app, configured_token  # noqa: E402
 from buggy.pipeline.schema import Record, RecordType  # noqa: E402
 from buggy.pipeline.store import ReconStore  # noqa: E402
+from buggy.scoped_browser import mcp_server as browser_server  # noqa: E402
 from buggy.tools import stack_mcp  # noqa: E402
 
 STACK_TOKEN = "unit-test-stack-mcp-token-0123456789"  # noqa: S105 - test fixture
@@ -305,12 +306,19 @@ def test_every_capture_server_tool_has_an_agent_wrapper_and_no_actor_argument() 
     # candidates_add is used by the recon stage, owners_infer and accounts_provision by
     # the hunt command (operator side), not by agents. accounts_provision creates accounts
     # on the target, which an agent must never do. user_walk is the hunt command's walk as
-    # each test account; an agent crawls with surface_crawl.
+    # each test account (browser_walk its browser half); an agent crawls with surface_crawl.
+    # browser_open_as is what the agent's browser_open calls when it names an identity.
+    # ledger_extend/close/reopen are the operator's review calls from buggy-cli findings.
     for name in set(capture_server.TOOL_NAMES) - {
         "candidates_add",
         "owners_infer",
         "accounts_provision",
         "user_walk",
+        "browser_walk",
+        "browser_open_as",
+        "ledger_extend",
+        "ledger_close",
+        "ledger_reopen",
     }:
         assert name in wrapped, f"{name} has no agent wrapper"
     for name, tool in wrapped.items():
@@ -318,6 +326,30 @@ def test_every_capture_server_tool_has_an_agent_wrapper_and_no_actor_argument() 
             f"{name} lets the model choose who or where it is"
         )
     assert "recon_coverage" in wrapped
+
+
+def test_every_browser_server_tool_has_an_agent_wrapper() -> None:
+    wrapped = {t.name for t in stack_mcp.ALL_STACK_MCP_TOOLS}
+    # proof_record is the hunt command's offline video of a proven finding (operator side);
+    # browser_check is called by the capture server's probes and recipes.
+    missing = set(browser_server.TOOL_NAMES) - {"proof_record", "browser_check"} - wrapped
+    assert not missing, f"browser tools without an agent wrapper: {sorted(missing)}"
+
+
+def test_browser_open_with_an_identity_is_opened_by_the_capture_server(stack) -> None:
+    _lab_scope(stack)
+    folder = stack["secrets"] / "acme"
+    folder.mkdir(parents=True)
+    alice = {"name": "alice", "static": {"cookies": {"sid": "sid-" + "7c1e9a2b5d40"}}}
+    (folder / "identities.json").write_text(json.dumps({"identities": [alice]}))
+    url = stack["target"] + "/"
+    # The browser server is not configured here: each answer names who tried to reach it.
+    signed_in = _call(stack_mcp.browser_open, url=url, identity="alice")
+    assert "no scoped browser is configured for the gateway" in signed_in["error"]
+    plain = _call(stack_mcp.browser_open, url=url)
+    assert plain["error"] == "the browser server is not configured (BUGGY_MCP_BROWSER_URL)"
+    unknown = _call(stack_mcp.browser_open, url=url, identity="mallory")
+    assert unknown["code"] == "UNKNOWN_IDENTITY"
 
 
 def test_a_claim_becomes_a_finding_only_through_the_verifier(stack) -> None:
@@ -605,6 +637,13 @@ def test_recipes_round_trip_through_the_agent_wrappers(stack) -> None:
     assert verified["finding"]["status"] == "exploit_verified", verified
     assert verified["finding"]["source"] == "recipe:greeting-open"
 
+    # The evidence bundle's poc.py is built from the recipe that proved the finding,
+    # so it re-extracts "who" each run rather than replaying a stale capture.
+    exported = _call(stack_mcp.evidence_export, finding_id=ran["finding_id"])
+    assert exported["ok"], exported
+    poc = exported["files"]["poc.py"]
+    assert '"who"' in poc and "[VULNERABLE]" in poc and "BUGGY_AUTH_" in poc
+
     outside = {**recipe, "name": "outside", "endpoint": "https://evil.example/greeting"}
     outside["steps"] = [{**recipe["steps"][0], "url": "https://evil.example/greeting"}]
     outside["verdict"] = {
@@ -628,3 +667,18 @@ def test_recipe_tools_are_gated_on_every_step_host() -> None:
         assert extract({"recipe_json": json.dumps({"use": "saved"})}) == []
     names = {t.name for t in stack_mcp.ALL_STACK_MCP_TOOLS}
     assert {"recipe_check", "recipe_run", "recipe_save", "recipe_list", "recipe_get"} <= names
+
+
+def test_browser_recipe_tools_are_gated_on_every_page_and_socket_host() -> None:
+    steps = [{"click": "#go"}, {"websocket": "wss://b.test/ws"}, "junk"]
+    recipe = {
+        "endpoint": "https://a.test/api",
+        "runs": [{"url": "https://a.test/", "steps": steps}],
+    }
+    for name in ("browser_recipe_check", "browser_recipe_run"):
+        assert name in GATED_TOOL_NAMES
+        extract = NETWORK_TARGET_EXTRACTORS[name]
+        assert extract({"recipe_json": json.dumps(recipe)}) == ["a.test", "a.test", "b.test"]
+        assert extract({"recipe_json": json.dumps({"runs": ["junk"]})}) == []
+    names = {t.name for t in stack_mcp.ALL_STACK_MCP_TOOLS}
+    assert {"browser_recipe_check", "browser_recipe_run"} <= names

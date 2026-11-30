@@ -37,6 +37,7 @@ PROBE_INVARIANTS: dict[str, str] = {
     "xss_reflected": "input is never echoed into a page as active markup",
     "xss_stored": "content one user stores is never shown to others as active markup",
     "xss_blind": "stored user content is never run as script in staff or back-office pages",
+    "xss_dom": "a value in a page's URL is never run as script in that page",
     "clickjacking": "another site cannot show this page in a frame",
     "csrf": "a state-changing request is accepted only when the user's own page sent it",
     "cors": "another origin cannot read a signed-in user's responses",
@@ -129,6 +130,7 @@ PROBE_EDGES: dict[str, dict[str, tuple[str, ...]]] = {
     "xss_reflected": {_G: ("script_in_victim_browser",), _N: ("victim_visit",)},
     "xss_stored": {_G: ("script_in_victim_browser",), _N: ("user_session",)},
     "xss_blind": {_G: ("script_in_victim_browser",), _N: ()},
+    "xss_dom": {_G: ("script_in_victim_browser",), _N: ("victim_visit",)},
     "clickjacking": {_G: ("act_as_victim",), _N: ("victim_visit",)},
     "csrf": {_G: ("act_as_victim", "other_user_write"), _N: ("victim_visit",)},
     "cors": {_G: ("cross_origin_read",), _N: ("victim_visit",)},
@@ -203,12 +205,39 @@ def _rank(severity: Any) -> int:
     return severity_rank(severity) if severity in SEVERITIES else len(SEVERITIES)
 
 
+def _proven_chains(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Chains an agent declared and proved end to end: a proven finding that names
+    the findings it chains. Unlike the inferred chains, these are not leads to test."""
+    out: list[dict[str, Any]] = []
+    for node in nodes:
+        steps = node["chains_findings"]
+        if not steps:
+            continue
+        out.append(
+            {
+                "from": steps[0],
+                "to": steps[-1],
+                "capability": "",
+                "text": (
+                    f"{node['id']} ({node['title']}) chains {' then '.join(steps)}: "
+                    "proven end to end."
+                ),
+                "proven": True,
+                "finding_id": node["id"],
+                "findings": list(steps),
+            }
+        )
+    return out
+
+
 def chains(findings: list[dict[str, Any]], roles: dict[str, str] | None = None) -> dict[str, Any]:
     """Possible chains between proven findings, and the needs nobody gives.
 
-    Only ``exploit_verified`` findings not graded ``discard`` take part. A
-    chain is ``A gives X, B needs X``; it is a lead to test, never a finding.
-    Ordered by the more severe end first; at most :data:`MAX_CHAINS`.
+    Only ``exploit_verified`` findings not graded ``discard`` take part. An
+    inferred chain is ``A gives X, B needs X``, a lead to test; a finding that
+    declares ``chains_findings`` and is proven is a chain proven end to end.
+    Proven chains come first; ordered by the more severe end first within each
+    kind; at most :data:`MAX_CHAINS`.
     """
     nodes = []
     for finding in findings or []:
@@ -223,6 +252,7 @@ def chains(findings: list[dict[str, Any]], roles: dict[str, str] | None = None) 
                 "severity": str(finding.get("severity") or ""),
                 "endpoint": str(finding.get("endpoint") or ""),
                 "invariant": str(finding.get("invariant") or ""),
+                "chains_findings": [str(x) for x in finding.get("chains_findings") or []],
                 "gives": sides["gives"],
                 "needs": sides["needs"],
                 "_has": closure(set(sides["gives"])),
@@ -258,6 +288,7 @@ def chains(findings: list[dict[str, Any]], roles: dict[str, str] | None = None) 
     found.sort(key=lambda chain: chain["_order"])
     for chain in found:
         del chain["_order"]
+    found = _proven_chains(nodes) + found
     givers_of = {
         need: sorted({cls for cls, table in CLASS_EDGES.items() if need in closure(set(table[_G]))})
         for need in open_needs

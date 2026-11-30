@@ -48,6 +48,7 @@ import re
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +87,10 @@ Every run that gets past the scope step writes
 
 #: Most severe first; the order ``--fail-on`` thresholds are read in.
 SEVERITIES = ("critical", "high", "medium", "low", "info")
+#: A proven finding is reportable, and counts toward the ``--fail-on`` gate, when
+#: the grader cleared it to submit or left it ungraded (grading off). Mirrors
+#: ``buggy.findings.report``; held or discarded grades do not count.
+REPORTABLE_GRADES = frozenset({"", "submit"})
 RESULT_FILE = "hunt-result.json"
 #: What the launcher's disprover pass did (``--finalize --disprover``): it judged the
 #: agent-made findings, there were none, it could not run (no ``claude``), or it failed.
@@ -228,6 +233,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--no-agent", action="store_true", help="Recon and report only; no LLM.")
     p.add_argument(
+        "--polish-report",
+        action="store_true",
+        help="Have a model add an executive summary and, per proven finding, its business "
+        "impact and a fix example for the stack recon found. IDs, severities, URLs, hashes and "
+        "proofs are not changed.",
+    )
+    p.add_argument(
         "--create-accounts",
         action="store_true",
         help="Allow Buggy to register up to two test accounts on the target and sign in with "
@@ -274,7 +286,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--probe-budget",
         type=int,
         default=None,
-        help="Most probe runs the automatic sweep makes (default 40; 0 turns it off).",
+        help="Most probe runs the automatic sweep makes (default 120; 0 turns it off).",
     )
     p.add_argument(
         "--force-agent",
@@ -1173,6 +1185,7 @@ def run_signed_in(
     budget: int | None = None,
     state_budget: int | None = None,
     defer: bool = False,
+    control: Path | None = None,
 ) -> dict[str, Any]:
     """Test what is behind the login, as the operator's declared test accounts. No LLM.
 
@@ -1192,6 +1205,10 @@ def run_signed_in(
     the others, and counts as broken access only when the owner's own marker
     comes back to a non-owner; an object the account reached with its own id
     is compared by content. Without declared accounts nothing is sent.
+
+    With ``control`` (the control root) each account also opens the services in
+    the scoped browser (:func:`_browser_walk`): the JSON API calls the pages made
+    are kept for recon, and one pipeline re-run is asked for to store them.
     """
     from buggy.capture.journey import walk_plan  # noqa: PLC0415
     from buggy.pipeline import sweep  # noqa: PLC0415
@@ -1209,6 +1226,7 @@ def run_signed_in(
         "inferred": {"objects": 0, "owned": 0, "broken_access": 0, "enforced": 0,
                      "inconclusive": 0, "verified": 0, "submit": 0, "findings": [],
                      "without_markers": []},
+        "browser": {"pages": 0, "operations": 0, "files": [], "rerun": None, "reason": None},
     }  # fmt: skip
     listed = _capture("identities_list", engagement)
     identities = [row for row in listed.get("identities") or [] if isinstance(row, dict)]
@@ -1277,6 +1295,8 @@ def run_signed_in(
         )
         out["urls_reached"] += len(reached[name])
         out["new_inputs"] += len(fresh)
+        if control is not None:
+            _browser_walk(engagement, name, seeds, control, out["browser"])
 
         planned = sweep.plan({"parameter": fresh}, budget=probe_budget)
         for step in planned["steps"]:
@@ -1292,9 +1312,44 @@ def run_signed_in(
 
     if len(reached) >= 2:
         _inferred_access(engagement, reached, known_issues, out["inferred"], owned)
+    if out["browser"]["files"]:
+        out["browser"]["rerun"] = _recon(
+            "recon_request_rerun",
+            engagement,
+            asset=seeds[0],
+            reason="the signed-in browser walk found API calls to store",
+        )
     if not out["ran"]:
         out["reason"] = "no declared account could be used (see the accounts list)"
     return out
+
+
+def _browser_walk(
+    engagement: str, identity: str, pages: list[str], control: Path, out: dict[str, Any]
+) -> None:
+    """Open ``pages`` as ``identity`` in the scoped browser; keep the API calls they made.
+
+    The capture server records every page, XHR and fetch and names the JSON calls
+    (``browser_walk``). They are written as ``contracts/observed/browser-<identity>.json``
+    in the engagement's control directory, which the pipeline reads and stores as
+    ``api_operation`` records (:mod:`buggy.pipeline.tools.contracts`). Names only.
+    """
+    from buggy.pipeline.tools import contracts  # noqa: PLC0415
+
+    walked = _capture("browser_walk", engagement, pages_json=json.dumps(pages), identity=identity)
+    operations = walked.get("operations")
+    if not isinstance(operations, list):
+        out["reason"] = str(walked.get("detail") or walked.get("error") or walked)[:200]
+        return
+    folder = control / engagement / contracts.DIRNAME / contracts.OBSERVED
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"browser-{re.sub(r'[^A-Za-z0-9_-]', '_', identity)[:60]}.json"
+    staged = path.with_suffix(".part")
+    staged.write_text(json.dumps({"identity": identity, "operations": operations}, indent=1))
+    staged.replace(path)
+    out["pages"] += len(walked.get("pages") or [])
+    out["operations"] += len(operations)
+    out["files"].append(_host_path(path))
 
 
 def _inferred_access(
@@ -1522,6 +1577,47 @@ def write_findings_reports(
     return {"written": written, "errors": errors} if errors else {"written": written}
 
 
+def polish_findings_reports(
+    control: Path, engagement: str, make_model: Callable[[], Any], *, agent_cost: str = ""
+) -> dict[str, Any]:
+    """Add the model-written narrative (``--polish-report``) and render the reports again.
+
+    Reads the ``report.json`` this run wrote and the technologies recon found,
+    and rewrites ``report.json``, ``report.md`` and ``report.html`` with the
+    narrative. When no narrative can be made (no model, a failed call, a
+    refused reply) they stay as written. Returns ``{"written": [...]}`` or
+    ``{"error": ...}``.
+    """
+    from buggy.findings import narrative  # noqa: PLC0415
+    from buggy.findings.report import to_html, to_json, to_markdown  # noqa: PLC0415
+
+    directory = control / engagement
+    try:
+        built = json.loads((directory / "report.json").read_text(encoding="utf-8"))
+        seen = directory / TECHNOLOGIES_FILE
+        found = json.loads(seen.read_text(encoding="utf-8")) if seen.exists() else {}
+    except (OSError, ValueError) as exc:
+        return {"error": f"report.json or {TECHNOLOGIES_FILE}: {exc}"}
+    technologies = [str(name) for name in _mapping(found).get("technologies") or []]
+    try:
+        polished = narrative.polish(built, technologies, make_model())
+    except narrative.NarrativeError as exc:
+        return {"error": f"the model's narrative was refused ({exc})"}
+    except Exception as exc:  # noqa: BLE001 - a failed model call leaves the verified reports as they are
+        return {"error": f"the model call failed ({type(exc).__name__}: {str(exc)[:200]})"}
+    rendered = (
+        ("report.json", to_json(polished)),
+        ("report.md", with_agent_cost(to_markdown(polished), agent_cost)),
+        ("report.html", to_html(polished)),
+    )
+    try:
+        for filename, text in rendered:
+            (directory / filename).write_text(text, encoding="utf-8")
+    except OSError as exc:
+        return {"error": str(exc)}
+    return {"written": [filename for filename, _text in rendered]}
+
+
 WORD_REPORT = "report.docx"
 MAX_PROOF_VIDEOS = 40
 
@@ -1532,18 +1628,6 @@ def _browser(tool: str, engagement: str, **arguments: Any) -> dict[str, Any]:
     if not server_configured("browser"):
         return {"ok": False, "error": "NO_BROWSER", "detail": "no browser server here"}
     return call_mcp_sync("browser", tool, {"engagement": engagement, **arguments})
-
-
-def _grade_decision(finding: dict[str, Any]) -> str:
-    grade = finding.get("grade")
-    return str(grade.get("decision") or "") if isinstance(grade, dict) else ""
-
-
-def _grade_reason(finding: dict[str, Any]) -> str:
-    grade = finding.get("grade")
-    reasons = grade.get("reasons") if isinstance(grade, dict) else None
-    first = str(reasons[0]) if isinstance(reasons, list) and reasons else "not graded yet"
-    return first[:200]
 
 
 def write_proof_and_word(
@@ -1579,26 +1663,14 @@ def write_proof_and_word(
         report["agent_cost"] = str(cost["line"])
     images: dict[str, bytes] = {}
     videos: dict[str, str] = {}
-    # Evidence is for valid bugs only: re-proven AND graded as reportable. A
-    # proven finding the grader held (a duplicate, outside the program's rules,
-    # no real impact) stays in the report as "not reportable" with the reason,
-    # and gets no video and no log bundle.
-    proven = [f for f in report.get("findings") or [] if isinstance(f, dict) and f.get("id")]
-    findings = [f for f in proven if _grade_decision(f) == "submit"]
-    held = [f for f in proven if _grade_decision(f) != "submit"]
-    report["findings"] = findings
-    report["unverified"] = [
-        *(
-            {
-                **f,
-                "status": "proven, not reportable",
-                "verifier_reasons": ["Proven, not reportable: " + _grade_reason(f)],
-            }
-            for f in held
-        ),
-        *(u for u in report.get("unverified") or [] if isinstance(u, dict)),
-    ]
-    out["valid"], out["held"] = len(findings), len(held)
+    # build() already partitioned the report: report["findings"] holds only the
+    # reportable findings, and a proven-but-held finding is listed with the
+    # unverified items. Evidence is for the reportable findings; a held one gets
+    # no video and no log bundle.
+    findings = [f for f in report.get("findings") or [] if isinstance(f, dict) and f.get("id")]
+    summary = report.get("summary")
+    out["valid"] = len(findings)
+    out["held"] = int(summary.get("held_proven") or 0) if isinstance(summary, dict) else 0
     for finding in findings[:MAX_PROOF_VIDEOS]:
         finding_id = str(finding["id"])
         folder = f"audit/{engagement}/evidence/{finding_id}"
@@ -1701,6 +1773,9 @@ def kickoff_text(
     blocked = scope["enforcement_extra"]["sandbox_egress"] == "blocked"
     parts = [
         f"Begin authorized engagement '{slug}'. Targets: {', '.join(scope['targets'])}.",
+        "Work each lead in a loop, most serious first: orient on the recon the pipeline already "
+        "gathered, test the lead's bug class, prove it with a baseline control, then verify and "
+        "grade it before moving on.",
         "The scope is already enforced (plan/roe.json mirrors it); do not interview the operator "
         "for scope. Call scope_show first.",
         (
@@ -1755,6 +1830,60 @@ def kickoff_text(
     return " ".join(parts)
 
 
+def orchestrator_kickoff_text(
+    slug: str,
+    scope: dict[str, Any],
+    *,
+    recon_done: bool,
+    instruction: str,
+    probes: dict[str, Any] | None = None,
+) -> str:
+    """Kickoff for the built-in LangGraph orchestrator (``assistant="buggy"``).
+
+    The orchestrator plans and reads: it has the OPPLAN tools, ``task()``
+    delegation and the reader stack (``scope_show``, ``recon_summary``,
+    ``findings_list`` ...). It has no capture or browser tools, so unlike the
+    single-agent bridge brief (``kickoff_text``) it never names ``http_send``,
+    ``probe_run`` or ``finding_submit`` — those belong to the specialists it
+    dispatches with ``task()``.
+    """
+    parts = [
+        f"Begin authorized engagement '{slug}'. Targets: {', '.join(scope['targets'])}.",
+        "This is an unattended, pre-authorized run. The scope is already enforced "
+        "(plan/roe.json mirrors it); call scope_show to read it and do not interview the "
+        "operator for scope or pause for OPPLAN approval.",
+        (
+            "Recon is already done by the deterministic pipeline: read it with recon_summary, "
+            "recon_query and recon_coverage. Do not re-enumerate."
+            if recon_done
+            else "The recon pipeline may still be running: read what exists with recon_summary "
+            'and recon_coverage, then dispatch task("recon", ...) to finish enumeration.'
+        ),
+        "Read the leads and findings so far with findings_list, leads_ruled_out and "
+        "findings_chains; memory_search returns lessons from earlier engagements on the same "
+        "technology. You plan and read — you have no capture or browser tools of your own.",
+        "Build the OPPLAN with add_objective (one objective per specialist context window, "
+        "kill-chain order via blocked_by), then run the execution loop: delegate every test to "
+        'a specialist with task("recon" | "exploit" | "analyst", ...), handing over the '
+        "workspace path, the scope summary, the objective's acceptance criteria and prior "
+        "findings. The specialists send the requests, run the probes and submit the findings; "
+        "you track objectives and synthesize the report.",
+        "Priorities: access control and IDOR, authentication and session, SSRF, business logic, "
+        "API flaws, GraphQL. No denial of service, no social engineering, no data beyond what "
+        "proves the issue — carry these into every task() dispatch.",
+    ]
+    if probes and probes.get("ran"):
+        parts.append(
+            f"A read-only probe sweep already ran ({probes['ran']} runs; "
+            f"{probes.get('verified', 0)} findings re-proven, see findings_list). Do not "
+            "re-dispatch those classes on GET query parameters; focus specialists on request "
+            "bodies, authenticated endpoints and state-changing checks the sweep cannot reach."
+        )
+    if instruction.strip():
+        parts.append(f"Operator instruction: {instruction.strip()}")
+    return " ".join(parts)
+
+
 # ── result ───────────────────────────────────────────────────────────
 
 
@@ -1793,24 +1922,36 @@ def status_sections(slug: str, control: Path) -> dict[str, Any]:
 def count_findings(section: Any) -> dict[str, Any]:
     """Finding counts from the ``findings`` section of a status snapshot.
 
-    An unavailable section counts as zero and says ``"available": false``. An
-    exploit-verified finding whose severity is not one of the five is counted
-    under ``unknown`` rather than dropped.
+    ``exploit_verified`` counts every re-proved finding by severity;
+    ``reportable`` counts only those the grader cleared to submit (or left
+    ungraded when grading was off), and ``held_proven`` counts the rest, the
+    proven findings the grader held or discarded. The ``--fail-on`` gate reads
+    ``reportable``. An unavailable section counts as zero and says
+    ``"available": false``. An exploit-verified finding whose severity is not one
+    of the five is counted under ``unknown`` rather than dropped.
     """
     section = section if isinstance(section, dict) else {}
     counts: dict[str, Any] = {
         "available": bool(section.get("available")),
         "exploit_verified": dict.fromkeys(SEVERITIES, 0),
+        "reportable": dict.fromkeys(SEVERITIES, 0),
+        "held_proven": 0,
         "inconclusive": 0,
         "candidates": 0,
     }
     if not counts["available"]:
         return counts
-    verified = counts["exploit_verified"]
+    verified, reportable = counts["exploit_verified"], counts["reportable"]
     for item in section.get("exploit_verified") or []:
-        severity = str(item.get("severity") or "").lower() if isinstance(item, dict) else ""
+        if not isinstance(item, dict):
+            continue
+        severity = str(item.get("severity") or "").lower()
         key = severity if severity in SEVERITIES else "unknown"
         verified[key] = verified.get(key, 0) + 1
+        if str(item.get("grade") or "") in REPORTABLE_GRADES:
+            reportable[key] = reportable.get(key, 0) + 1
+        else:
+            counts["held_proven"] += 1
     by_status = section.get("by_status")
     by_status = by_status if isinstance(by_status, dict) else {}
     counts["inconclusive"] = int(by_status.get("inconclusive") or 0)
@@ -1881,6 +2022,7 @@ def _signed_in_result(signed_in: Any) -> dict[str, Any]:
         "probes": _probes_result(signed_in.get("probes")),
         "state": _probes_result(signed_in.get("state")),
         "inferred": {k: v for k, v in inferred.items() if k != "findings"},
+        "browser": {k: v for k, v in (signed_in.get("browser") or {}).items() if k != "rerun"},
     }
 
 
@@ -1930,15 +2072,18 @@ def build_result(
 def gate_count(result: dict[str, Any], fail_on: str | None, include_issues: bool) -> int:
     """How many things are at or above ``fail_on``; 0 without a threshold.
 
-    Exploit-verified findings always count, known issues only with
-    ``include_issues``. A verified finding of unknown severity meets every
-    threshold: a gate does not pass on a finding it cannot rank.
+    Reportable findings always count, known issues only with ``include_issues``.
+    A proven finding the grader held or discarded does not count. A reportable
+    finding of unknown severity meets every threshold: a gate does not pass on a
+    finding it cannot rank.
     """
     if not fail_on:
         return 0
     at_or_above = SEVERITIES[: SEVERITIES.index(fail_on) + 1]
-    verified = result["findings"]["exploit_verified"]
-    count = sum(verified.get(severity, 0) for severity in at_or_above) + verified.get("unknown", 0)
+    reportable = result["findings"]["reportable"]
+    count = sum(reportable.get(severity, 0) for severity in at_or_above) + reportable.get(
+        "unknown", 0
+    )
     if include_issues:
         count += sum(result["issues"].get(severity, 0) for severity in at_or_above)
     return count
@@ -2189,6 +2334,7 @@ def _signed_in_stage(
         budget=getattr(args, "probe_budget", None),
         state_budget=getattr(args, "state_probe_budget", None),
         defer=defer,
+        control=_paths.control_root(getattr(args, "control_root", None)),
     )
     if not result["ran"]:
         print(f"  signed-in        not run: {result['reason']}", file=sys.stderr)
@@ -2210,6 +2356,15 @@ def _signed_in_stage(
                 f"ids the account received, {answered} answered, {owned} of its own objects",
                 file=sys.stderr,
             )
+        browser = result["browser"]
+        if browser["files"]:
+            print(
+                f"    in the browser    {browser['pages']} pages opened, {browser['operations']} "
+                f"JSON API calls kept for recon ({', '.join(browser['files'])})",
+                file=sys.stderr,
+            )
+        elif browser["reason"]:
+            print(f"    in the browser    not run: {browser['reason']}", file=sys.stderr)
         for account in result["accounts"]:
             if "error" in account:
                 print(f"    {account['name']}: not usable ({account['error']})", file=sys.stderr)
@@ -2708,7 +2863,7 @@ def run_stages(  # noqa: PLR0912, PLR0915
             langgraph_url=args.langgraph_url,
             assistant=args.assistant or os.getenv("BUGGY_LANGGRAPH_ASSISTANT", "buggy"),
             engagement_name=slug,
-            kickoff=kickoff_text(
+            kickoff=orchestrator_kickoff_text(
                 slug, scope, recon_done=recon_done, instruction=args.instruction, probes=probes
             ),
             timeout_seconds=args.timeout,
@@ -2758,9 +2913,12 @@ def agent_cost(audit: Path, slug: str) -> dict[str, Any] | None:
 def finalize_outcome(control: Path, slug: str, args: argparse.Namespace) -> dict[str, Any]:
     """The outcome of a run whose agent stage happened outside this command.
 
-    Recon, the probe sweep and the access-control check are taken from the
-    result this engagement already has; nothing is run again. The findings
-    are read fresh by the caller, so what the outside agent proved is counted.
+    Recon, the probe sweep, the access-control check, the signed-in crawl, the
+    declared accounts, the state-change sweep and the coverage are taken from the
+    result this engagement already has; nothing is run again. Keeping the
+    signed-in crawl and the accounts is what stops ``not_tested`` claiming nothing
+    behind the login was tested. The findings are read fresh by the caller, so
+    what the outside agent proved is counted.
     """
     try:
         prior = json.loads((control / slug / RESULT_FILE).read_text(encoding="utf-8"))
@@ -2774,9 +2932,15 @@ def finalize_outcome(control: Path, slug: str, args: argparse.Namespace) -> dict
 
     recon, access = section("recon"), section("access")
     probes: dict[str, Any] = section("probes") or {}
+    state: dict[str, Any] = section("state") or {}
+    signed_in, accounts = section("signed_in"), section("accounts")
+    coverage = prior.get("coverage")
     issues: dict[str, Any] = section("issues") or {}
     runner = args.agent_runner if _RUNNER_NAME.match(args.agent_runner or "") else "external"
     kept_probes = probes if probes.get("ran_sweep") else None
+    # build_result re-runs _probes_result on this, which turns any dict into a
+    # ran sweep; pass None so a sweep that did not run stays not-run, as kept_probes does.
+    kept_state = state if state.get("ran_sweep") else None
     agent: dict[str, Any] = {"ran": True, "error": None, "runner": runner}
     disprover = getattr(args, "disprover", "")
     if disprover in DISPROVER_STATES:
@@ -2788,7 +2952,19 @@ def finalize_outcome(control: Path, slug: str, args: argparse.Namespace) -> dict
         "agent_cost": agent_cost(_paths.audit_root(getattr(args, "audit_root", None)), slug),
         "probes": kept_probes,
         "access": access,
-        "not_tested": not_tested(slug, args, kept_probes, access, agents_ran=True),
+        "signed_in": signed_in,
+        "accounts": accounts,
+        "state": kept_state,
+        "coverage": coverage,
+        "not_tested": not_tested(
+            slug,
+            args,
+            kept_probes,
+            access,
+            agents_ran=True,
+            signed_in=signed_in,
+            accounts=accounts,
+        ),
     }
 
 
@@ -2979,6 +3155,20 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             )
         for problem in reports.get("errors", []):
             print(f"  findings report  not written: {problem}", file=sys.stderr)
+        if "report.json" in reports["written"] and args.polish_report:
+            from buggy.findings.narrative import ROLE  # noqa: PLC0415
+            from buggy.llm import LLMFactory  # noqa: PLC0415
+
+            polished = polish_findings_reports(
+                control,
+                slug,
+                lambda: LLMFactory().get_model(ROLE),
+                agent_cost=str(cost.get("line") or ""),
+            )
+            print(
+                f"  narrative        {polished.get('error') or 'added to the reports'}",
+                file=sys.stderr,
+            )
         if "report.json" in reports["written"]:
             proof = write_proof_and_word(
                 control, _paths.audit_root(getattr(args, "audit_root", None)), slug, result

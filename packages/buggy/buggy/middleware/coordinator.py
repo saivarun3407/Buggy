@@ -211,11 +211,12 @@ class CoordinatorMiddleware(AgentMiddleware):
         """Register this agent, converging to a single node for its lifetime.
 
         First call reads ``current_agent_id`` as this agent's ``parent_id``,
-        allocates a collision-free id, records the node on the instance, and
-        rewrites ``current_agent_id`` to its own id so children inherit it.
-        A later call re-emits that same node only if the graph has lost it,
-        and otherwise no-ops — so repeats never duplicate a node, re-point
-        the pointer, or mint a new id.
+        allocates a collision-free id, records the identity in run state
+        (``coordinator_agent_id``), and rewrites ``current_agent_id`` to its own
+        id so children inherit it. A later call re-emits that same node only if
+        the graph has lost it, and otherwise no-ops — so repeats never duplicate
+        a node, re-point the pointer, or mint a new id. Nothing is kept on the
+        instance: one compiled runnable serves every dispatch (#13).
         """
         get = state.get if hasattr(state, "get") else (lambda _k, _d=None: _d)
         graph = get("agent_graph") or {}
@@ -238,8 +239,6 @@ class CoordinatorMiddleware(AgentMiddleware):
             "status": "running",
             "spawned_at": datetime.now(timezone.utc).isoformat(),
         }
-        self._agent_id = agent_id
-        self._node = node
         return {
             "agent_graph": {agent_id: dict(node)},
             "current_agent_id": agent_id,

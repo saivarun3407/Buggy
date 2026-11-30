@@ -20,7 +20,8 @@ Before any probe:
 
 1. Read the objective (`get_objective` indirectly via the orchestrator's `task()` handoff).
 2. Note the target, scope (RoE), challenge tags (e.g. `race_condition`, `smuggling_desync`, `insecure_deserialization`), and prior findings.
-3. Decide which sub-skills apply. Available sub-skills:
+3. Read what the recon pipeline already gathered: `recon_summary`, then `recon_coverage` for what it did not reach. The phases below fill those gaps; they do not repeat the pipeline.
+4. Decide which sub-skills apply. Available sub-skills:
    - `load_skill("/skills/standard/recon/passive-recon/SKILL.md")`
    - `load_skill("/skills/standard/recon/osint/SKILL.md")`
    - `load_skill("/skills/standard/recon/cloud-recon/SKILL.md")`
@@ -48,6 +49,8 @@ General sequence: passive → OSINT → cloud → active → web.
 | 3 | `cloud-recon` | S3/Blob/GCS buckets, cloud services, CDN origins | Low |
 | 4 | `active-recon` | Port scanning, service detection, banner grabbing | Medium-High |
 | 5 | `web-recon` | Discovery → fingerprint → API → CMS → WAF → auth → cookie audit | Medium-High |
+
+Steps 4 and 5 send traffic from the sandbox, so they run only when `scope_show` reports `sandbox_network` as scoped. On a blocked sandbox, take them from `recon_query` (record types `port`, `http_service`, `technology`, `endpoint`, `api_operation`, `auth_surface`, `header`), and ask the pipeline to fill a coverage gap with `recon_request_rerun`.
 
 Web-recon order within the hub:
 

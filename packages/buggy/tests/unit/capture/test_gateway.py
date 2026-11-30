@@ -7,6 +7,7 @@ import io
 import json
 import sqlite3
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -374,6 +375,65 @@ class TestApprovalGate:
         with pytest.raises(GatewayRefusal):
             gateway.send("acme", "DELETE", self.URL)
         assert site.seen == []
+
+
+class TestCapabilityRules:
+    """A standing rule the operator wrote covers a class of single requests as one identity."""
+
+    API = "https://app.acme.test/api/"
+
+    def _rule(self, roots: Roots, capability: str, identity: str = "") -> str:
+        decisions = roots.control / "acme" / "approvals" / "decisions.jsonl"
+        return approvals_cli.record_capability(decisions, capability, identity=identity)["rule_id"]
+
+    def test_a_method_rule_sends_matching_requests_under_the_rule(self, env) -> None:
+        gateway, site, roots = env
+        _set_roe(roots, _roe())
+        site.routes[("POST", self.API + "cart")] = (200, {"ok": True})
+        rule = self._rule(roots, f"POST {self.API}")
+        capture = gateway.send("acme", "POST", self.API + "cart", body='{"qty": 1}')
+        assert capture.status == 200 and capture.approval_id == rule
+        assert not (roots.audit / "acme" / "approvals" / "requests.jsonl").exists()
+
+    @pytest.mark.parametrize(
+        ("method", "url"),
+        [
+            ("PUT", "https://app.acme.test/api/cart"),
+            ("POST", "https://app.acme.test/admin/users"),
+            ("POST", "https://app.acme.test/api-internal/cart"),
+            ("POST", "http://app.acme.test/api/cart"),
+        ],
+    )
+    def test_a_method_rule_covers_only_its_method_and_url_prefix(
+        self, env, method: str, url: str
+    ) -> None:
+        gateway, site, roots = env
+        _set_roe(roots, _roe())
+        self._rule(roots, "POST https://app.acme.test/api")
+        with pytest.raises(GatewayRefusal) as held:
+            gateway.send("acme", method, url, body="{}")
+        assert held.value.code == "APPROVAL_REQUIRED" and site.seen == []
+
+    def test_a_rule_for_one_identity_does_not_cover_a_request_as_no_one(self, env) -> None:
+        gateway, site, roots = env
+        _set_roe(roots, _roe())
+        self._rule(roots, "POST", identity="alice")
+        with pytest.raises(GatewayRefusal) as held:
+            gateway.send("acme", "POST", self.API + "cart", body="{}")
+        assert held.value.code == "APPROVAL_REQUIRED" and site.seen == []
+
+    def test_a_malformed_rule_line_grants_nothing(self, env) -> None:
+        gateway, site, roots = env
+        _set_roe(roots, _roe())
+        decisions = roots.control / "acme" / "approvals" / "decisions.jsonl"
+        decisions.parent.mkdir(parents=True, exist_ok=True)
+        decisions.write_text(
+            json.dumps({"kind": "capability_rule", "rule_id": "cap-x", "capability": "POST a b"})
+            + "\n"
+        )
+        with pytest.raises(GatewayRefusal) as held:
+            gateway.send("acme", "POST", self.API + "cart", body="{}")
+        assert held.value.code == "APPROVAL_REQUIRED" and site.seen == []
 
 
 class TestProbes:
@@ -1089,3 +1149,30 @@ class TestIdentityColumnMigration:
         assert _must(store.get("acme", "cap-old")).identity == ""
         store.close()
         assert "identity" not in self._columns(path)
+
+
+class TestCaptureStoreThreads:
+    def test_a_capture_added_while_other_threads_add_reads_back(self, tmp_path: Path) -> None:
+        store = CaptureStore(tmp_path / "captures.sqlite3")
+
+        def add_many(thread: int) -> list[str]:
+            return [
+                store.add(
+                    engagement="acme",
+                    method="POST",
+                    url=f"https://app.acme.test/{thread}/{n}",
+                    host="app.acme.test",
+                    request_headers={},
+                    request_body=b"x",
+                    status=200,
+                    response_headers={},
+                    response_body=b"ok",
+                    elapsed_ms=1.0,
+                ).id
+                for n in range(50)
+            ]
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            added = [capture_id for ids in pool.map(add_many, range(8)) for capture_id in ids]
+        assert len(set(added)) == 8 * 50
+        store.close()

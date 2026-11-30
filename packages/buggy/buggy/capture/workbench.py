@@ -30,7 +30,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from buggy.capture import accounts, authz_matrix, crawl, journey, recipes
+from buggy.capture import accounts, authz_matrix, browser_recipe, crawl, journey, recipes
 from buggy.capture import export as evidence
 from buggy.capture.canary import Canary
 from buggy.capture.gateway import CaptureGateway, GatewayRefusal
@@ -42,9 +42,9 @@ from buggy.coordination import Board
 from buggy.coordination.board import BoardError
 from buggy.findings import candidates, chains, report, skill_map, verifier
 from buggy.findings.model import Finding, Status
-from buggy.findings.ruled_out import review_days_from_env
+from buggy.findings.ruled_out import DAY, MAX_REVIEW_DAYS, brief, review_days_from_env
 from buggy.findings.service import FindingService, read_overrides
-from buggy.findings.store import FindingStore
+from buggy.findings.store import STATE_CLOSED, STATE_OPEN, STATE_REOPENED, FindingStore
 from buggy.memory import DB_FILENAME as LESSONS_DB
 from buggy.memory import LessonStore, scope_hosts_from_document
 from buggy.program.record import load_program
@@ -60,7 +60,10 @@ MAX_MATRIX_REQUESTS = 300
 REPORT_FORMATS = ("markdown", "html", "json")
 #: Bundle files an agent may read back. The ledger excerpt is audit-root data
 #: and is written for the operator only.
-AGENT_BUNDLE_FILES = ("reproduce.sh", "captures.json", "MANIFEST.json")
+AGENT_BUNDLE_FILES = ("reproduce.sh", "poc.py", "captures.json", "MANIFEST.json")
+#: Extend / close / reopen are the operator's review calls, recorded as theirs
+#: whichever client (``buggy-cli findings``) reaches this server.
+LEDGER_ACTOR = "operator"
 
 WORKBENCH_TOOL_NAMES = (
     "finding_submit",
@@ -73,6 +76,9 @@ WORKBENCH_TOOL_NAMES = (
     "leads_ruled_out",
     "findings_chains",
     "findings_due",
+    "ledger_extend",
+    "ledger_close",
+    "ledger_reopen",
     "report_build",
     "evidence_export",
     "identities_list",
@@ -81,6 +87,7 @@ WORKBENCH_TOOL_NAMES = (
     "owners_infer",
     "surface_crawl",
     "user_walk",
+    "browser_walk",
     "memory_search",
     "memory_save",
     "fact_add",
@@ -95,6 +102,8 @@ WORKBENCH_TOOL_NAMES = (
     "recipe_save",
     "recipe_list",
     "recipe_get",
+    "browser_recipe_check",
+    "browser_recipe_run",
 )
 
 
@@ -383,6 +392,10 @@ class Workbench:
             if recorded is None:
                 return None
             probe, url, params = recorded
+            if probe.startswith(browser_recipe.PREFIX):
+                return verifier.verify_by_probe(
+                    finding, probe, url, lambda: self._rerun_browser_recipe(engagement, params)
+                )
             if probe.startswith(candidates.SOURCE_RECIPE_PREFIX):
                 return self._prove_by_recipe(engagement, finding, probe, url, params)
             if probe not in REGISTRY:
@@ -391,7 +404,9 @@ class Workbench:
                 finding,
                 probe,
                 url,
-                lambda: run_probe(self.gateway, engagement, probe, params, canary=self.canary),
+                lambda: run_probe(
+                    self.gateway, engagement, probe, params, canary=self.canary, replay=True
+                ),
             )
 
         return prove
@@ -403,8 +418,8 @@ class Workbench:
 
         The same rule as a probe: the recorded run must be about the finding's
         endpoint, and anything but a fresh ``vulnerable: true`` (controls
-        included) leaves it inconclusive. A state-changing recipe needs its own
-        approval for the re-run; the reason then names the request id.
+        included) leaves it inconclusive. The run's approval covers one re-run;
+        after that a re-run needs its own approval, and the reason names its id.
         """
 
         def rerun() -> dict[str, Any]:
@@ -412,9 +427,17 @@ class Workbench:
                 recipe = recipes.validate(params.get("recipe"))
             except recipes.RecipeError as exc:
                 return {"vulnerable": None, "summary": f"the stored recipe is invalid ({exc})"}
-            return recipes.execute(self.gateway, engagement, recipe)
+            return recipes.execute(self.gateway, engagement, recipe, replay=True)
 
         return verifier.verify_by_probe(finding, label, url, rerun)
+
+    def _rerun_browser_recipe(self, engagement: str, params: dict[str, Any]) -> dict[str, Any]:
+        """The exact browser recipe a finding came from, run again, controls included."""
+        try:
+            recipe = browser_recipe.validate(params.get("recipe"))
+        except recipes.RecipeError as exc:
+            return {"vulnerable": None, "summary": f"the stored browser recipe is invalid ({exc})"}
+        return browser_recipe.execute(self.gateway, engagement, recipe)
 
     # ── recipes: checks the agent builds itself ──────────────────────
 
@@ -483,6 +506,38 @@ class Workbench:
             self.recipes.save(engagement, recipe, author)
             self.recipes.record_outcome(engagement, recipe, str(result.get("outcome") or ""))
         return {**result, "finding_id": ids[0], "queue": {"queued": True}}
+
+    def browser_recipe_check(self, engagement: str, recipe_json: str) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            self._engagement(engagement)
+            return browser_recipe.check(recipe_json)
+
+        return self._guard(run)
+
+    def browser_recipe_run(self, engagement: str, recipe_json: str) -> dict[str, Any]:
+        """Run a browser recipe; a positive is queued and ProbeRuns remembers the recipe."""
+
+        def run() -> dict[str, Any]:
+            name = self._engagement(engagement)
+            try:
+                recipe = browser_recipe.parse(recipe_json)
+            except recipes.RecipeError as exc:
+                return {"ok": False, "errors": [exc.to_dict()]}
+            result = browser_recipe.execute(self.gateway, name, recipe)
+            # A run is the page load a finding starts from: its method and URL.
+            loads = [{"id": r["id"], "method": "GET", "url": r["url"]} for r in recipe.runs]
+            candidate = candidates.from_recipe(result, name, {**recipe.data, "steps": loads})
+            if candidate is None:
+                return result
+            ids = candidates.enqueue(self.findings, [candidate], recipe.probe).get("ids") or []
+            if not ids:
+                return {**result, "queue": {"queued": False}}
+            self.probe_runs.record(
+                name, ids[0], recipe.probe, recipe.endpoint, {"recipe": recipe.data}
+            )
+            return {**result, "finding_id": ids[0], "queue": {"queued": True}}
+
+        return self._guard(run)
 
     def recipe_save(self, engagement: str, recipe_json: str, actor: str) -> dict[str, Any]:
         def run() -> dict[str, Any]:
@@ -563,13 +618,19 @@ class Workbench:
         return self._guard(run)
 
     def finding_verify(self, engagement: str, finding_id: str) -> dict[str, Any]:
-        """Re-prove a finding. State-changing replays are never forced from here."""
+        """Re-prove a finding.
+
+        A state-changing replay is sent when the gateway's approval hold lets it
+        through: the engagement waives approval (lab mode), or the operator
+        allowed this exact request. Otherwise the gateway files an approval
+        request and the finding stays inconclusive, naming its request id.
+        """
 
         def run() -> dict[str, Any]:
             name = self._engagement(engagement)
             before = self.findings.store.get(name, finding_id)
             outcome = self.findings.verify(
-                name, finding_id, allow_state_change=False, prover=self._prover(name)
+                name, finding_id, allow_state_change=True, prover=self._prover(name)
             )
             finding = outcome.get("finding") or {}
             newly = finding.get("status") == Status.EXPLOIT_VERIFIED.value and (
@@ -663,6 +724,64 @@ class Workbench:
 
         return self._guard(run)
 
+    def ledger_extend(
+        self, engagement: str, entry_id: str, days: float = 0.0, note: str = ""
+    ) -> dict[str, Any]:
+        """Give one ruled-out / held entry a new review date (the operator's extend)."""
+
+        def run() -> dict[str, Any]:
+            span = float(days) if days and days > 0 else self.findings.ledger.review_days
+            if span > MAX_REVIEW_DAYS:
+                raise _refuse("BAD_ARGUMENT", f"days must be between 0 and {MAX_REVIEW_DAYS:g}")
+            return self._ledger_change(
+                engagement,
+                entry_id,
+                state=STATE_OPEN,
+                review_at=self.findings.ledger.now() + span * DAY,
+                note=note or f"extended by {span:g} days",
+            )
+
+        return self._guard(run)
+
+    def ledger_close(self, engagement: str, entry_id: str, note: str = "") -> dict[str, Any]:
+        """Keep one entry's decision for good: no more review (the operator's close)."""
+
+        def run() -> dict[str, Any]:
+            if not note.strip():
+                raise _refuse("BAD_ARGUMENT", "close needs a note saying why the decision stands")
+            return self._ledger_change(
+                engagement, entry_id, state=STATE_CLOSED, review_at=None, note=note
+            )
+
+        return self._guard(run)
+
+    def ledger_reopen(self, engagement: str, entry_id: str, note: str = "") -> dict[str, Any]:
+        """Lift one entry: its lead goes back to the queue now (the operator's reopen)."""
+
+        def run() -> dict[str, Any]:
+            return self._ledger_change(
+                engagement,
+                entry_id,
+                state=STATE_REOPENED,
+                review_at=None,
+                note=note or "reopened by the operator",
+            )
+
+        return self._guard(run)
+
+    def _ledger_change(
+        self, engagement: str, entry_id: str, *, state: str, review_at: float | None, note: str
+    ) -> dict[str, Any]:
+        name = self._engagement(engagement)
+        store = self.findings.store
+        if store.ledger_get(name, entry_id) is None:
+            raise _refuse("UNKNOWN_LEDGER_ENTRY", f"no ledger entry {entry_id!r} in {name!r}")
+        updated = store.ledger_set_state(
+            name, entry_id, actor=LEDGER_ACTOR, state=state, review_at=review_at, note=note
+        )
+        now = self.findings.ledger.now()
+        return {"ok": True, "entry": brief(updated, now), "state": updated.get("state")}
+
     def candidates_add(self, engagement: str, items_json: str, actor: str) -> dict[str, Any]:
         """Queue leads produced by deterministic code: scanner hits and ranked surface.
 
@@ -746,11 +865,17 @@ class Workbench:
                     ids = [a.get("capture_id") for a in finding.get("assertions") or []]
                     ids += list((finding.get("verification") or {}).get("replay_capture_ids") or [])
                     ids = [c for c in dict.fromkeys(ids) if c]
+            recipe = None
+            if finding_id:
+                run = self.probe_runs.get(name, finding_id)
+                if run is not None and isinstance(run[2].get("recipe"), dict):
+                    recipe = run[2]["recipe"]
             files = evidence.bundle(
                 self.gateway.store,
                 name,
                 ids,
                 finding=finding,
+                recipe=recipe,
                 ledger_path=self.roots.audit / name / "captures.jsonl",
                 redact=True,
             )
@@ -928,6 +1053,24 @@ class Workbench:
                     identity=identity,
                     max_requests=max(1, min(int(max_requests), crawl.MAX_REQUESTS)),
                 ),
+            }
+
+        return self._guard(run)
+
+    def browser_walk(self, engagement: str, pages_json: str, identity: str) -> dict[str, Any]:
+        """Load pages in the scoped browser as one test account (:func:`journey.browser_walk`).
+
+        For the hunt command: returns the JSON API calls the pages made, by name.
+        """
+
+        def run() -> dict[str, Any]:
+            name = self._engagement(engagement)
+            pages = [str(page) for page in _json(pages_json, "pages_json", list, [])]
+            if not pages:
+                raise _refuse("BAD_ARGUMENT", "pages_json must list at least one URL")
+            return {
+                "ok": True,
+                **journey.browser_walk(self.gateway, name, pages, identity=identity),
             }
 
         return self._guard(run)
@@ -1201,6 +1344,25 @@ def register_workbench(mcp: Any, bench: Workbench) -> None:
         return bench.findings_due(engagement)
 
     @mcp.tool()
+    def ledger_extend(
+        engagement: str, entry_id: str, days: float = 0.0, note: str = ""
+    ) -> dict[str, Any]:
+        """Give a ruled-out or held ledger entry a new review date (operator review). days
+        defaults to the engagement's review window; entry_id is a ledger id like L-12."""
+        return bench.ledger_extend(engagement, entry_id, days, note)
+
+    @mcp.tool()
+    def ledger_close(engagement: str, entry_id: str, note: str = "") -> dict[str, Any]:
+        """Keep a ledger entry's decision for good, with no further review (operator review).
+        note is required and says why the decision stands."""
+        return bench.ledger_close(engagement, entry_id, note)
+
+    @mcp.tool()
+    def ledger_reopen(engagement: str, entry_id: str, note: str = "") -> dict[str, Any]:
+        """Lift a ledger entry so its lead returns to the queue now (operator review)."""
+        return bench.ledger_reopen(engagement, entry_id, note)
+
+    @mcp.tool()
     def report_build(
         engagement: str, fmt: str = "markdown", recon_summary_json: str = "", complete: bool = False
     ) -> dict[str, Any]:
@@ -1288,6 +1450,13 @@ def register_workbench(mcp: Any, bench: Workbench) -> None:
         return bench.user_walk(engagement, seeds_json, identity, templates_json, max_requests)
 
     @mcp.tool()
+    def browser_walk(engagement: str, pages_json: str, identity: str) -> dict[str, Any]:
+        """Load up to six pages in the scoped browser signed in as a test account and return
+        the JSON API calls their scripts made: method, URL template, query and body property
+        names, status and capture ids, never a value. For the hunt command, not for agents."""
+        return bench.browser_walk(engagement, pages_json, identity)
+
+    @mcp.tool()
     def memory_search(
         engagement: str,
         query: str = "",
@@ -1364,6 +1533,18 @@ def register_workbench(mcp: Any, bench: Workbench) -> None:
         state-changing step is approved as one run. vulnerable true is queued as a candidate
         (finding_id); finding_verify re-runs the recipe as its proof."""
         return bench.recipe_run(engagement, recipe_json, actor)
+
+    @mcp.tool()
+    def browser_recipe_check(engagement: str, recipe_json: str) -> dict[str, Any]:
+        """Validate a browser recipe (a client-side check described as JSON) without loading
+        anything. Returns {ok, runs} or {ok: false, errors: [{path, message}]}."""
+        return bench.browser_recipe_check(engagement, recipe_json)
+
+    @mcp.tool()
+    def browser_recipe_run(engagement: str, recipe_json: str) -> dict[str, Any]:
+        """Run a browser recipe in the scoped browser. vulnerable true is queued as a candidate
+        (finding_id); finding_verify loads the pages again as its proof."""
+        return bench.browser_recipe_run(engagement, recipe_json)
 
     @mcp.tool()
     def recipe_save(engagement: str, recipe_json: str, actor: str) -> dict[str, Any]:

@@ -188,12 +188,14 @@ def _candidate(
     assertions: list[dict[str, Any]] | None = None,
     invariant: str = "",
     entry_point: str = "",
+    chains_findings: list[str] | None = None,
 ) -> dict[str, Any]:
     """A candidate in the contract's shape. The service validates it on submission."""
     endpoint = normalize_endpoint(endpoint)
     return {
         "invariant": invariant,
         "entry_point": entry_point,
+        "chains_findings": chains_findings or [],
         "id": finding_id(engagement, vuln_class, endpoint, parameter),
         "engagement": engagement,
         "title": title[:MAX_TITLE],
@@ -548,6 +550,7 @@ def from_recipe(result: dict, engagement: str, recipe: dict) -> dict | None:
         remediation=_text(recipe.get("remediation")),
         invariant=_text(recipe.get("invariant")) or invariant_for("", vuln_class),
         entry_point=entry_point[:MAX_SHORT] if _text(first.get("url")) else "",
+        chains_findings=[_text(x) for x in _as_list(recipe.get("chains_findings")) if _text(x)],
     )
 
 

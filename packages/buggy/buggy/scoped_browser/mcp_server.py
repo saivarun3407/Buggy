@@ -23,6 +23,7 @@ TOOL_NAMES = (
     "browser_cookies",
     "browser_requests",
     "browser_close",
+    "browser_check",
     "proof_record",
 )
 
@@ -60,9 +61,15 @@ async def _record(coro: Any) -> dict[str, Any]:
 
 def register_tools(mcp: Any, browser: ScopedBrowser) -> None:
     @mcp.tool()
-    async def browser_open(engagement: str, url: str) -> dict[str, Any]:
-        """Open an in-scope URL. Returns the final URL, status, title and any blocked requests."""
-        return await _guard(browser.open(engagement, url))
+    async def browser_open(
+        engagement: str, url: str, identity: str = "", session_json: str = ""
+    ) -> dict[str, Any]:
+        """Open an in-scope URL. Returns the final URL, status, title and any blocked requests.
+        identity and session_json come from the capture server: it opens the page signed in
+        as a test account, in a fresh session when another account was signed in."""
+        return await _guard(
+            browser.open(engagement, url, identity=identity, session_json=session_json)
+        )
 
     @mcp.tool()
     async def browser_click(engagement: str, selector: str) -> dict[str, Any]:
@@ -109,6 +116,13 @@ def register_tools(mcp: Any, browser: ScopedBrowser) -> None:
         """Close the engagement's browser session."""
         await browser.close(engagement)
         return {"closed": True}
+
+    @mcp.tool()
+    async def browser_check(engagement: str, plan_json: str) -> dict[str, Any]:
+        """For the capture server's probes and recipes: load each run of the plan in a
+        fresh context and report what the page did (status, marker calls, dialogs,
+        expression values, and the page, XHR and fetch exchanges to record)."""
+        return await _guard(browser.check(engagement, plan_json))
 
     @mcp.tool()
     async def proof_record(engagement: str, finding_id: str, html: str) -> dict[str, Any]:

@@ -980,3 +980,85 @@ class TestServicePassesItsControlTree:
         )
         service.run_engagement("acme", root=tmp_path / "data")
         assert seen["control_dir"] is None
+
+
+# ── contracts the hunt's browser walk wrote ──────────────────────────────
+
+OBSERVED_CALLS = {
+    "identity": "alice",
+    "operations": [
+        {
+            "method": "GET",
+            "url": "https://www.acme.test/api/Users/{id}",
+            "status": 200,
+            "query": ["fields"],
+            "request_properties": [],
+            "response_properties": ["id", "email", "address.city"],
+            "captures": ["cap-1"],
+        },
+        {
+            "method": "PUT",
+            "url": "https://www.acme.test/api/prefs",
+            "status": 200,
+            "query": [],
+            "request_properties": ["theme"],
+            "response_properties": [],
+            "captures": ["cap-2"],
+        },
+        {"method": "GET", "url": "https://elsewhere.example.net/api/track", "captures": []},
+        {"method": "GET", "url": "/api/relative"},
+    ],
+}
+
+
+def _observe(control: Path, document: dict = OBSERVED_CALLS) -> Path:
+    path = control / "contracts" / contracts.OBSERVED / "browser-alice.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document))
+    return path
+
+
+class TestObservedByTheBrowserWalk:
+    def test_each_in_scope_call_is_an_operation_with_its_names(self, control: Path) -> None:
+        _observe(control)
+        (entry,) = contracts.observed_entries(control)
+        records, drops = _load(control, entry, ["*.acme.test"])
+        operations = _operations(records)
+        assert set(operations) == {
+            "GET https://www.acme.test/api/Users/{id}",
+            "PUT https://www.acme.test/api/prefs",
+        }
+        user = operations["GET https://www.acme.test/api/Users/{id}"]
+        assert user["source"] == "browser" and user["identity"] == "alice"
+        assert _parameters(user) == {("query", "fields")} and user["request_body_types"] == []
+        assert user["response_body_properties"] == ["id", "email", "address.city"]
+        prefs = operations["PUT https://www.acme.test/api/prefs"]
+        assert prefs["request_body_types"] == ["application/json"]
+        assert prefs["request_body_properties"] == ["theme"] and prefs["captures"] == ["cap-2"]
+        reasons = {(drop[3], drop[4]) for drop in drops}
+        assert ("https://elsewhere.example.net/api/track", "NOT_IN_SCOPE") in reasons
+        assert ("/api/relative", contracts.NOT_ABSOLUTE_URL) in reasons
+
+    def test_no_observed_directory_means_no_entry(self, control: Path) -> None:
+        assert contracts.observed_entries(control) == []
+        assert contracts.observed_entries(control / "missing") == []
+
+
+class TestObservedInThePipeline:
+    def test_a_run_stores_the_calls_without_a_scope_entry_and_retires_them_when_gone(
+        self, env
+    ) -> None:
+        path = _observe(env["control"])
+        summary = _pipeline(env, _roe()).run()
+        assert _stats(summary)["loaded"] == 1
+        (user,) = env["store"].query_records(
+            "acme", record_type="api_operation", contains="/api/Users"
+        )
+        assert user.attrs["source"] == "browser" and user.sources == ("contracts",)
+        assert user.attrs["response_body_properties"] == ["id", "email", "address.city"]
+        parameters = _values(env, "parameter")
+        assert "PUT https://www.acme.test/api/prefs body:theme" in parameters
+        assert "GET https://www.acme.test/api/Users/{id} query:fields" in parameters
+        path.unlink()
+        _pipeline(env, _roe()).run()
+        assert _values(env, "api_operation") == {"GET https://www.acme.test/v1/users"}

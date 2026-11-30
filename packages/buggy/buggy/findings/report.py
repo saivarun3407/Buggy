@@ -6,13 +6,15 @@ writes a file, and the same input gives byte-identical output.
 
 What the report may call what:
 
-* ``findings``   - ``exploit_verified`` only: the independent verifier re-sent
-  every cited request and every assertion held on the fresh response. These are
-  the only items counted by severity and the only items any heading calls a
-  vulnerability or a finding.
-* ``unverified`` - ``source_verified`` (a reviewer's note, nothing replayed) and
-  ``inconclusive`` (a replay did not hold, or could not be made), each labelled,
-  with the verifier's reasons.
+* ``findings``   - ``exploit_verified`` the grader cleared to submit (or left
+  ungraded when grading was off): the independent verifier re-sent every cited
+  request and every assertion held on the fresh response. These are the only
+  items counted by severity and the only items any heading calls a vulnerability
+  or a finding.
+* ``unverified`` - a proven finding the grader held or discarded, labelled
+  ``proven, not reportable`` with its grade reason; ``source_verified`` (a
+  reviewer's note, nothing replayed); and ``inconclusive`` (a replay did not
+  hold, or could not be made), each labelled, with the verifier's reasons.
 * ``leads``      - ``candidate``: claims nobody has tried to prove yet.
 * ``discarded``  - a count only.
 
@@ -59,11 +61,29 @@ WINDOW_CHARS = 1500
 #: Body characters a proof step reads from a capture before cutting its window.
 _STEP_BODY_CHARS = 64 * 1024
 
+#: What the reproduction section tells the reader about the self-checking script
+#: ``evidence_export`` writes next to these curl commands.
+_POC_NOTE = (
+    "A standalone poc.py in this finding's evidence bundle re-runs these steps, "
+    "re-extracts the dynamic values and prints [VULNERABLE] or [FIXED] (exit 0 or 1). "
+    "It reads each identity's session from BUGGY_AUTH_<IDENTITY> and needs only Python 3."
+)
+
+#: Status of a finding the verifier re-proved but the grader held or discarded:
+#: it is proven, but not a reportable finding, so it sits with the unverified
+#: items rather than the findings.
+PROVEN_NOT_REPORTABLE = "proven, not reportable"
+#: A graded finding is reportable when the grader cleared it to submit, or when
+#: grading was off and it was never graded (the empty grade).
+_REPORTABLE_GRADES = frozenset({"", "submit"})
+
 LABELS: dict[str, str] = {
     Status.SOURCE_VERIFIED.value: "source-verified: reviewed by a person or source analysis, "
     "not re-proved by a replay",
     Status.INCONCLUSIVE.value: "inconclusive: not proven; the replay did not hold or could not "
     "be made",
+    PROVEN_NOT_REPORTABLE: "proven, not reportable: the verifier re-proved it, but the grader "
+    "held or discarded it",
 }
 
 METHOD = (
@@ -79,6 +99,9 @@ METHOD = (
 )
 
 _UNVERIFIED_ORDER = (Status.SOURCE_VERIFIED.value, Status.INCONCLUSIVE.value)
+#: Order of the "not proven by replay" section: a proven-but-held item first (it
+#: was re-proved), then the items a replay never re-proved.
+_NOT_PROVEN_ORDER = (PROVEN_NOT_REPORTABLE, *_UNVERIFIED_ORDER)
 
 
 # ── helpers ─────────────────────────────────────────────────────────
@@ -436,6 +459,21 @@ def _grade(finding: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _held_proven(finding: dict[str, Any]) -> dict[str, Any]:
+    """A proven finding the grader held or discarded, shaped like an unverified item."""
+    grade = _grade(finding)
+    first = grade["reasons"][0] if grade["reasons"] else "not graded yet"
+    return {
+        **_base(finding),
+        "status": PROVEN_NOT_REPORTABLE,
+        "label": LABELS[PROVEN_NOT_REPORTABLE],
+        "description": _s(finding.get("description")),
+        "remediation": _s(finding.get("remediation")),
+        "verifier_reasons": ["Proven, not reportable: " + first],
+        "grade": grade,
+    }
+
+
 RETEST_WORDS = {
     "fixed": "fixed",
     "still_vulnerable": "still vulnerable",
@@ -482,6 +520,11 @@ def _order(item: dict[str, Any]) -> tuple[int, str]:
     return _severity_key(item["severity"]), item["id"]
 
 
+def _written(report: Report, item: dict[str, Any]) -> dict[str, Any]:
+    """The model-written narrative of a proven finding (``--polish-report``), or ``{}``."""
+    return ((report.get("narrative") or {}).get("findings") or {}).get(item["id"]) or {}
+
+
 def build(
     engagement: str,
     findings: list[dict],
@@ -507,6 +550,7 @@ def build(
     date (:meth:`buggy.findings.ruled_out.Ledger.due`); both are optional.
     """
     verified: list[dict[str, Any]] = []
+    held_proven: list[dict[str, Any]] = []
     unverified: list[dict[str, Any]] = []
     leads: list[dict[str, Any]] = []
     discarded = other_engagement = unrecognised = 0
@@ -521,6 +565,9 @@ def build(
         verification = finding.get("verification") or {}
         reasons = [_s(reason) for reason in verification.get("reasons") or []]
         if status == Status.EXPLOIT_VERIFIED.value:
+            if _s(finding.get("grade")) not in _REPORTABLE_GRADES:
+                held_proven.append(_held_proven(finding))
+                continue
             verified.append(
                 {
                     **_base(finding),
@@ -559,7 +606,8 @@ def build(
             unrecognised += 1
 
     verified.sort(key=_order)
-    unverified.sort(key=lambda item: (_UNVERIFIED_ORDER.index(item["status"]), *_order(item)))
+    unverified = held_proven + unverified
+    unverified.sort(key=lambda item: (_NOT_PROVEN_ORDER.index(item["status"]), *_order(item)))
     leads.sort(key=_order)
     by_severity = {severity: 0 for severity in SEVERITIES}
     for item in verified:
@@ -573,6 +621,7 @@ def build(
             "complete": bool(complete),
             "verified": len(verified),
             "verified_by_severity": by_severity,
+            "held_proven": len(held_proven),
             "source_verified": sum(i["status"] == Status.SOURCE_VERIFIED.value for i in unverified),
             "inconclusive": sum(i["status"] == Status.INCONCLUSIVE.value for i in unverified),
             "candidates": len(leads),
@@ -600,7 +649,9 @@ def _chains(chains: dict[str, Any] | None) -> list[dict[str, Any]]:
             "to": _s(row.get("to")),
             "capability": _s(row.get("capability")),
             "text": _s(row.get("text")),
-            "proven": False,
+            "proven": bool(row.get("proven")),
+            "finding_id": _s(row.get("finding_id")),
+            "findings": [_s(item) for item in row.get("findings") or []],
         }
         for row in rows or []
         if isinstance(row, dict)
@@ -756,6 +807,10 @@ def to_markdown(report: Report) -> str:
             ],
         )
     )
+    if report.get("narrative"):
+        narrative = report["narrative"]
+        out.extend(["", "## Executive summary", "", f"*{md_inline(narrative['note'])}*", ""])
+        out.append(md_text(narrative["executive_summary"]))
     out.extend(["", "## Method", "", md_text(report["method"]), "", "## Scope", ""])
     out.extend(f"- {md_inline(entry)}" for entry in report["scope"])
     if not report["scope"]:
@@ -784,6 +839,8 @@ def to_markdown(report: Report) -> str:
             out.append("")
             if step["curl"]:
                 out.extend([md_code(step["curl"]), ""])
+        if item["reproduction"]:
+            out.extend([md_text(_POC_NOTE), ""])
         out.extend(["", "#### Proof", ""])
         if not item["proof"]:
             out.append("No replay capture is recorded.")
@@ -796,6 +853,12 @@ def to_markdown(report: Report) -> str:
                 out.extend(["", f"First {EXCERPT_CHARS} characters of the response{more}:", ""])
                 out.extend([md_code(proof["excerpt"]), ""])
         out.extend(["", "#### Remediation", "", md_text(item["remediation"]) or "None given."])
+        written = _written(report, item)
+        if written:
+            out.extend(["", "#### Business impact (model-written)", ""])
+            out.append(md_text(written["business_impact"]))
+            out.extend(["", "#### Remediation example (model-written)", ""])
+            out.append(md_code(written["remediation_example"]))
         out.extend(["", *_md_grade(item["grade"]), ""])
 
     out.extend(["", "## Not proven by replay", ""])
@@ -832,14 +895,21 @@ def to_markdown(report: Report) -> str:
         )
     else:
         out.append("None.")
-    if report.get("chains") or report.get("open_needs"):
+    proven_chains = [chain for chain in report.get("chains") or [] if chain.get("proven")]
+    lead_chains = [chain for chain in report.get("chains") or [] if not chain.get("proven")]
+    if proven_chains:
+        out.extend(["", "## Proven attack chains", ""])
+        out.append("Each chain below was proven end to end by the verified finding named in it.")
+        out.append("")
+        out.extend(f"- {md_inline(chain['text'])}" for chain in proven_chains)
+    if lead_chains or report.get("open_needs"):
         out.extend(["", "## Possible chains (leads to test, not proven)", ""])
         out.append(
             "One proven finding gives what another needs. Each line is a lead to test; "
             "none of them is a finding."
         )
         out.append("")
-        out.extend(f"- {md_inline(chain['text'])}" for chain in report.get("chains") or [])
+        out.extend(f"- {md_inline(chain['text'])}" for chain in lead_chains)
         for need in report.get("open_needs") or []:
             out.append(
                 f"- Open need: {md_inline(need['means'])} (needed by "
@@ -978,10 +1048,13 @@ def to_html(report: Report) -> str:
                 ["discarded", str(summary["discarded"])],
             ],
         ),
-        "<h2>Method</h2>",
-        _h_text(report["method"]),
-        "<h2>Scope</h2>",
     ]
+    if report.get("narrative"):
+        narrative = report["narrative"]
+        parts.append("<h2>Executive summary</h2>")
+        parts.append(f'<p class="muted">{_h(narrative["note"])}</p>')
+        parts.append(_h_text(narrative["executive_summary"]))
+    parts.extend(["<h2>Method</h2>", _h_text(report["method"]), "<h2>Scope</h2>"])
     if report["scope"]:
         parts.append("<ul>" + "".join(f"<li>{_h(e)}</li>" for e in report["scope"]) + "</ul>")
     else:
@@ -1009,6 +1082,8 @@ def to_html(report: Report) -> str:
             parts.append(f"<p>{_h(step['text'])}</p>")
             if step["curl"]:
                 parts.append(f"<pre>{_h(step['curl'])}</pre>")
+        if item["reproduction"]:
+            parts.append(f'<p class="muted">{_h(_POC_NOTE)}</p>')
         parts.append("<h4>Proof</h4>")
         if not item["proof"]:
             parts.append("<p>No replay capture is recorded.</p>")
@@ -1029,6 +1104,12 @@ def to_html(report: Report) -> str:
         parts.append(
             "<h4>Remediation</h4>" + (_h_text(item["remediation"]) or "<p>None given.</p>")
         )
+        written = _written(report, item)
+        if written:
+            parts.append("<h4>Business impact (model-written)</h4>")
+            parts.append(_h_text(written["business_impact"]))
+            parts.append("<h4>Remediation example (model-written)</h4>")
+            parts.append(f"<pre>{_h(written['remediation_example'])}</pre>")
         parts.append(_h_grade(item["grade"]))
         parts.append("</section>")
 
@@ -1071,13 +1152,23 @@ def to_html(report: Report) -> str:
         )
     else:
         parts.append("<p>None.</p>")
-    if report.get("chains") or report.get("open_needs"):
+    proven_chains = [chain for chain in report.get("chains") or [] if chain.get("proven")]
+    lead_chains = [chain for chain in report.get("chains") or [] if not chain.get("proven")]
+    if proven_chains:
+        parts.append("<h2>Proven attack chains</h2>")
+        parts.append(
+            "<p>Each chain below was proven end to end by the verified finding named in it.</p>"
+        )
+        parts.append(
+            "<ul>" + "".join(f"<li>{_h(chain['text'])}</li>" for chain in proven_chains) + "</ul>"
+        )
+    if lead_chains or report.get("open_needs"):
         parts.append("<h2>Possible chains (leads to test, not proven)</h2>")
         parts.append(
             "<p>One proven finding gives what another needs. Each line is a lead to test; "
             "none of them is a finding.</p>"
         )
-        items = [f"<li>{_h(chain['text'])}</li>" for chain in report.get("chains") or []]
+        items = [f"<li>{_h(chain['text'])}</li>" for chain in lead_chains]
         items += [
             f"<li>Open need: {_h(need['means'])} (needed by {_h(', '.join(need['needed_by']))}; "
             f"given by {_h(', '.join(need['classes_that_give_it']) or 'no known class')})</li>"
@@ -1117,6 +1208,7 @@ __all__ = [
     "EXCERPT_CHARS",
     "LABELS",
     "METHOD",
+    "PROVEN_NOT_REPORTABLE",
     "REPORT_FORMAT",
     "WINDOW_CHARS",
     "Report",

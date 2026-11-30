@@ -159,9 +159,13 @@ class TestARunAsAnIdentity:
         params = {"url": GRAPHQL, "unauthenticated_query": "{ me { email } }", "identity": "bob"}
         result = run_probe(env.gateway, "acme", "graphql_checks", params)
         assert result["status"] == "completed", result
-        *signed_in, anonymous = _auth_headers(env.site)
-        assert signed_in and set(signed_in) == {_auth("bob")}
-        assert anonymous == ""
+        # Each read-only query is tried over GET first; this POST-only server
+        # 404s the GET, so every query is a GET then a POST. The introspection
+        # and suggestion queries ran as bob; the deliberate unauthenticated
+        # query carried no credentials on both its GET and its POST.
+        auths = _auth_headers(env.site)
+        assert auths[-2:] == ["", ""]
+        assert set(auths[:-2]) == {_auth("bob")}
 
     def test_describe_says_which_probes_accept_identity(self, env):
         rows = {row["probe"]: row for row in describe()}

@@ -435,6 +435,20 @@ A contract is input data, read at the start of the `apispec` stage:
   in that run. An unreadable or malformed contract is reported under
   `stages.apispec.tools.contracts.errors` in the run and the run continues.
 
+**Observed by the browser walk.** A single-page application's API is called
+from the browser, after sign-in, so neither discovery nor the user walk sees
+it. `buggy-cli hunt` therefore also opens the live services in the scoped
+browser as each declared test account (capture tool `browser_walk`): every
+page, XHR and fetch becomes a capture, and the JSON calls are written, by name
+only (method, URL with ids as `{id}`, query names, request and response body
+property names, status, capture ids), to
+`control/<engagement>/contracts/observed/browser-<account>.json`. These
+files need no `api_contracts` entry: the same step reads them as format
+`observed`, with the same scope filter, and stores one `api_operation` per
+call with `attrs.source` `"browser"`, `attrs.identity` and
+`attrs.response_body_properties`. The hunt asks for one re-run so they are
+stored at once; a file that goes away retires its records.
+
 `tests/unit/pipeline/test_contracts.py` covers the three formats, the scope
 drops, variable resolution, that no fixture credential reaches a record,
-path rejection and the cache.
+path rejection, the cache and observed calls.

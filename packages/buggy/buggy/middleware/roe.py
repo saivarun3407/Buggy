@@ -126,6 +126,8 @@ GATED_TOOL_NAMES: frozenset[str] = frozenset(
         "recipe_check",
         "recipe_run",
         "recipe_save",
+        "browser_recipe_check",
+        "browser_recipe_run",
     }
 )
 
@@ -203,6 +205,8 @@ def _hosts_from_crawl(args: dict[str, Any]) -> list[str]:
 def _hosts_from_recipe(args: dict[str, Any]) -> list[str]:
     """The host of every step URL of a recipe (``recipe_json``) and of its endpoint.
 
+    For a browser recipe: of every run URL and websocket step as well.
+
     A recipe's step hosts are literal (a ``{{...}}`` in a URL's authority is
     refused when it is validated), so these are all the hosts a run can reach.
     ``{"use": "<name>"}`` names a saved recipe and carries no URL; the capture
@@ -220,6 +224,12 @@ def _hosts_from_recipe(args: dict[str, Any]) -> list[str]:
     for step in steps if isinstance(steps, list) else []:
         if isinstance(step, dict):
             hosts += _host_from_url(step.get("url"))
+    runs = recipe.get("runs")
+    for run in runs if isinstance(runs, list) else []:
+        if isinstance(run, dict):
+            hosts += _host_from_url(run.get("url"))
+            for step in run["steps"] if isinstance(run.get("steps"), list) else []:
+                hosts += _host_from_url(step.get("websocket") if isinstance(step, dict) else "")
     return hosts
 
 
@@ -247,6 +257,8 @@ NETWORK_TARGET_EXTRACTORS: dict[str, Callable[[dict[str, Any]], list[str]]] = {
     "recipe_check": _hosts_from_recipe,
     "recipe_run": _hosts_from_recipe,
     "recipe_save": _hosts_from_recipe,
+    "browser_recipe_check": _hosts_from_recipe,
+    "browser_recipe_run": _hosts_from_recipe,
 }
 
 

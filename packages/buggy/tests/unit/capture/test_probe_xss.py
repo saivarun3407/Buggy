@@ -209,6 +209,16 @@ def page(template: str, encode: Encoder, **reply) -> Handler:
     return handler
 
 
+def header_page(template: str, encode: Encoder, name: str = "x-ref", **reply) -> Handler:
+    """A page that writes a request header into ``template`` at ``{{v}}``."""
+
+    def handler(call: Call) -> Reply:
+        written = template.replace("{{v}}", encode(call.headers.get(name, "")))
+        return Reply(SHELL.replace("{{page}}", written), **reply)
+
+    return handler
+
+
 # ── one endpoint per context, vulnerable and safe ────────────────────
 
 
@@ -986,7 +996,6 @@ class TestContract:
         [
             {"url": f"{BASE}/search"},  # no parameter
             {"parameter": "q"},  # no url
-            {"url": f"{BASE}/search?q=shoes", "parameter": "q", "location": "cookie"},
             {"url": f"{BASE}/search?q=shoes", "parameter": "q", "value": {"a": 1}},
             {"url": f"{BASE}/report", "parameter": "name", "location": "json", "body": "[1]"},
             {"url": f"{BASE}/report", "parameter": "name", "location": "json", "body": "{not json"},
@@ -1004,6 +1013,14 @@ class TestContract:
         env.origin.pages["/search"] = page(P, raw)
         result = probe(env, {"url": f"{BASE}/search?page=2", "parameter": "q"})
         assert result["vulnerable"] is True, result
+
+    def test_reflected_xss_through_a_request_header_is_found(self, env) -> None:
+        env.origin.pages["/me"] = header_page(P, raw)
+        result = probe(
+            env, {"url": f"{BASE}/me", "parameter": "X-Ref", "location": "header", "value": ""}
+        )
+        assert result["vulnerable"] is True, result
+        assert result["details"]["location"] == "header"
 
     def test_every_request_carries_its_own_marker(self, env) -> None:
         env.origin.pages["/search"] = page(P + DQ + JS_SQ, html.escape)

@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { NextRequest, NextResponse } from "next/server";
 import * as fs from "fs/promises";
 import * as path from "path";
+import { captureFindings, type Finding } from "@/lib/capture-findings";
 
 export async function GET(
   req: NextRequest,
@@ -28,7 +29,6 @@ export async function GET(
   const WORKSPACE = process.env.WORKSPACE_PATH ?? path.join(process.env.HOME ?? "", ".buggy", "workspace");
   const wsPath = path.join(WORKSPACE, engagement.name);
 
-  // Collect all engagement data
   const exportData: Record<string, unknown> = {
     engagement: {
       id: engagement.id,
@@ -40,7 +40,7 @@ export async function GET(
       updatedAt: engagement.updatedAt,
     },
     planDocs: {} as Record<string, unknown>,
-    findings: [] as unknown[],
+    findings: [] as Finding[],
   };
 
   // Read plan documents
@@ -54,25 +54,12 @@ export async function GET(
     }
   }
 
-  // Read findings
-  const findingsDir = path.join(wsPath, "findings");
-  try {
-    const files = await fs.readdir(findingsDir);
-    for (const file of files.sort()) {
-      if (file.startsWith("FIND-") && file.endsWith(".md")) {
-        try {
-          const content = await fs.readFile(path.join(findingsDir, file), "utf-8");
-          (exportData.findings as unknown[]).push({
-            id: file.replace(".md", ""),
-            content,
-          });
-        } catch {
-          // skip unreadable
-        }
-      }
-    }
-  } catch {
-    // No findings dir
+  // Findings come from capture-mcp, the verified source the CLI and launcher use.
+  const findingsResult = await captureFindings(engagement.name);
+  if ("error" in findingsResult) {
+    exportData.findingsError = findingsResult.error;
+  } else {
+    exportData.findings = findingsResult.findings;
   }
 
   if (format === "json") {
@@ -94,9 +81,9 @@ export async function GET(
   });
 }
 
-function buildMarkdownExport(data: Record<string, unknown>): string {
+export function buildMarkdownExport(data: Record<string, unknown>): string {
   const eng = data.engagement as Record<string, unknown>;
-  const findings = data.findings as Array<{ id: string; content: string }>;
+  const findings = (data.findings as Finding[]) ?? [];
   const planDocs = data.planDocs as Record<string, unknown>;
 
   const lines: string[] = [
@@ -118,10 +105,18 @@ function buildMarkdownExport(data: Record<string, unknown>): string {
     lines.push("");
   }
 
-  if (findings.length > 0) {
-    lines.push("## Findings", "");
+  lines.push("## Findings", "");
+  if (typeof data.findingsError === "string") {
+    lines.push(`_Findings unavailable: ${data.findingsError}_`, "");
+  } else if (findings.length === 0) {
+    lines.push("_No verified findings._", "");
+  } else {
     for (const f of findings) {
-      lines.push(`### ${f.id}`, "", f.content, "");
+      lines.push(`### ${f.id} — ${f.title}`, "", `**Severity:** ${f.severity}`, "", f.description, "");
+      lines.push(`**Attack vector:** ${f.attackVector}`, "");
+      if (f.affectedAssets.length > 0) lines.push(`**Affected:** ${f.affectedAssets.join(", ")}`, "");
+      if (f.remediation) lines.push(`**Remediation:** ${f.remediation}`, "");
+      lines.push(`**Evidence:** ${f.evidence}`, "");
     }
   }
 

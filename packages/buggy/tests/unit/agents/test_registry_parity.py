@@ -11,8 +11,9 @@ tests catch that drift.
 
 from __future__ import annotations
 
+import importlib
 import json
-from importlib.metadata import entry_points
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -34,8 +35,26 @@ def _find_repo_file(name: str) -> Path:
     raise FileNotFoundError(name)
 
 
-def _subagent_entry_point_names() -> list[str]:
-    return sorted(ep.name for ep in entry_points(group="buggy.subagents"))
+def _declared_subagents() -> dict[str, str]:
+    """``buggy.subagents`` entry points as declared in ``pyproject.toml``.
+
+    Read from source, not ``importlib.metadata``: an editable install keeps
+    the ``entry_points.txt`` from its last ``pip install``, so roles deleted
+    since then would still be listed there.
+    """
+    pyproject = Path(buggy.__file__).resolve().parents[1] / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    return data["project"]["entry-points"]["buggy.subagents"]
+
+
+def _registered_subagent_names() -> list[str]:
+    return sorted(_declared_subagents())
+
+
+def test_every_declared_subagent_entry_point_loads():
+    for name, target in _declared_subagents().items():
+        module_name, attr = target.split(":")
+        assert hasattr(importlib.import_module(module_name), attr), name
 
 
 def test_every_registered_subagent_has_a_graph():
@@ -45,7 +64,7 @@ def test_every_registered_subagent_has_a_graph():
     subagent but missing from ``graph_registry`` (so it can never be served
     as a standalone LangGraph assistant).
     """
-    missing = [name for name in _subagent_entry_point_names() if name not in BUILTIN_GRAPHS]
+    missing = [name for name in _registered_subagent_names() if name not in BUILTIN_GRAPHS]
     assert not missing, f"subagents without a built-in graph: {missing}"
 
 
@@ -83,7 +102,7 @@ def test_known_specialists_fully_wired(role):
     assert role in SLOTS_PER_ROLE
     assert role in AGENT_TIERS
     assert role in STANDARD_GRAPHS
-    assert role in _subagent_entry_point_names()
+    assert role in _registered_subagent_names()
 
 
 _PHASES_YAML = (

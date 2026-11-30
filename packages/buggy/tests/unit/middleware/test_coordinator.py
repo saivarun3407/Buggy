@@ -100,6 +100,62 @@ def test_before_agent_id_is_collision_free_across_same_role() -> None:
     assert next(iter(first["agent_graph"])) != next(iter(second["agent_graph"]))
 
 
+# ── one compiled instance reused across dispatches (#13) ────────────────────
+
+
+def test_one_instance_gives_each_sequential_dispatch_its_own_identity() -> None:
+    """``buggy.py`` compiles each specialist runnable once, so one middleware
+    instance serves every ``task()`` dispatch. Identity lives in run state
+    (``coordinator_agent_id``), not on ``self``, so two sequential dispatches on
+    the same instance get distinct ids and each reports its own completion.
+    """
+    mw = CoordinatorMiddleware(role="recon")
+
+    first = _apply({}, mw.before_agent({}, runtime=None))
+    second = _apply({}, mw.before_agent({}, runtime=None))
+    first_id, second_id = first["coordinator_agent_id"], second["coordinator_agent_id"]
+    assert first_id != second_id
+
+    first_done = mw.after_agent(first, runtime=None)
+    second_done = mw.after_agent(second, runtime=None)
+    assert first_done["agent_graph"][first_id]["status"] == "finished"
+    assert second_done["agent_graph"][second_id]["status"] == "finished"
+
+    # The instance holds no per-dispatch identity to leak into the next call.
+    assert not hasattr(mw, "_agent_id")
+    assert not hasattr(mw, "_node")
+
+
+def test_one_instance_is_safe_under_concurrent_dispatches() -> None:
+    """Two threads dispatching through one compiled instance get isolated
+    identities. With identity moved off ``self`` (#13), the shared instance has
+    no per-dispatch field the threads could clobber.
+    """
+    import threading
+
+    mw = CoordinatorMiddleware(role="exploit")
+    barrier = threading.Barrier(2)
+    lock = threading.Lock()
+    results: list[dict[str, Any]] = []
+
+    def dispatch() -> None:
+        barrier.wait()  # start both registrations as close to together as we can
+        update = _apply({}, mw.before_agent({}, runtime=None))
+        with lock:
+            results.append(update)
+
+    threads = [threading.Thread(target=dispatch) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    ids = {r["coordinator_agent_id"] for r in results}
+    assert len(ids) == 2, "concurrent dispatches must get distinct identities"
+    assert not hasattr(mw, "_agent_id")
+    assert not hasattr(mw, "_node")
+
+
 # ── parent threading ────────────────────────────────────────────────────
 
 

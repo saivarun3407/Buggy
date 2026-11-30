@@ -16,6 +16,16 @@ Working directory, environment variables, and background jobs persist
 across calls within the same session name. The session starts in the
 active engagement workspace supplied by the launcher.
 
+### Network reach
+
+The sandbox reaches a target only when `scope_show` reports `sandbox_network`
+as scoped. When it reports blocked, the egress guard drops everything the
+sandbox sends to a target, so the scans and page fetches below fail: reach the
+target through the capture gateway's tools if your role has them, and
+otherwise work from the recon records (`recon_summary`, `recon_query`). Either
+way, nothing bash sends is captured by the evidence gateway, so it can point at
+a bug but never prove one.
+
 ### capability_search() — find the right installed tool first
 
 Before hand-rolling a `curl`/`python3` loop or assuming a tool is missing,

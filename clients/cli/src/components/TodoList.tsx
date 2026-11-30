@@ -12,7 +12,7 @@ interface TodoListProps {
   todos: TodoItem[];
 }
 
-/** Parse todo items from write_todos tool args. */
+/** Parse items from write_todos tool args. */
 export function parseTodos(toolArgs: Record<string, unknown>): TodoItem[] {
   const raw = toolArgs.todos;
   if (!Array.isArray(raw)) return [];
@@ -28,7 +28,7 @@ export function parseTodos(toolArgs: Record<string, unknown>): TodoItem[] {
     }));
 }
 
-/** Render a todo checklist from write_todos tool output. */
+/** Render a checklist from write_todos tool output. */
 export const TodoList = React.memo(function TodoList({ todos }: TodoListProps) {
   const counts = { completed: 0, in_progress: 0, pending: 0 };
   for (const t of todos) counts[t.status]++;

@@ -63,7 +63,7 @@ from buggy.capture.probes.injection import (
 from buggy.capture.probes.xss import _header, _PathTarget
 from buggy.capture.store import Capture
 
-LOCATIONS = ("query", "json", "form", "path")
+LOCATIONS = ("query", "json", "form", "path", "header", "cookie")
 RANDOM_TLD = "example"  # reserved (RFC 2606): never resolves, never anybody's site
 
 # ── open redirect ────────────────────────────────────────────────────

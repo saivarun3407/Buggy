@@ -356,7 +356,7 @@ async def probe_list() -> str:
 @tool
 async def probe_run(probe: str, params_json: str) -> str:
     """Run a deterministic probe (jwt_alg_none, idor, ssrf_canary, numeric_boundary,
-    mass_assignment, graphql_checks, sqli, xss_reflected, ssti, command_injection,
+    mass_assignment, graphql_checks, sqli, xss_reflected, xss_dom, ssti, command_injection,
     open_redirect, path_traversal, cors). You choose the endpoint and identities; the probe sends
     the requests, compares the outcomes and returns vulnerable true / false / null (null =
     could not tell) with evidence capture ids. params_json is a JSON object (see probe_list).
@@ -376,7 +376,11 @@ async def recipe_check(recipe_json: str) -> str:
     (literal host), "headers", "body" (string, or object sent as JSON), "identity": a test
     account or "" for none, "extract": {"var": {"from": "json"|"header"|"regex"|"status",
     "path"|"name"|"pattern": ...}}, "expect": {"status", "body_contains",
-    "body_not_contains"}}], "verdict": {"vulnerable_if": [conditions], "control": [at least
+    "body_not_contains"}, "parallel": 2-10 copies released at the same moment for a race (no
+    extract, and no condition names it: read the result back in a later step), "files":
+    {"field": {"filename", "content_type", "content"}} sent as multipart/form-data with the
+    object body as the other fields}], "keep_cookies": true carries cookies between steps
+    sent as "", "verdict": {"vulnerable_if": [conditions], "control": [at least
     one condition showing the normal behaviour]}}. A condition is {"step": id} plus one of
     "status", "body_contains", "body_not_contains", "same_as": id, "differs_from": id, or
     "json": dotted path with "equals"|"gt"|"lt". {{var}} is a value extracted by an earlier
@@ -415,6 +419,32 @@ async def recipe_get(name: str) -> str:
     return await _engagement_call("capture", "recipe_get", name=name)
 
 
+@tool
+async def browser_recipe_check(recipe_json: str) -> str:
+    """Check a browser recipe without loading anything. For a client-side lead no probe fits
+    (an SPA route that shows what it should not, a message listener that trusts any origin,
+    prototype pollution from the URL, a WebSocket that accepts any origin): recipe_json is
+    {"name", "class", "title", "endpoint", "remediation", "parameter" (optional), "runs": [1-4
+    of {"id": slug, "url", "identity" (optional), "origin": "target" or "foreign" (a page on
+    another site opens the URL in a window), "steps": [up to 6 of {"click": selector}, {"fill":
+    selector, "text"}, {"post_message": value} (foreign runs only), {"websocket": ws(s) URL,
+    "send"}, {"wait_ms": 1-2000}]}], "verdict": {"vulnerable_if": [conditions], "control": [at
+    least one condition showing the normal behaviour]}}. A condition is {"run": id} plus one of
+    "js": expression read in the page ("equals", default true), "selector" ("exists", default
+    true), "text_contains", "dialog_contains", "hook": a marker passed to __buggyHit,
+    "request": {"url_contains", "status"}, "websocket": {"url_contains", "received_contains"}."""
+    return await _engagement_call("capture", "browser_recipe_check", recipe_json=recipe_json)
+
+
+@tool
+async def browser_recipe_run(recipe_json: str) -> str:
+    """Run a browser recipe in the scoped browser; every page, XHR, fetch and WebSocket exchange
+    becomes a capture. Returns vulnerable true / false / null, outcome, a summary, the captures
+    of each run and which conditions held (never the values read). A positive result is queued
+    (finding_id); finding_verify loads the pages again as its proof."""
+    return await _engagement_call("capture", "browser_recipe_run", recipe_json=recipe_json)
+
+
 # ── scope ────────────────────────────────────────────────────────────
 
 
@@ -443,9 +473,14 @@ async def program_info() -> str:
 
 
 @tool
-async def browser_open(url: str) -> str:
+async def browser_open(url: str, identity: str = "") -> str:
     """Open an in-scope URL in a real browser (JavaScript runs). Requests the page makes to
-    out-of-scope hosts are blocked and reported."""
+    out-of-scope hosts are blocked and reported. identity names a test account from
+    identities_list: the gateway hands its session to the browser as HttpOnly cookies and
+    request headers that page script cannot read, so you never hold it. Another identity
+    starts a fresh session; leaving it out keeps the current one (browser_close signs out)."""
+    if identity:
+        return await _engagement_call("capture", "browser_open_as", url=url, identity=identity)
     return await _engagement_call("browser", "browser_open", url=url)
 
 
@@ -489,6 +524,18 @@ async def browser_requests(limit: int = 50) -> str:
 async def browser_cookies() -> str:
     """Cookie names and security flags for the browser session (values are not returned)."""
     return await _engagement_call("browser", "browser_cookies")
+
+
+@tool
+async def browser_screenshot() -> str:
+    """A PNG screenshot of the open page's viewport, base64-encoded."""
+    return await _engagement_call("browser", "browser_screenshot")
+
+
+@tool
+async def browser_close() -> str:
+    """Close the browser session: the next browser_open starts with no cookies or storage."""
+    return await _engagement_call("browser", "browser_close")
 
 
 # ── findings, queue, evidence ────────────────────────────────────────
@@ -789,6 +836,8 @@ _BY_SERVER: dict[str, list[Any]] = {
         recipe_save,
         recipe_list,
         recipe_get,
+        browser_recipe_check,
+        browser_recipe_run,
         candidates_next,
         leads_ruled_out,
         finding_submit,
@@ -823,6 +872,8 @@ _BY_SERVER: dict[str, list[Any]] = {
         browser_html,
         browser_requests,
         browser_cookies,
+        browser_screenshot,
+        browser_close,
     ],
 }
 
@@ -838,7 +889,7 @@ def stack_mcp_tools() -> list[Any]:
 # and scope; only roles that actively test a target get the capture gateway
 # and the browser.
 _READERS = frozenset({"buggy", "recon", "analyst", "scout", "asvs", "mitre_attack"})
-_TESTERS = frozenset(
+TESTER_ROLES = frozenset(
     {
         "exploit",
         "api_security",
@@ -876,7 +927,7 @@ def stack_mcp_tools_for(role: str) -> list[Any]:
     never the target), which needs no server.
     """
     research = [research_fetch] if web_enabled() else []
-    if role in _TESTERS:
+    if role in TESTER_ROLES:
         servers = ("recon", "scope", "capture", "browser")
     elif role in _READERS:
         # Planning and analysis roles read the queue, the findings, the board and the
@@ -895,6 +946,7 @@ def stack_mcp_tools_for(role: str) -> list[Any]:
 __all__ = [
     "ALL_STACK_MCP_TOOLS",
     "SERVER_ENV",
+    "TESTER_ROLES",
     "call_mcp",
     "current_actor",
     "current_engagement",

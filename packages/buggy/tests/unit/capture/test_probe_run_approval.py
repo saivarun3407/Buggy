@@ -18,7 +18,13 @@ from buggy.capture.gateway import (
     Roots,
 )
 from buggy.capture.probes import run_probe
-from buggy.cli.approvals import paths_for, pending, record_decision
+from buggy.cli.approvals import (
+    paths_for,
+    pending,
+    record_capability,
+    record_decision,
+    revoke_capability,
+)
 
 BASE = "https://app.acme.test"
 ROE = {"machine_enforcement": {"mode": "enforce", "in_scope": ["app.acme.test", "api.acme.test"]}}
@@ -219,3 +225,70 @@ def test_a_get_run_declared_state_changing_is_held_and_the_probe_never_sees_the_
     assert done["status"] == "completed", done
     bad = run_probe(env.gateway, "acme", "xss_reflected", {**params, "state_changing": "yes"})
     assert bad["status"] == "error" and "state_changing" in bad["detail"]
+
+
+def test_an_approved_run_includes_one_verifier_rerun(env) -> None:
+    held = run(env)
+    decide(env, held["request_id"])
+    assert run(env)["status"] == "completed"
+
+    rerun = run_probe(env.gateway, "acme", "numeric_boundary", ORDER, replay=True)
+    assert rerun["status"] == "completed" and rerun["vulnerable"] is True, rerun
+    captures = [env.gateway.store.get("acme", c) for c in rerun["evidence_capture_ids"]]
+    assert captures and all(c.approval_id == held["request_id"] for c in captures)
+
+    sent = len(env.shop.seen)
+    second = run_probe(env.gateway, "acme", "numeric_boundary", ORDER, replay=True)
+    assert second["code"] == "APPROVAL_REQUIRED" and second["request_id"] != held["request_id"]
+    assert len(env.shop.seen) == sent
+
+
+def allow_class(env, capability: str, identity: str = "") -> str:
+    _requests, decisions = paths_for(env.roots.control, env.roots.audit, "acme")
+    return record_capability(decisions, capability, identity=identity, operator="operator")[
+        "rule_id"
+    ]
+
+
+class TestCapabilityRules:
+    def test_a_probe_rule_covers_every_run_and_files_nothing(self, env) -> None:
+        rule = allow_class(env, "numeric_boundary")
+        first, second = run(env), run(env)
+        assert first["status"] == second["status"] == "completed", (first, second)
+        ids = [*first["evidence_capture_ids"], *second["evidence_capture_ids"]]
+        assert all(env.gateway.store.get("acme", c).approval_id == rule for c in ids)
+        requests_path, _decisions = paths_for(env.roots.control, env.roots.audit, "acme")
+        assert not requests_path.exists()
+
+    def test_a_prefix_rule_covers_only_the_probes_it_names(self, env) -> None:
+        allow_class(env, "mass_")
+        assert run(env)["code"] == "APPROVAL_REQUIRED" and env.shop.seen == []
+        allow_class(env, "numeric_")
+        assert run(env)["status"] == "completed"
+
+    def test_a_rule_for_one_identity_does_not_cover_a_run_as_no_one(self, env) -> None:
+        allow_class(env, "numeric_boundary", identity="alice")
+        assert run(env)["code"] == "APPROVAL_REQUIRED" and env.shop.seen == []
+
+    def test_a_revoked_rule_covers_nothing(self, env) -> None:
+        rule = allow_class(env, "numeric_boundary")
+        _requests, decisions = paths_for(env.roots.control, env.roots.audit, "acme")
+        revoke_capability(decisions, rule, operator="operator")
+        assert run(env)["code"] == "APPROVAL_REQUIRED" and env.shop.seen == []
+
+    def test_a_run_the_operator_denied_stays_denied(self, env) -> None:
+        held = run(env)
+        decide(env, held["request_id"], "deny")
+        allow_class(env, "numeric_boundary")
+        assert run(env)["code"] == "APPROVAL_DENIED" and env.shop.seen == []
+
+    def test_two_runs_under_one_rule_each_keep_their_grant(self, env) -> None:
+        rule = allow_class(env, "numeric_boundary")
+        first = env.gateway.probe_grant("acme", "numeric_boundary", ORDER)
+        second = env.gateway.probe_grant("acme", "numeric_boundary", ORDER)
+        assert first is not None and second is not None
+        for grant in (first, second):
+            sent = env.gateway.send(
+                "acme", "POST", ORDER["url"], body=b"{}", probe="numeric_boundary", grant=grant
+            )
+            assert sent.approval_id == rule

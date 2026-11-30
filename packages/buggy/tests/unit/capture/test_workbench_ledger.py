@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -48,7 +49,7 @@ def bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     wb = Workbench(gateway, None, tools._engagement)  # noqa: SLF001
     tools.workbench = wb
 
-    def fake_probe(gw, engagement, name, params, *, canary=None):  # noqa: ARG001
+    def fake_probe(gw, engagement, name, params, *, canary=None, replay=False):  # noqa: ARG001
         capture = gw.send(engagement, "GET", params["url"], probe=name)
         return {
             "status": "completed",
@@ -165,23 +166,30 @@ class TestTheWorkbenchWritesAndHonoursTheLedger:
         assert built["findings"][0]["invariant"]
 
     def test_the_new_tools_are_registered_and_wrapped(self) -> None:
-        assert {"leads_ruled_out", "findings_chains", "findings_due"} <= set(WORKBENCH_TOOL_NAMES)
+        ledger_tools = {"ledger_extend", "ledger_close", "ledger_reopen"}
+        assert {"leads_ruled_out", "findings_chains", "findings_due"} | ledger_tools <= set(
+            WORKBENCH_TOOL_NAMES
+        )
         names = {t.name for t in stack_mcp.ALL_STACK_MCP_TOOLS}
         assert {"leads_ruled_out", "findings_chains"} <= names
+        # Extend / close / reopen are the operator's review calls, reachable
+        # from buggy-cli findings through the server but never handed to an agent.
+        assert ledger_tools.isdisjoint(names)
 
 
 class TestTheOperatorCommand:
     def test_due_extend_close_and_reopen(self, bench, monkeypatch, capsys) -> None:
-        tools, wb, _state, roots = bench
+        tools, wb, _state, _roots = bench
         _lead(wb)
         entry_id = _run(tools)["ledger"]["id"]
-        for name, path in (
-            ("BUGGY_CONTROL_ROOT", roots.control),
-            ("BUGGY_AUDIT_ROOT", roots.audit),
-            ("BUGGY_CAPTURE_DATA", roots.data),
-            ("BUGGY_SECRETS_ROOT", roots.secrets),
-        ):
-            monkeypatch.setenv(name, str(path))
+
+        # The operator CLI reaches the ledger through the capture MCP, not the
+        # store directly; dispatch its calls to this in-process workbench.
+        def capture_call(server: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+            assert server == "capture"
+            return getattr(wb, tool)(**args)
+
+        monkeypatch.setattr(findings_cli, "call_mcp_sync", capture_call)
 
         assert findings_cli.main(["due", "acme"]) == 0
         assert "nothing is due" in capsys.readouterr().out
@@ -207,3 +215,19 @@ class TestTheOperatorCommand:
         assert "[reopened]" in capsys.readouterr().out
         assert findings_cli.main(["ruled-out", "acme"]) == 0
         assert "ruled out (0)" in capsys.readouterr().out
+
+    def test_ledger_tools_change_state_and_refuse_bad_calls(self, bench) -> None:
+        tools, wb, _state, _roots = bench
+        _lead(wb)
+        entry_id = _run(tools)["ledger"]["id"]
+
+        extended = wb.ledger_extend("acme", entry_id, days=5)
+        assert extended["ok"] and extended["state"] == "open"
+        assert extended["entry"]["id"] == entry_id
+
+        assert wb.ledger_close("acme", entry_id)["status"] == "refused"  # a close needs a note
+        assert wb.ledger_close("acme", entry_id, note="stands")["state"] == "closed"
+        assert wb.ledger_reopen("acme", entry_id)["state"] == "reopened"
+
+        assert wb.ledger_extend("acme", "L-999")["status"] == "refused"  # unknown entry
+        assert wb.ledger_extend("acme", entry_id, days=99999)["status"] == "refused"  # too far out

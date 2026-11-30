@@ -325,7 +325,7 @@ func runAgentSessions(c *compose.Compose, slug string, opts agentStageOptions) s
 		}
 		share = next
 	}
-	return runDisprover(c, slug, session, records, st, statusErr)
+	return runDisprover(c, slug, session, records, st, statusErr, opts.DisproverModel)
 }
 
 // disproverNote is what a hunt whose agents were not Claude Code says about the
@@ -340,8 +340,27 @@ func disproverNote(f huntFlags, claude bool) string {
 	return "Disprover pass skipped: it runs with Claude Code as the agent (`--agent claude-code`); Buggy's own agents' findings were graded without it."
 }
 
+// builtinDisproverStage runs the disprover after the built-in agent stage and
+// re-finalizes, so a hunt whose agents are Buggy's own (a model key is
+// configured) gets the same challenge gate as the Claude Code path (#12,
+// Option B). The disprover reads the findings the built-in specialists already
+// submitted to capture-mcp; its verdicts are applied when the report is rebuilt.
+// The built-in run itself has produced the findings, so this stage runs only
+// the skeptic session and the finalize, not the agent attempts.
+func builtinDisproverStage(c *compose.Compose, slug string, opts agentStageOptions) error {
+	session, err := newID(8)
+	if err != nil {
+		session = fmt.Sprint(time.Now().UnixNano())
+	}
+	records := recordsDirFor(opts.AuditDir, slug)
+	st, statusErr := bridgeStatusFn(c, slug, session, records, nil)
+	disprover := runDisprover(c, slug, session, records, st, statusErr, opts.DisproverModel)
+	return finalizeHuntFn(c, slug, agentBuiltin, opts, disprover)
+}
+
 // runDisprover runs the skeptic session when agent-made findings were verified.
-func runDisprover(c *compose.Compose, slug, session, records string, st stageStatus, statusErr error) string {
+// model, when set, runs it on a different model than the agent (--disprover-model).
+func runDisprover(c *compose.Compose, slug, session, records string, st stageStatus, statusErr error, model string) string {
 	switch {
 	case statusErr != nil:
 		ui.Warning("Disprover pass skipped: the findings could not be listed (" + statusErr.Error() + ").")
@@ -357,7 +376,7 @@ func runDisprover(c *compose.Compose, slug, session, records string, st stageSta
 		"'false_positive' or 'undetermined' keeps a finding out of the report until you override it.", st.ToChallenge))
 	runID, _ := newID(8)
 	run := claudeRun{Role: roleSkeptic, RunID: runID, Session: session, Attempt: 1, Attempts: 1,
-		Share: skepticShare(st.ToChallenge)}
+		Share: skepticShare(st.ToChallenge), Model: model}
 	if err := runSession(c, slug, run, records).runErr; err != nil {
 		ui.Warning("The disprover did not finish cleanly: " + err.Error() + ". Findings it did not judge are graded as usual.")
 		return "failed"

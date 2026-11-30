@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 
-from buggy_core.contracts.slots import SLOTS_PER_ROLE, MiddlewareSlot
+from buggy_core.contracts.slots import SLOTS_PER_ROLE, MiddlewareSlot, skill_dir_stem
 from buggy_core.plugin_loader import load_plugin_role_specs
 from buggy_core.registry import (
     MiddlewareInfo,
@@ -43,7 +43,7 @@ def _oss_skill_sources_for(role: str) -> tuple[str, ...]:
     audit-time view that matches what the runtime actually loads
     (closes spec §8 gap #2).
     """
-    return (f"/skills/standard/{role}/", "/skills/shared/")
+    return (f"/skills/standard/{skill_dir_stem(role)}/", "/skills/shared/")
 
 
 def _register_oss_roles() -> None:

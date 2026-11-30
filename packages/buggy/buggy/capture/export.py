@@ -4,6 +4,10 @@ Three views of the same stored exchanges, plus the hashes that tie them together
 
 * ``evidence.har`` - HAR 1.2, opens in any browser's network panel;
 * ``reproduce.sh`` - one ``curl`` command per captured request, in order;
+* ``poc.py`` - a standalone, self-checking proof of concept (findings only): it
+  re-runs the steps, re-extracts the dynamic values, and prints whether the
+  finding still reproduces. Zero dependencies; credentials come from the
+  environment, never the file;
 * ``captures.json`` - the capture summaries, with each response's SHA-256;
 * ``ledger-excerpt.jsonl`` - the ledger lines of those captures, byte for byte;
 * ``MANIFEST.json`` - the SHA-256 of every other file, and what the bundle is.
@@ -38,10 +42,11 @@ from urllib.parse import parse_qsl, urlsplit
 
 from buggy import __version__
 from buggy.capture.gateway import INTERNAL_LOGIN, SAFE_METHODS
-from buggy.capture.store import REDACTED, Capture, CaptureStore, sha256_hex
+from buggy.capture.store import REDACTED, SENSITIVE_HEADERS, Capture, CaptureStore, sha256_hex
 
 HAR_FILE = "evidence.har"
 SCRIPT_FILE = "reproduce.sh"
+POC_FILE = "poc.py"
 CAPTURES_FILE = "captures.json"
 LEDGER_FILE = "ledger-excerpt.jsonl"
 MANIFEST_FILE = "MANIFEST.json"
@@ -359,6 +364,125 @@ def to_curl(capture: Capture, *, redact: bool = True) -> str:
     return _curl(capture, redact)[1]
 
 
+# ── self-checking PoC ───────────────────────────────────────────────
+
+_POC_TEMPLATE = Path(__file__).with_name("poc_template.py")
+_POC_MARKER = "POC: dict[str, Any] = {}"
+_POC_SUMMARY_FIELDS = ("id", "title", "class", "severity", "endpoint", "method")
+_POC_STEP_FIELDS = ("id", "method", "url", "headers", "body", "identity", "extract", "expect")
+
+
+def _poc_summary(finding: dict[str, Any]) -> dict[str, str]:
+    return {
+        key: finding[key]
+        for key in _POC_SUMMARY_FIELDS
+        if isinstance(finding.get(key), str) and finding[key]
+    }
+
+
+def _poc_from_recipe(finding: dict[str, Any], recipe: dict[str, Any]) -> dict[str, Any]:
+    verdict = recipe.get("verdict")
+    verdict = verdict if isinstance(verdict, dict) else {}
+    steps = [
+        {key: step[key] for key in _POC_STEP_FIELDS if key in step}
+        for step in recipe.get("steps") or []
+        if isinstance(step, dict) and step.get("id") and step.get("method") and step.get("url")
+    ]
+    return {
+        "finding": _poc_summary(finding),
+        "steps": steps,
+        "vulnerable_if": [c for c in verdict.get("vulnerable_if") or [] if isinstance(c, dict)],
+        "control": [c for c in verdict.get("control") or [] if isinstance(c, dict)],
+    }
+
+
+def _poc_capture_step(capture: Capture) -> dict[str, Any]:
+    """A replay step for a capture: its request, with the identity's session dropped.
+
+    The dropped headers are the ones the store redacts for this capture (standard
+    credential headers plus whichever ones carried this identity's session), so no
+    real credential is written into the script. The triager supplies them again
+    through ``BUGGY_AUTH_<identity>``.
+    """
+    hidden = SENSITIVE_HEADERS | frozenset(capture.redact_headers)
+    headers = {
+        name: value for name, value in capture.request_headers.items() if name.lower() not in hidden
+    }
+    body = capture.request_body.decode("utf-8", "replace") if capture.request_body else ""
+    step: dict[str, Any] = {
+        "id": capture.id,
+        "method": capture.method,
+        "url": capture.url,
+        "headers": headers,
+        "identity": capture.identity,
+    }
+    if body:
+        step["body"] = body
+    return step
+
+
+def _poc_conditions(step_id: str, assertion: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """An assertion's expectations as vulnerable_if conditions on its replayed step."""
+    expect = (assertion or {}).get("expect")
+    expect = expect if isinstance(expect, dict) else {}
+    out: list[dict[str, Any]] = []
+    status = expect.get("status")
+    if status is not None:
+        out.append({"step": step_id, "status": status if isinstance(status, list) else [status]})
+    for needle in expect.get("body_contains") or []:
+        out.append({"step": step_id, "body_contains": needle})
+    for needle in expect.get("body_not_contains") or []:
+        out.append({"step": step_id, "body_not_contains": needle})
+    for key in ("same_as", "differs_from"):
+        if expect.get(key):
+            out.append({"step": step_id, key: expect[key]})
+    return out
+
+
+def _poc_from_captures(finding: dict[str, Any], captures: list[Capture]) -> dict[str, Any]:
+    assertions = {
+        a["capture_id"]: a
+        for a in finding.get("assertions") or []
+        if isinstance(a, dict) and a.get("capture_id")
+    }
+    steps: list[dict[str, Any]] = []
+    vulnerable_if: list[dict[str, Any]] = []
+    for capture in captures:
+        step = _poc_capture_step(capture)
+        steps.append(step)
+        vulnerable_if.extend(_poc_conditions(capture.id, assertions.get(capture.id)))
+    return {
+        "finding": _poc_summary(finding),
+        "steps": steps,
+        "vulnerable_if": vulnerable_if,
+        "control": [],
+    }
+
+
+def to_poc_script(
+    finding: dict[str, Any],
+    captures: list[Capture],
+    recipe_or_probe: dict[str, Any] | None = None,
+) -> str:
+    """A standalone, self-checking ``poc.py`` for ``finding`` (see :mod:`...poc_template`).
+
+    With a recipe (``recipe_or_probe`` is its JSON: steps, verdict) the PoC re-runs
+    the recipe, re-extracting each step's dynamic values and checking its control
+    and vulnerable_if conditions. Without one it replays the finding's cited
+    captures and checks the finding's assertions. Credentials are never embedded.
+    """
+    data = (
+        _poc_from_recipe(finding, recipe_or_probe)
+        if isinstance(recipe_or_probe, dict) and recipe_or_probe.get("steps")
+        else _poc_from_captures(finding, captures)
+    )
+    source = _POC_TEMPLATE.read_text(encoding="utf-8")
+    if _POC_MARKER not in source:
+        raise ValueError("poc_template.py no longer carries its POC marker line")
+    injected = "POC: dict[str, Any] = " + json.dumps(data, indent=4, sort_keys=True)
+    return source.replace(_POC_MARKER, injected, 1)
+
+
 # ── bundle ──────────────────────────────────────────────────────────
 
 
@@ -447,6 +571,7 @@ def bundle(
     capture_ids: Iterable[str],
     *,
     finding: dict[str, Any] | None = None,
+    recipe: dict[str, Any] | None = None,
     ledger_path: Path | None = None,
     redact: bool = True,
 ) -> dict[str, bytes]:
@@ -455,7 +580,9 @@ def bundle(
     The captures are looked up in ``engagement`` only. An id that is not a capture
     of that engagement - unknown, or another engagement's - raises :class:`KeyError`
     naming it. A finding that says it belongs to another engagement is refused with
-    :class:`ExportRefused`. Nothing is written to disk.
+    :class:`ExportRefused`. With a ``finding`` the bundle also carries ``poc.py``, a
+    standalone self-checking proof of concept built from ``recipe`` when given, else
+    from the finding's captures and assertions. Nothing is written to disk.
     """
     ids = list(dict.fromkeys(str(capture_id) for capture_id in capture_ids))
     if not ids:
@@ -481,6 +608,8 @@ def bundle(
         ),
         LEDGER_FILE: _ledger_excerpt(ledger_path, ids),
     }
+    if finding is not None:
+        files[POC_FILE] = to_poc_script(finding, captures, recipe).encode("utf-8")
     manifest: dict[str, Any] = {
         "bundle_format": BUNDLE_FORMAT,
         "engagement": engagement,
@@ -540,10 +669,12 @@ __all__ = [
     "HAR_FILE",
     "LEDGER_FILE",
     "MANIFEST_FILE",
+    "POC_FILE",
     "SCRIPT_FILE",
     "ExportRefused",
     "bundle",
     "to_curl",
     "to_har",
+    "to_poc_script",
     "verify_bundle",
 ]

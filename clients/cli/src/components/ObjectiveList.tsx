@@ -65,7 +65,7 @@ export function parseObjectives(content: string): {
 }
 
 /**
- * Render OPPLAN objectives in Claude Code TODO style.
+ * Render OPPLAN objectives in Claude Code task-list style.
  *
  * Output format:
  *   ⎿  ◼ OBJ-001 Subdomain enumeration

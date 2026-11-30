@@ -65,7 +65,7 @@ def render_bugcrowd_csv(
                 cwe,
                 node.props.get("target") or node.props.get("url") or node.props.get("file") or "",
                 (node.props.get("description") or node.props.get("summary") or "")[:2000],
-                node.props.get("recommendation") or "",
+                node.props.get("remediation") or node.props.get("recommendation") or "",
                 (
                     node.props.get("poc_script_code")
                     or node.props.get("poc_command")
