@@ -8,8 +8,8 @@ positive result is queued, re-proven and graded there, by code.
 
 Only what cannot change state is planned:
 
-* query-string parameters of ``GET`` requests, never a body, a header, a
-  cookie or a path segment;
+* query-string parameters of ``GET`` requests, and path segments (for the
+  probes that can inject one), never a body, a header or a cookie;
 * never a parameter that looks like a credential (hint ``auth-like``, or an
   example the pipeline redacted);
 * only probes whose requests are read-only: ``sqli`` (no time payloads),
@@ -42,10 +42,16 @@ from collections import defaultdict
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
-DEFAULT_BUDGET = 40
+from buggy.findings.model import normalize_endpoint
+
+DEFAULT_BUDGET = 120
 MAX_BUDGET = 500
-#: The same parameter name on one host is probed on at most this many URLs.
+#: The same parameter name on one endpoint (its route template, ids collapsed)
+#: is probed on at most this many URLs. Distinct endpoints that share a common
+#: name (``/api/users?id`` and ``/api/orders?id``) are each probed.
 MAX_URLS_PER_NAME = 2
+#: Probes that can inject a path segment (the others take only query/body/form).
+PATH_PROBES = frozenset({"path_traversal", "rfi", "open_redirect", "xss_reflected"})
 MAX_SERVICES = 10
 MAX_GRAPHQL = 5
 #: Pages that get a ``clickjacking`` run, at most.
@@ -125,6 +131,43 @@ def _query_parameters(records: list[dict[str, Any]]) -> dict[str, list[dict[str,
     return by_url
 
 
+def _path_placeholder_url(url: str, name: str, example: str) -> str | None:
+    """A URL whose path carries the ``{name}`` placeholder the path probes substitute.
+
+    A declared operation already has it (``/files/{id}``); a crawled URL has a
+    concrete segment, which is turned back into the placeholder (recon stored
+    that segment as the example).
+    """
+    base = url.split("#", 1)[0].split("?", 1)[0]
+    if "{" + name + "}" in base:
+        return base
+    if not example:
+        return None
+    segments = base.split("/")
+    if example not in segments:
+        return None
+    segments[len(segments) - 1 - segments[::-1].index(example)] = "{" + name + "}"
+    return "/".join(segments)
+
+
+def _path_parameters(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Path parameters, each ``{"url"`` (with its placeholder) ``, "name", "example", "hints"}``."""
+    out: list[dict[str, Any]] = []
+    for record in records:
+        attrs = _attrs(record)
+        url = _http_url(attrs.get("url"))
+        name = str(attrs.get("name") or "")
+        if not url or not name or attrs.get("location") != "path":
+            continue
+        example = str(attrs.get("example") or "")
+        placeholder = _path_placeholder_url(url, name, example)
+        if placeholder is None:
+            continue
+        hints = [str(h) for h in attrs.get("hints") or [] if isinstance(h, str)]
+        out.append({"url": placeholder, "name": name, "example": example, "hints": hints})
+    return out
+
+
 def _with_siblings(url: str, parameters: list[dict[str, Any]], target: str, value: str) -> str:
     """The URL with the target parameter and its siblings' known values in the query.
 
@@ -139,9 +182,23 @@ def _with_siblings(url: str, parameters: list[dict[str, Any]], target: str, valu
     return f"{url}?{urlencode(pairs)}"
 
 
+def _reason(kind: str, parameter: dict[str, Any]) -> str:
+    hints = parameter["hints"]
+    return f"{kind} parameter {parameter['name']!r}" + (f" ({', '.join(hints)})" if hints else "")
+
+
 def _parameter_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
-    per_name: dict[tuple[str, str, str], int] = defaultdict(int)
+    per_endpoint: dict[tuple[str, str, str], int] = defaultdict(int)
+
+    def within_cap(url: str, name: str, probe: str) -> bool:
+        """The same name on one route template is probed on at most MAX_URLS_PER_NAME URLs."""
+        key = (normalize_endpoint(url), name, probe)
+        if per_endpoint[key] >= MAX_URLS_PER_NAME:
+            return False
+        per_endpoint[key] += 1
+        return True
+
     by_url = _query_parameters(records)
     for url in sorted(by_url):
         host = urlsplit(url).netloc.lower()
@@ -149,10 +206,8 @@ def _parameter_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if parameter["example"] == REDACTED:
                 continue
             for probe in probes_for(parameter["hints"]):
-                key = (host, parameter["name"], probe)
-                if per_name[key] >= MAX_URLS_PER_NAME:
+                if not within_cap(url, parameter["name"], probe):
                     continue
-                per_name[key] += 1
                 value = parameter["example"] or DEFAULT_VALUE.get(probe, "test")
                 steps.append(
                     {
@@ -164,10 +219,28 @@ def _parameter_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                             "method": "GET",
                             "location": "query",
                         },
-                        "why": f"query parameter {parameter['name']!r}"
-                        + (f" ({', '.join(parameter['hints'])})" if parameter["hints"] else ""),
+                        "why": _reason("query", parameter),
                     }
                 )
+    for parameter in _path_parameters(records):
+        url, host = parameter["url"], urlsplit(parameter["url"]).netloc.lower()
+        for probe in probes_for(parameter["hints"]):
+            if probe not in PATH_PROBES or not within_cap(url, parameter["name"], probe):
+                continue
+            steps.append(
+                {
+                    "probe": probe,
+                    "host": host,
+                    "params": {
+                        "url": url,
+                        "parameter": parameter["name"],
+                        "method": "GET",
+                        "location": "path",
+                        "value": parameter["example"] or DEFAULT_VALUE.get(probe, "test"),
+                    },
+                    "why": _reason("path", parameter),
+                }
+            )
     return steps
 
 
