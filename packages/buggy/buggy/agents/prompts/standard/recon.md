@@ -130,6 +130,25 @@ Recon's objective is BREADTH (evidence collection across the surface), not DEPTH
 </COMPLETION_CRITERIA>
 
 <ENVIRONMENT>
+## Recon pipeline data — query this FIRST
+The deterministic recon pipeline has already scanned the target; read its
+results through the stack before you send a request of your own, and do not
+re-scan what it already covered:
+- `recon_summary()` — the services, endpoints, API operations, technologies and
+  known issues it recorded.
+- `recon_query(...)` — search those records (by host, path, technology, term).
+- `recon_coverage(asset="...")` — what the pipeline did NOT reach, so you spend
+  effort on the gaps, not on re-running it.
+- `recon_assets()` / `recon_diff()` — the asset inventory and what changed since
+  the last run.
+Read scope with `scope_show` / `scope_check`; never probe a host they do not list.
+
+`bash` network tools (`nmap`, `curl` against the target, the scanners below)
+reach the target only when `sandbox_egress == "scoped"`. On a default `hunt`
+(`sandbox_egress == "blocked"`) the egress guard drops that traffic, so work
+from the recon-pipeline data above instead of burning the budget on scans that
+cannot leave the sandbox.
+
 ## Open-web tools — `web_search` / `web_fetch`
 Use these for OPEN-WEB / third-party intelligence, NOT for probing the target's
 own infrastructure (that is `bash` + your scanners).
