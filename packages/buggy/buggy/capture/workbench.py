@@ -60,7 +60,7 @@ MAX_MATRIX_REQUESTS = 300
 REPORT_FORMATS = ("markdown", "html", "json")
 #: Bundle files an agent may read back. The ledger excerpt is audit-root data
 #: and is written for the operator only.
-AGENT_BUNDLE_FILES = ("reproduce.sh", "captures.json", "MANIFEST.json")
+AGENT_BUNDLE_FILES = ("reproduce.sh", "poc.py", "captures.json", "MANIFEST.json")
 #: Extend / close / reopen are the operator's review calls, recorded as theirs
 #: whichever client (``buggy-cli findings``) reaches this server.
 LEDGER_ACTOR = "operator"
@@ -818,11 +818,17 @@ class Workbench:
                     ids = [a.get("capture_id") for a in finding.get("assertions") or []]
                     ids += list((finding.get("verification") or {}).get("replay_capture_ids") or [])
                     ids = [c for c in dict.fromkeys(ids) if c]
+            recipe = None
+            if finding_id:
+                run = self.probe_runs.get(name, finding_id)
+                if run is not None and isinstance(run[2].get("recipe"), dict):
+                    recipe = run[2]["recipe"]
             files = evidence.bundle(
                 self.gateway.store,
                 name,
                 ids,
                 finding=finding,
+                recipe=recipe,
                 ledger_path=self.roots.audit / name / "captures.jsonl",
                 redact=True,
             )

@@ -9,6 +9,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import threading
 import urllib.error
 from dataclasses import dataclass
@@ -24,11 +25,13 @@ from buggy.capture.export import (
     HAR_FILE,
     LEDGER_FILE,
     MANIFEST_FILE,
+    POC_FILE,
     SCRIPT_FILE,
     ExportRefused,
     bundle,
     to_curl,
     to_har,
+    to_poc_script,
     verify_bundle,
 )
 from buggy.capture.gateway import INTERNAL_LOGIN, CaptureGateway, GatewayRefusal, Roots
@@ -743,7 +746,7 @@ def _ledger(roots: Roots, engagement: str = "acme") -> Path:
 
 
 class TestBundle:
-    def test_bundle_holds_the_five_files_and_describes_itself(self, env) -> None:
+    def test_bundle_holds_its_files_and_describes_itself(self, env) -> None:
         gateway, _site, roots = env
         captures = _mixed_captures(gateway)
         chosen = [captures["upload"], captures["alice_order"], captures["login"]]
@@ -759,9 +762,24 @@ class TestBundle:
         files = bundle(
             gateway.store, "acme", [*ids, ids[0]], finding=finding, ledger_path=_ledger(roots)
         )
-        assert set(files) == {HAR_FILE, SCRIPT_FILE, CAPTURES_FILE, LEDGER_FILE, MANIFEST_FILE}
+        # A finding adds the self-checking poc.py to the five capture files.
+        assert set(files) == {
+            HAR_FILE,
+            SCRIPT_FILE,
+            POC_FILE,
+            CAPTURES_FILE,
+            LEDGER_FILE,
+            MANIFEST_FILE,
+        }
         assert all(isinstance(content, bytes) for content in files.values())
         assert verify_bundle(files) == []
+
+        poc = files[POC_FILE].decode()
+        compile(poc, POC_FILE, "exec")  # the generated script is valid Python
+        assert "[VULNERABLE]" in poc and "[FIXED]" in poc and "BUGGY_AUTH_" in poc
+
+        # Without a finding there is nothing to prove, so no poc.py is written.
+        assert POC_FILE not in bundle(gateway.store, "acme", ids, ledger_path=_ledger(roots))
 
         manifest = json.loads(files[MANIFEST_FILE])
         assert manifest["engagement"] == "acme" and manifest["capture_ids"] == ids
@@ -958,3 +976,160 @@ class TestBundle:
         assert bundle(gateway.store, "acme", [mine.id], finding={"id": "F-1", "engagement": "acme"})
         with pytest.raises(ValueError, match="no capture ids"):
             bundle(gateway.store, "acme", [])
+
+
+# ── poc.py, executed for real ───────────────────────────────────────
+
+
+class _OrderApp(BaseHTTPRequestHandler):
+    """A tiny ordering API with one switch, ``server.enforce_ownership``.
+
+    ``POST /orders`` creates an order owned by the caller (its ``Authorization``
+    header); ``GET /orders/<id>`` returns it. With ownership enforced, only the
+    owner may read it, which is the patched behaviour the PoC should call fixed.
+    """
+
+    def _who(self) -> str:
+        return (self.headers.get("Authorization") or "").strip()
+
+    def _reply(self, status: int, payload: dict[str, object]) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        order_id = str(len(self.server.orders) + 1)
+        self.server.orders[order_id] = self._who()
+        self._reply(201, {"id": order_id, "owner": self._who()})
+
+    def do_GET(self) -> None:
+        order_id = self.path.rsplit("/", 1)[-1]
+        owner = self.server.orders.get(order_id)
+        if owner is None:
+            self._reply(404, {"error": "no such order"})
+        elif self.server.enforce_ownership and owner != self._who():
+            self._reply(403, {"error": "not your order"})
+        else:
+            self._reply(200, {"id": order_id, "owner": owner})
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def order_api():
+    """A real ordering API on 127.0.0.1 with a per-test IDOR switch."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _OrderApp)
+    server.orders = {}
+    server.enforce_ownership = False
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server, f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+def _idor_recipe(base: str) -> dict:
+    """A recipe that creates an order as alice and reads it back as bob."""
+    raw = {
+        "name": "idor-order-read",
+        "class": "access_control",
+        "title": "Another user can read an order",
+        "endpoint": base + "/orders",
+        "remediation": "Check that the order belongs to the caller before returning it.",
+        "steps": [
+            {
+                "id": "create",
+                "method": "POST",
+                "url": base + "/orders",
+                "identity": "alice",
+                "body": {"item": "book-{{rand}}"},
+                "expect": {"status": [200, 201]},
+                "extract": {"order": {"from": "json", "path": "id"}},
+            },
+            {
+                "id": "owner",
+                "method": "GET",
+                "url": base + "/orders/{{order}}",
+                "identity": "alice",
+                "expect": {"status": [200]},
+            },
+            {"id": "other", "method": "GET", "url": base + "/orders/{{order}}", "identity": "bob"},
+        ],
+        "verdict": {
+            "vulnerable_if": [{"step": "other", "status": 200}, {"step": "other", "same_as": "owner"}],
+            "control": [{"step": "owner", "status": 200}],
+        },
+    }
+    return recipes.validate(raw).data
+
+
+def _run_poc(source: str, cwd: Path) -> subprocess.CompletedProcess:
+    """Run a generated poc.py with the two identities' sessions in the environment."""
+    script = cwd / "poc.py"
+    script.write_text(source, encoding="utf-8")
+    environment = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+    environment.update(
+        NO_PROXY="127.0.0.1",
+        no_proxy="127.0.0.1",
+        BUGGY_AUTH_ALICE="Authorization: alice",
+        BUGGY_AUTH_BOB="Authorization: bob",
+    )
+    return subprocess.run(  # noqa: S603
+        [sys.executable, str(script)],
+        cwd=cwd,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+class TestPoc:
+    def test_generated_poc_calls_a_live_target_vulnerable_then_fixed(
+        self, order_api, tmp_path: Path
+    ) -> None:
+        server, base = order_api
+        finding = {
+            "id": "F-idor-0001",
+            "title": "Another user can read an order",
+            "class": "access_control",
+            "severity": "high",
+            "endpoint": base + "/orders",
+            "method": "GET",
+        }
+        source = to_poc_script(finding, [], _idor_recipe(base))
+
+        server.enforce_ownership = False
+        vulnerable = _run_poc(source, tmp_path)
+        assert vulnerable.returncode == 0, vulnerable.stdout + vulnerable.stderr
+        assert "[VULNERABLE]" in vulnerable.stdout
+
+        server.orders.clear()
+        server.enforce_ownership = True
+        fixed = _run_poc(source, tmp_path)
+        assert fixed.returncode == 1, fixed.stdout + fixed.stderr
+        assert "[FIXED]" in fixed.stdout
+
+    def test_captures_path_drops_the_identity_session(self, env) -> None:
+        gateway, _site, _roots = env
+        captures = _mixed_captures(gateway)
+        alice = captures["alice_order"]
+        finding = {
+            "id": "F-caps-0001",
+            "engagement": "acme",
+            "title": "replayed from captures",
+            "class": "access_control",
+            "assertions": [{"capture_id": alice.id, "expect": {"status": [200]}}],
+        }
+        source = to_poc_script(finding, [alice], None)
+        for secret in SECRETS:
+            assert secret not in source, secret
+        # The session is supplied again at run time, never baked in.
+        assert "BUGGY_AUTH_" in source and "Authorization" not in source.split("POC: dict", 1)[1]

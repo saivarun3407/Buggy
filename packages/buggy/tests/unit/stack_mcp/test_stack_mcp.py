@@ -632,6 +632,13 @@ def test_recipes_round_trip_through_the_agent_wrappers(stack) -> None:
     assert verified["finding"]["status"] == "exploit_verified", verified
     assert verified["finding"]["source"] == "recipe:greeting-open"
 
+    # The evidence bundle's poc.py is built from the recipe that proved the finding,
+    # so it re-extracts "who" each run rather than replaying a stale capture.
+    exported = _call(stack_mcp.evidence_export, finding_id=ran["finding_id"])
+    assert exported["ok"], exported
+    poc = exported["files"]["poc.py"]
+    assert '"who"' in poc and "[VULNERABLE]" in poc and "BUGGY_AUTH_" in poc
+
     outside = {**recipe, "name": "outside", "endpoint": "https://evil.example/greeting"}
     outside["steps"] = [{**recipe["steps"][0], "url": "https://evil.example/greeting"}]
     outside["verdict"] = {

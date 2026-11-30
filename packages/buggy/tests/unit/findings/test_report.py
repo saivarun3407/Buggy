@@ -554,6 +554,11 @@ class TestReproduction:
         assert "Sent as identity 'bob'" in item["reproduction"][1]["curl"]
         assert ORDER in item["reproduction"][1]["curl"]
 
+    def test_reproduction_names_the_self_checking_poc(self) -> None:
+        report = make()
+        for rendered in (to_markdown(report), to_html(report)):
+            assert "standalone poc" in rendered and "evidence bundle" in rendered
+
     def test_single_request_steps_are_generated_from_its_assertion(self) -> None:
         item = next(f for f in make()["findings"] if f["id"] == SQLI["id"])
         assert [step["text"] for step in item["reproduction"]] == [

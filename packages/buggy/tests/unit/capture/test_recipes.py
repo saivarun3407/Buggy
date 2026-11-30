@@ -499,6 +499,20 @@ class TestTwoAccounts:
         assert captures[2].identity == "bob" and captures[3].identity == ""
         assert captures[1].note == "recipe order-read-by-other step owner"
 
+    def test_evidence_export_builds_a_recipe_derived_poc(self, env) -> None:
+        result = run(env, order_recipe())
+        finding_id = result["finding_id"]
+        assert env.bench.finding_verify("acme", finding_id)["finding"]["status"] == (
+            "exploit_verified"
+        )
+        exported = env.bench.evidence_export("acme", "[]", finding_id)
+        assert exported["ok"], exported
+        poc = exported["files"]["poc.py"]
+        # The PoC is built from the recipe that proved the finding, so it re-extracts
+        # "order" and re-runs the "other" step rather than replaying stale captures.
+        assert '"order"' in poc and '"other"' in poc and '"extract"' in poc
+        assert "[VULNERABLE]" in poc and "[FIXED]" in poc and "BUGGY_AUTH_" in poc
+
     def test_not_vulnerable_when_bob_is_refused(self, env) -> None:
         env.shop.broken = False
         result = run(env, order_recipe())

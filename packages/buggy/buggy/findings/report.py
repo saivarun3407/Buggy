@@ -61,6 +61,14 @@ WINDOW_CHARS = 1500
 #: Body characters a proof step reads from a capture before cutting its window.
 _STEP_BODY_CHARS = 64 * 1024
 
+#: What the reproduction section tells the reader about the self-checking script
+#: ``evidence_export`` writes next to these curl commands.
+_POC_NOTE = (
+    "A standalone poc.py in this finding's evidence bundle re-runs these steps, "
+    "re-extracts the dynamic values and prints [VULNERABLE] or [FIXED] (exit 0 or 1). "
+    "It reads each identity's session from BUGGY_AUTH_<IDENTITY> and needs only Python 3."
+)
+
 #: Status of a finding the verifier re-proved but the grader held or discarded:
 #: it is proven, but not a reportable finding, so it sits with the unverified
 #: items rather than the findings.
@@ -831,6 +839,8 @@ def to_markdown(report: Report) -> str:
             out.append("")
             if step["curl"]:
                 out.extend([md_code(step["curl"]), ""])
+        if item["reproduction"]:
+            out.extend([md_text(_POC_NOTE), ""])
         out.extend(["", "#### Proof", ""])
         if not item["proof"]:
             out.append("No replay capture is recorded.")
@@ -1072,6 +1082,8 @@ def to_html(report: Report) -> str:
             parts.append(f"<p>{_h(step['text'])}</p>")
             if step["curl"]:
                 parts.append(f"<pre>{_h(step['curl'])}</pre>")
+        if item["reproduction"]:
+            parts.append(f'<p class="muted">{_h(_POC_NOTE)}</p>')
         parts.append("<h4>Proof</h4>")
         if not item["proof"]:
             parts.append("<p>No replay capture is recorded.</p>")

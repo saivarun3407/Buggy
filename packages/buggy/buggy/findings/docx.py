@@ -433,6 +433,14 @@ def _finding(
             "(one curl command per captured request, credentials replaced by placeholders)",
         )
     )
+    out.append(
+        _label(
+            "Proof-of-concept script",
+            "poc.py in the same bundle: a standalone, zero-dependency script that re-runs the "
+            "steps, re-extracts the dynamic values and prints [VULNERABLE] or [FIXED]. It reads "
+            "each identity's session from BUGGY_AUTH_<IDENTITY> and never carries a credential",
+        )
+    )
     image = images.get(fid)
     if image is not None:
         size = _png_size(image)

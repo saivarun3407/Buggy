@@ -258,6 +258,7 @@ def test_sections_evidence_and_unproven_items() -> None:
     assert (
         CAPTURES["rp-sql"].response_sha256 in text and "rp-sql" in text and "reproduce.sh" in text
     )
+    assert "poc.py in the same bundle" in text and "BUGGY_AUTH_<IDENTITY>" in text
     assert f"audit/{ENG}/evidence/{SQLI['id']}/" in text
     assert "proof.webm: a recording of the recorded exchange" in text
     not_proven = text[text.index("Not proven\n") :]

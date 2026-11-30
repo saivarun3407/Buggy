@@ -1,0 +1,297 @@
+"""Standalone self-checking proof-of-concept runner for one finding.
+
+This module is both real code, unit-tested in-process, and the template whose
+source :func:`buggy.capture.export.to_poc_script` copies into each finding's
+``poc.py`` with ``POC`` filled in. A generated ``poc.py`` is zero-dependency: it
+imports only the standard library, so a triager can run it with nothing but
+Python 3. It re-sends the steps that proved the finding, re-extracts the dynamic
+values each step needs from the last response (no hard-coded ids), checks the
+recipe's control and vulnerable_if conditions, prints ``[VULNERABLE]`` or
+``[FIXED]`` and exits ``0`` or ``1`` (``2`` when a control or a precondition
+could not be met, so the check is inconclusive).
+
+Credentials are never baked in. For each identity the steps use, set
+``BUGGY_AUTH_<IDENTITY>`` (upper case) to the header line(s) that authenticate
+it, one ``Name: value`` per line, e.g. ``BUGGY_AUTH_ALICE='Cookie: session=...'``.
+"""
+
+from __future__ import annotations
+
+import base64
+import difflib
+import json
+import os
+import re
+import secrets
+import string
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter
+from typing import Any
+
+# export.to_poc_script replaces the next line with the finding's data.
+POC: dict[str, Any] = {}
+
+_PIPES = {
+    "urlencode": lambda v: urllib.parse.quote(v, safe=""),
+    "b64": lambda v: base64.b64encode(v.encode()).decode("ascii"),
+    "b64url": lambda v: base64.urlsafe_b64encode(v.encode()).rstrip(b"=").decode("ascii"),
+    "json": lambda v: json.dumps(v)[1:-1],
+    "lower": str.lower,
+    "upper": str.upper,
+}
+_PLACEHOLDER = re.compile(r"\{\{(.*?)\}\}", re.DOTALL)
+_MAX_VALUE = 4096
+_SCAN = 256 * 1024
+_SAME_AS_MIN = 0.95
+_DIFFERS_BELOW = 0.80
+_TIMEOUT = 30
+
+
+def builtins() -> dict[str, str]:
+    alphabet = string.ascii_lowercase + string.digits
+    return {"rand": "".join(secrets.choice(alphabet) for _ in range(8)), "ts": str(int(time.time()))}
+
+
+def render(template: str, variables: dict[str, str]) -> str:
+    def replace(match: re.Match[str]) -> str:
+        parts = [part.strip() for part in match.group(1).split("|")]
+        value = variables.get(parts[0], "")
+        for pipe in parts[1:]:
+            transform = _PIPES.get(pipe)
+            if transform is not None:
+                value = transform(value)
+        return value
+
+    return _PLACEHOLDER.sub(replace, template)
+
+
+def render_body(body: Any, variables: dict[str, str]) -> Any:
+    if isinstance(body, str):
+        return render(body, variables)
+    if isinstance(body, dict):
+        return {render(str(k), variables): render_body(v, variables) for k, v in body.items()}
+    if isinstance(body, list):
+        return [render_body(item, variables) for item in body]
+    return body
+
+
+def json_path(document: Any, path: str) -> tuple[bool, Any]:
+    cursor = document
+    for part in path.split(".") if path else []:
+        if isinstance(cursor, dict) and part in cursor:
+            cursor = cursor[part]
+        elif isinstance(cursor, list) and part.lstrip("-").isdigit():
+            index = int(part)
+            if not -len(cursor) <= index < len(cursor):
+                return False, None
+            cursor = cursor[index]
+        else:
+            return False, None
+    return True, cursor
+
+
+def _loads(body: str) -> Any:
+    try:
+        return json.loads(body)
+    except ValueError:
+        return None
+
+
+def _as_value(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, sort_keys=True)
+
+
+def _leaves(document: Any, path: str = "") -> list[tuple[str, str]]:
+    if isinstance(document, dict):
+        if not document:
+            return [(path, "{}")]
+        return [leaf for k, v in document.items() for leaf in _leaves(v, f"{path}/{k}")]
+    if isinstance(document, list):
+        if not document:
+            return [(path, "[]")]
+        return [leaf for n, v in enumerate(document) for leaf in _leaves(v, f"{path}/{n}")]
+    return [(path, json.dumps(document, sort_keys=True))]
+
+
+def _json_similarity(left: str, right: str) -> float | None:
+    a, b = _loads(left), _loads(right)
+    if not isinstance(a, (dict, list)) or not isinstance(b, (dict, list)):
+        return None
+    first, second = Counter(_leaves(a)), Counter(_leaves(b))
+    total = max(sum(first.values()), sum(second.values()))
+    return sum((first & second).values()) / total if total else 1.0
+
+
+def similarity(left: str, right: str) -> float:
+    left, right = left[:20000], right[:20000]
+    if left == right:
+        return 1.0
+    structured = _json_similarity(left, right)
+    if structured is not None:
+        return round(structured, 3)
+    matcher = difflib.SequenceMatcher(None, left, right, autojunk=False)
+    upper = matcher.quick_ratio()
+    if upper < 0.5:
+        return round(upper, 3)
+    if len(left) > 4000 or len(right) > 4000:
+        left_lines, right_lines = left.splitlines(), right.splitlines()
+        if min(len(left_lines), len(right_lines)) >= 30:
+            matcher = difflib.SequenceMatcher(None, left_lines, right_lines, autojunk=False)
+        else:
+            matcher = difflib.SequenceMatcher(None, left[:4000], right[:4000], autojunk=False)
+    return round(matcher.ratio(), 3)
+
+
+def extract(rule: dict[str, str], response: dict[str, Any]) -> str | None:
+    source = rule["from"]
+    if source == "status":
+        return None if response["status"] is None else str(response["status"])
+    if source == "header":
+        wanted = rule["name"].lower()
+        for name, value in response["headers"].items():
+            if name.lower() == wanted:
+                return value.split("\n")[0][:_MAX_VALUE]
+        return None
+    if source == "json":
+        found, value = json_path(_loads(response["body"]), rule["path"])
+        return _as_value(value)[:_MAX_VALUE] if found and value is not None else None
+    match = re.search(rule["pattern"], response["body"][:_SCAN])
+    if match is None:
+        return None
+    return (match.group(1) if match.groups() else match.group(0) or "")[:_MAX_VALUE]
+
+
+def condition_holds(
+    condition: dict[str, Any], responses: dict[str, dict[str, Any]], variables: dict[str, str]
+) -> bool:
+    response = responses.get(condition["step"])
+    if response is None or response["status"] is None:
+        return False
+    body = response["body"][:_SCAN]
+    if "status" in condition:
+        return response["status"] in condition["status"]
+    if "body_contains" in condition:
+        return render(condition["body_contains"], variables) in body
+    if "body_not_contains" in condition:
+        return render(condition["body_not_contains"], variables) not in body
+    if "same_as" in condition:
+        other = responses.get(condition["same_as"])
+        return other is not None and other["status"] is not None and (
+            similarity(body, other["body"][:_SCAN]) >= _SAME_AS_MIN
+        )
+    if "differs_from" in condition:
+        other = responses.get(condition["differs_from"])
+        return other is not None and other["status"] is not None and (
+            similarity(body, other["body"][:_SCAN]) < _DIFFERS_BELOW
+            or response["status"] != other["status"]
+        )
+    found, value = json_path(_loads(body), condition["json"])
+    if not found:
+        return False
+    if "equals" in condition:
+        return value == condition["equals"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return value > condition["gt"] if "gt" in condition else value < condition["lt"]
+
+
+def expect_failure(
+    expect: dict[str, Any], response: dict[str, Any], variables: dict[str, str]
+) -> str:
+    if "status" in expect and response["status"] not in expect["status"]:
+        wanted = " or ".join(str(code) for code in expect["status"])
+        return f"status {response['status']}, expected {wanted}"
+    body = response["body"][:_SCAN]
+    for index, needle in enumerate(expect.get("body_contains") or []):
+        if render(needle, variables) not in body:
+            return f"the body does not contain body_contains[{index}]"
+    for index, needle in enumerate(expect.get("body_not_contains") or []):
+        if render(needle, variables) in body:
+            return f"the body contains body_not_contains[{index}]"
+    return ""
+
+
+def auth_headers(identity: str) -> list[tuple[str, str]]:
+    """The ``Name: value`` header lines in ``BUGGY_AUTH_<IDENTITY>``; empty when unset."""
+    if not identity:
+        return []
+    out: list[tuple[str, str]] = []
+    for line in os.environ.get("BUGGY_AUTH_" + identity.upper(), "").splitlines():
+        name, sep, value = line.partition(":")
+        if sep and name.strip():
+            out.append((name.strip(), value.strip()))
+    return out
+
+
+def send(step: dict[str, Any], variables: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+    url = render(step["url"], variables)
+    headers = {name: render(value, variables) for name, value in (step.get("headers") or {}).items()}
+    raw_body = step.get("body")
+    data: bytes | None = None
+    if isinstance(raw_body, str):
+        data = render(raw_body, variables).encode("utf-8")
+    elif raw_body is not None:
+        data = json.dumps(render_body(raw_body, variables)).encode("utf-8")
+        if not any(name.lower() == "content-type" for name in headers):
+            headers["Content-Type"] = "application/json"
+    for name, value in auth_headers(step.get("identity") or ""):
+        headers[name] = value
+    request = urllib.request.Request(url, data=data, method=str(step["method"]).upper())
+    for name, value in headers.items():
+        request.add_header(name, value)
+    try:
+        with urllib.request.urlopen(request, timeout=_TIMEOUT) as response:  # noqa: S310
+            return _response(response.status, response.headers, response.read()), ""
+    except urllib.error.HTTPError as error:
+        return _response(error.code, error.headers, error.read()), ""
+    except (urllib.error.URLError, OSError) as error:
+        return None, str(error)
+
+
+def _response(status: int | None, headers: Any, body: bytes) -> dict[str, Any]:
+    return {
+        "status": status,
+        "headers": {name: value for name, value in headers.items()},
+        "body": body.decode("utf-8", "replace"),
+    }
+
+
+def main() -> int:
+    finding = POC.get("finding") or {}
+    print(f"PoC for {finding.get('id', '?')}: {finding.get('title', '')}")
+    variables = builtins()
+    responses: dict[str, dict[str, Any]] = {}
+    for step in POC.get("steps") or []:
+        response, error = send(step, variables)
+        if response is None:
+            print(f"[INCONCLUSIVE] step {step['id']} could not be sent: {error}")
+            return 2
+        responses[step["id"]] = response
+        why = expect_failure(step.get("expect") or {}, response, variables)
+        if why:
+            print(f"[INCONCLUSIVE] step {step['id']} did not behave as expected: {why}")
+            return 2
+        for name, rule in (step.get("extract") or {}).items():
+            value = extract(rule, response)
+            if value is None:
+                print(f"[INCONCLUSIVE] step {step['id']}: could not extract {name} ({rule['from']})")
+                return 2
+            variables[name] = value
+    for condition in POC.get("control") or []:
+        if not condition_holds(condition, responses, variables):
+            print(f"[INCONCLUSIVE] a control did not hold on step {condition['step']}")
+            return 2
+    for condition in POC.get("vulnerable_if") or []:
+        if not condition_holds(condition, responses, variables):
+            print(f"[FIXED] step {condition['step']} no longer matches: the finding does not reproduce.")
+            return 1
+    print(f"[VULNERABLE] {finding.get('title', 'the finding reproduces')}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
