@@ -44,6 +44,7 @@ const (
 	claudeBinary  = "claude"
 	bridgeServer  = "buggy"
 	agentRunner   = "claude-code"
+	runnerLiteLLM = "litellm"
 	pointerEnvKey = "BUGGY_HUNT_POINTER"
 
 	// webSearchTool is Claude Code's built-in web search, the only built-in
@@ -105,6 +106,7 @@ var engagementName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$`)
 var (
 	claudeLookPath = exec.LookPath
 	runClaudeFn    = runClaude
+	runLiteLLMFn   = runLiteLLMSkeptic
 	finalizeHuntFn = finalizeHunt
 	bridgeStatusFn = bridgeStatus
 )
@@ -118,9 +120,13 @@ var (
 )
 
 // disproverModelHelp is the help of --disprover-model on `buggy agent`/`buggy hunt`.
+// It states the routing rule chooseDisprover applies.
 const disproverModelHelp = "Run the disprover (skeptic) session on this model instead of the " +
 	"agent's, so a shared model blind spot does not survive triage; falls back to " +
-	"$BUGGY_DISPROVER_MODEL"
+	"$BUGGY_DISPROVER_MODEL. A LiteLLM model ID (provider/model, e.g. openai/gpt-5.5) runs it " +
+	"in the operator container through the stack's LiteLLM proxy; any other name is a Claude " +
+	"Code model (claude --model). Without the claude command the disprover runs through " +
+	"LiteLLM, on the analyst model unless a LiteLLM ID is given"
 
 // disproverModel is the model the skeptic runs on: the flag, else the env, else
 // empty (the agent's own model).
@@ -129,6 +135,33 @@ func disproverModel(flag string) string {
 		return flag
 	}
 	return os.Getenv("BUGGY_DISPROVER_MODEL")
+}
+
+// disprover is who runs the skeptic session and on which model.
+type disprover struct {
+	Model string // "": the runner's default model
+	// LiteLLM runs it in the operator container through the stack's LiteLLM
+	// proxy (python -m buggy.agent_bridge --role skeptic --llm), not Claude Code.
+	LiteLLM bool
+}
+
+// chooseDisprover is the disprover's routing rule (disproverModelHelp):
+//  1. a LiteLLM model ID (provider/model: it has a "/") runs on LiteLLM;
+//  2. otherwise Claude Code runs it when `claude` is installed (--model passed on);
+//  3. otherwise LiteLLM runs it on its default model, so a host without Claude
+//     Code still gets the pass; a Claude Code model name cannot run there.
+func chooseDisprover(model string, claude bool) (disprover, error) {
+	switch {
+	case strings.Contains(model, "/"):
+		return disprover{Model: model, LiteLLM: true}, nil
+	case claude:
+		return disprover{Model: model}, nil
+	case model != "":
+		return disprover{}, fmt.Errorf("--disprover-model %q is a Claude Code model, but the `claude` "+
+			"command is not installed: give a LiteLLM model ID (provider/model, e.g. "+
+			"openai/gpt-5.5) or install Claude Code", model)
+	}
+	return disprover{LiteLLM: true}, nil
 }
 
 var agentCmd = &cobra.Command{
@@ -202,6 +235,9 @@ type claudeRun struct {
 	// for the disprover, so it can judge findings on a different model than the
 	// one that produced them (--disprover-model / BUGGY_DISPROVER_MODEL).
 	Model string
+	// LiteLLM runs this skeptic session on a LiteLLM model (runLiteLLMSkeptic)
+	// instead of Claude Code.
+	LiteLLM bool
 }
 
 // bridgeEnv is what the bridge container is told about this run.
@@ -408,9 +444,33 @@ func runClaude(c *compose.Compose, slug string, run claudeRun, recordsDir string
 	cmd := exec.Command(claudeBinary, claudeArgsFor(path, run)...)
 	cmd.Dir = dir // an empty folder: no project settings or files of another project apply
 	cmd.Stdin = nil
+	cmd.Stderr = os.Stderr
+	return runSessionCommand(cmd)
+}
+
+// runLiteLLMSkeptic runs the disprover in a one-off operator container on a
+// LiteLLM model: the bridge drives the model over the skeptic's tools itself
+// and prints the session's result in Claude Code's --output-format json shape.
+func runLiteLLMSkeptic(c *compose.Compose, slug string, run claudeRun, recordsDir string) (claudeResult, error) {
+	command := []string{"python", "-m", "buggy.agent_bridge", "--engagement", slug, "--role", roleSkeptic, "--llm"}
+	if run.Model != "" {
+		command = append(command, "--model", run.Model)
+	}
+	cmd := bridgeCommand(c, run.bridgeEnv(), recordsDir, command...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr // the bridge logs a lot at import; shown only on failure
+	res, err := runSessionCommand(cmd)
+	if err != nil {
+		return res, fmt.Errorf("%w: %s", err, stderrTail(&stderr))
+	}
+	return res, nil
+}
+
+// runSessionCommand runs one session, prints its final text and returns what it
+// reported on stdout (Claude Code's --output-format json) with its wall time.
+func runSessionCommand(cmd *exec.Cmd) (claudeResult, error) {
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = os.Stderr
 	started := time.Now()
 	runErr := cmd.Run()
 	res, ok := parseClaudeOutput(stdout.Bytes())
@@ -458,9 +518,8 @@ type agentStageOptions struct {
 	Attempts     int
 	// AuditDir is the host's audit root; the agent records go in <AuditDir>/<engagement>/agent.
 	AuditDir string
-	// DisproverModel runs the skeptic session on a different model than the
-	// agent (--disprover-model / BUGGY_DISPROVER_MODEL); empty keeps the default.
-	DisproverModel string
+	// Disprover is who runs the skeptic session and on which model (chooseDisprover).
+	Disprover disprover
 	// PolishReport has the finalize step add the model-written narrative (--polish-report).
 	PolishReport bool
 }
@@ -542,6 +601,10 @@ func runAgent(cmd *cobra.Command, args []string) error {
 	if !claudeAvailable() {
 		return errors.New("the `claude` command is not on PATH; install Claude Code and sign in (`claude`), then retry")
 	}
+	skeptic, err := chooseDisprover(disproverModel(agentDisproverModel), true)
+	if err != nil {
+		return err
+	}
 	_, env, err := prepareStackFor(cmd, true)
 	if err != nil {
 		return err
@@ -554,8 +617,7 @@ func runAgent(cmd *cobra.Command, args []string) error {
 	}
 	opts := agentStageOptions{
 		FailOn: agentFailOn, FailOnIssues: agentFailOnIssues, Web: !agentNoWeb,
-		Attempts: agentAttempts, AuditDir: auditDir(env),
-		DisproverModel: disproverModel(agentDisproverModel),
+		Attempts: agentAttempts, AuditDir: auditDir(env), Disprover: skeptic,
 	}
 	if err := claudeAgentStage(huntCompose(false), slug, opts); err != nil {
 		code, message, ok := huntVerdict(err)

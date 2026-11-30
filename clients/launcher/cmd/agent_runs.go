@@ -88,23 +88,34 @@ func bridgeStatus(c *compose.Compose, slug, session, recordsDir string, record [
 	if len(record) > 0 {
 		command = append(command, "--record", string(record))
 	}
-	bin := c.Runtime.Bin
-	if bin == "" {
-		bin = "docker"
-	}
-	cmd := exec.Command(bin, bridgeRunArgs(c, nil, recordsDir, command...)...)
-	cmd.Env = c.Env()
+	cmd := bridgeCommand(c, nil, recordsDir, command...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr // the bridge logs a lot at import; shown only on failure
 	if err := cmd.Run(); err != nil {
-		tail := strings.TrimSpace(stderr.String())
-		if len(tail) > 400 {
-			tail = tail[len(tail)-400:]
-		}
-		return stageStatus{}, fmt.Errorf("the bridge's status failed (%w): %s", err, tail)
+		return stageStatus{}, fmt.Errorf("the bridge's status failed (%w): %s", err, stderrTail(&stderr))
 	}
 	return parseStatus(stdout.Bytes())
+}
+
+// bridgeCommand is a bridge command in a one-off operator container of this stack.
+func bridgeCommand(c *compose.Compose, env map[string]string, recordsDir string, command ...string) *exec.Cmd {
+	bin := c.Runtime.Bin
+	if bin == "" {
+		bin = "docker"
+	}
+	cmd := exec.Command(bin, bridgeRunArgs(c, env, recordsDir, command...)...)
+	cmd.Env = c.Env()
+	return cmd
+}
+
+// stderrTail is the end of a failed bridge command's log, for its error.
+func stderrTail(stderr *bytes.Buffer) string {
+	tail := strings.TrimSpace(stderr.String())
+	if len(tail) > 400 {
+		tail = tail[len(tail)-400:]
+	}
+	return tail
 }
 
 func parseStatus(out []byte) (stageStatus, error) {
@@ -171,6 +182,7 @@ type agentRunRecord struct {
 	Session     string        `json:"session"`
 	Run         string        `json:"run"`
 	Role        string        `json:"role"`
+	Runner      string        `json:"runner,omitempty"` // litellm; empty: Claude Code
 	Attempt     int           `json:"attempt"`
 	CallBudget  int           `json:"call_budget"`
 	WallSeconds float64       `json:"wall_seconds"`
@@ -188,6 +200,9 @@ func newAgentRunRecord(slug string, run claudeRun, started time.Time, res claude
 		Run: run.RunID, Role: run.Role, Attempt: run.Attempt, CallBudget: run.Share,
 		WallSeconds: res.Wall.Round(100 * time.Millisecond).Seconds(), Exit: "ok",
 		ToolCalls: counts.Calls, Refused: counts.Refused, SigninCalls: counts.SigninCalls,
+	}
+	if run.LiteLLM {
+		rec.Runner = runnerLiteLLM
 	}
 	if runErr != nil {
 		rec.Exit, rec.Error = "error", runErr.Error()
@@ -212,11 +227,14 @@ func sessionLine(rec agentRunRecord) string {
 		parts = append(parts, "cost not reported")
 	}
 	parts = append(parts, time.Duration(rec.WallSeconds*float64(time.Second)).Round(time.Second).String())
-	label := "attempt " + fmt.Sprint(rec.Attempt)
-	if rec.Role == roleSkeptic {
-		label = "disprover"
+	label := "Claude Code attempt " + fmt.Sprint(rec.Attempt)
+	switch {
+	case rec.Runner == runnerLiteLLM:
+		label = "LiteLLM disprover"
+	case rec.Role == roleSkeptic:
+		label = "Claude Code disprover"
 	}
-	return "Claude Code " + label + ": " + strings.Join(parts, ", ")
+	return label + ": " + strings.Join(parts, ", ")
 }
 
 func deref(v *int64) int64 {
@@ -252,7 +270,11 @@ func recordsDirFor(audit, slug string) string {
 // its summary.
 func runSession(c *compose.Compose, slug string, run claudeRun, records string) sessionOutcome {
 	started := time.Now()
-	res, runErr := runClaudeFn(c, slug, run, records)
+	runFn := runClaudeFn
+	if run.LiteLLM {
+		runFn = runLiteLLMFn
+	}
+	res, runErr := runFn(c, slug, run, records)
 	ok := res.Usage != nil || res.TotalCostUSD != nil || res.Type != ""
 	rec := newAgentRunRecord(slug, run, started, res, ok, runErr, runCounts{Run: run.RunID})
 	line, _ := json.Marshal(rec)
@@ -325,19 +347,7 @@ func runAgentSessions(c *compose.Compose, slug string, opts agentStageOptions) s
 		}
 		share = next
 	}
-	return runDisprover(c, slug, session, records, st, statusErr, opts.DisproverModel)
-}
-
-// disproverNote is what a hunt whose agents were not Claude Code says about the
-// disprover pass, which only the Claude Code path runs; "" when no agent ran.
-func disproverNote(f huntFlags, claude bool) string {
-	if f.noAgent || f.lite || f.planOnly {
-		return ""
-	}
-	if !claude {
-		return "Disprover pass skipped: the `claude` command is not installed, so agent-made findings were not challenged before grading."
-	}
-	return "Disprover pass skipped: it runs with Claude Code as the agent (`--agent claude-code`); Buggy's own agents' findings were graded without it."
+	return runDisprover(c, slug, session, records, st, statusErr, opts.Disprover)
 }
 
 // builtinDisproverStage runs the disprover after the built-in agent stage and
@@ -354,13 +364,13 @@ func builtinDisproverStage(c *compose.Compose, slug string, opts agentStageOptio
 	}
 	records := recordsDirFor(opts.AuditDir, slug)
 	st, statusErr := bridgeStatusFn(c, slug, session, records, nil)
-	disprover := runDisprover(c, slug, session, records, st, statusErr, opts.DisproverModel)
+	disprover := runDisprover(c, slug, session, records, st, statusErr, opts.Disprover)
 	return finalizeHuntFn(c, slug, agentBuiltin, opts, disprover)
 }
 
-// runDisprover runs the skeptic session when agent-made findings were verified.
-// model, when set, runs it on a different model than the agent (--disprover-model).
-func runDisprover(c *compose.Compose, slug, session, records string, st stageStatus, statusErr error, model string) string {
+// runDisprover runs the skeptic session when agent-made findings were verified,
+// on the runner and model chooseDisprover picked.
+func runDisprover(c *compose.Compose, slug, session, records string, st stageStatus, statusErr error, skeptic disprover) string {
 	switch {
 	case statusErr != nil:
 		ui.Warning("Disprover pass skipped: the findings could not be listed (" + statusErr.Error() + ").")
@@ -372,11 +382,15 @@ func runDisprover(c *compose.Compose, slug, session, records string, st stageSta
 		ui.DimText("Disprover pass: no agent-made finding to judge.")
 		return "nothing"
 	}
-	ui.Info(fmt.Sprintf("Disprover pass: a second Claude Code session argues each of %d agent-made finding(s) is false; "+
-		"'false_positive' or 'undetermined' keeps a finding out of the report until you override it.", st.ToChallenge))
+	who := "a second Claude Code session"
+	if skeptic.LiteLLM {
+		who = "a LiteLLM model in the operator container"
+	}
+	ui.Info(fmt.Sprintf("Disprover pass: %s argues each of %d agent-made finding(s) is false; "+
+		"'false_positive' or 'undetermined' keeps a finding out of the report until you override it.", who, st.ToChallenge))
 	runID, _ := newID(8)
 	run := claudeRun{Role: roleSkeptic, RunID: runID, Session: session, Attempt: 1, Attempts: 1,
-		Share: skepticShare(st.ToChallenge), Model: model}
+		Share: skepticShare(st.ToChallenge), Model: skeptic.Model, LiteLLM: skeptic.LiteLLM}
 	if err := runSession(c, slug, run, records).runErr; err != nil {
 		ui.Warning("The disprover did not finish cleanly: " + err.Error() + ". Findings it did not judge are graded as usual.")
 		return "failed"

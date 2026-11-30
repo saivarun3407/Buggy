@@ -39,7 +39,10 @@ the halt state and the open leads, for the launcher's "keep going" decision.
 
 ``--role skeptic`` is the disprover: it gets only read-only tools (findings,
 the captures they cite, recon, skills) and ``finding_challenge``, and argues
-each agent-made finding is false before it is graded.
+each agent-made finding is false before it is graded. With ``--llm`` the bridge
+serves no MCP: it drives a LiteLLM model over the same tools itself
+(:mod:`buggy.skeptic_llm`), on a host without Claude Code or to judge the
+findings on another provider.
 
 One extra tool, ``engagement_brief``, returns the instructions for the run.
 Another, ``research_fetch``, reads a public reference page (never the target,
@@ -73,6 +76,7 @@ log = logging.getLogger("buggy.agent_bridge")
 
 ACTOR = "claude-code"
 SKEPTIC_ACTOR = "claude-code-skeptic"
+LLM_SKEPTIC_ACTOR = "litellm-skeptic"
 BRIEF_TOOL = "engagement_brief"
 RESEARCH_TOOL = "research_fetch"
 CHALLENGE_TOOL = "finding_challenge"
@@ -815,7 +819,20 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
         help="With --status: the launcher's JSON account of the session that just ended, "
         "appended to agent-runs.jsonl.",
     )
+    parser.add_argument(
+        "--llm",
+        action="store_true",
+        help="With --role skeptic: drive the run with a LiteLLM model here instead of serving "
+        "MCP on stdio, and print the session's result as JSON.",
+    )
+    parser.add_argument(
+        "--model",
+        default="",
+        help="With --llm: the LiteLLM model ID (provider/model); default: the analyst model.",
+    )
     args = parser.parse_args(argv)
+    if args.llm and ROLES[args.role] != SKEPTIC:
+        parser.error("--llm runs the disprover only (--role skeptic)")
 
     # The protocol owns the real stdout. Anything else that prints (a library, a
     # warning) must not corrupt it, so file descriptor 1 is pointed at stderr and
@@ -842,7 +859,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
     role = ROLES[args.role]
     # The tool wrappers read these: the engagement and who is acting are fixed here.
     os.environ["BUGGY_ENGAGEMENT_ID"] = args.engagement
-    os.environ["BUGGY_ACTOR"] = SKEPTIC_ACTOR if role == SKEPTIC else ACTOR
+    os.environ["BUGGY_ACTOR"] = (
+        LLM_SKEPTIC_ACTOR if args.llm else SKEPTIC_ACTOR if role == SKEPTIC else ACTOR
+    )
 
     if args.status:
         record: dict[str, Any] | None = None
@@ -899,8 +918,14 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
             file=sys.stderr,
         )
         return 2
+    code = 0
     with os.fdopen(protocol_fd, "w", encoding="utf-8") as protocol_out:
-        asyncio.run(serve(bridge, protocol_out))
+        if args.llm:
+            from buggy import skeptic_llm  # noqa: PLC0415
+
+            code = skeptic_llm.drive(bridge, args.model.strip(), protocol_out)
+        else:
+            asyncio.run(serve(bridge, protocol_out))
     records.lease_end(bridge.stopped or "ended")
     log.info(
         "run %s over: %d tool calls, %d withheld%s",
@@ -909,7 +934,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
         bridge.guard.withheld,
         f", stopped: {bridge.stopped}" if bridge.stopped else "",
     )
-    return 0
+    return code
 
 
 if __name__ == "__main__":

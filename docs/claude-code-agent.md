@@ -122,8 +122,22 @@ buggy-cli disprover override <engagement> <finding-id> --reason "cap-2 shows Ali
 
 The override is written under the operator-only root and the finding is
 graded again. `hunt-result.json` records what the pass did (`"disprover":
-"ran" | "nothing" | "skipped" | "failed"`). Buggy's own agents do not get this
-pass; `buggy hunt` says so.
+"ran" | "nothing" | "skipped" | "failed"`). A hunt on Buggy's own agents gets
+the same pass after its agent stage.
+
+`--disprover-model` (or `$BUGGY_DISPROVER_MODEL`) picks who runs the pass:
+
+- a LiteLLM model ID (`provider/model`, such as `openai/gpt-5.5`) runs it in
+  the operator container through the stack's LiteLLM proxy, so findings can be
+  judged by another provider than the one that made them;
+- any other name is a Claude Code model, passed to `claude --model`;
+- without the `claude` command the pass still runs through LiteLLM, on the
+  analyst model unless a LiteLLM ID is given. A Claude Code model name is
+  refused there before the hunt starts.
+
+The LiteLLM pass is `python -m buggy.agent_bridge --role skeptic --llm`: the
+bridge drives the model over the same tools, brief, guard and call log the
+Claude Code skeptic gets, and its verdicts are recorded as `litellm-skeptic`.
 
 ## What each run costs
 

@@ -191,11 +191,10 @@ func (f huntFlags) skipsModelAuth() bool {
 
 // builtinWantsDisprover reports whether a hunt whose agents are Buggy's own
 // (not Claude Code) runs the disprover after the agent stage (#12, Option B).
-// The skeptic session needs the `claude` command; without it the cross-model
-// disprover (#23) is the path and disproverNote says the pass was skipped.
-// claudeCode is already decided when this is read.
+// It always does: without the `claude` command the skeptic runs on LiteLLM
+// (chooseDisprover). claudeCode is already decided when this is read.
 func builtinWantsDisprover(f huntFlags) bool {
-	return !f.claudeCode && !f.noAgent && !f.lite && !f.planOnly && claudeAvailable()
+	return !f.claudeCode && !f.noAgent && !f.lite && !f.planOnly
 }
 
 // huntCompose returns the stack a hunt runs on: the lite file of the Buggy
@@ -329,6 +328,13 @@ func runHunt(cmd *cobra.Command, args []string) error {
 		return errors.New("--polish-report needs a model: the lite stack has none (drop --lite)")
 	}
 	flags.disprover = builtinWantsDisprover(flags)
+	var skeptic disprover
+	if flags.claudeCode || flags.disprover {
+		// Decided before the stack starts, so a model the host cannot run fails fast.
+		if skeptic, err = chooseDisprover(disproverModel(flags.disproverModel), claudeAvailable()); err != nil {
+			return err
+		}
+	}
 	_, env, err := prepareStackFor(cmd, flags.skipsModelAuth())
 	if err != nil {
 		return err
@@ -389,8 +395,7 @@ func runHunt(cmd *cobra.Command, args []string) error {
 			runErr = claudeAgentStage(c, slug, agentStageOptions{
 				FailOn: flags.failOn, FailOnIssues: flags.failOnIssues, Web: !flags.noWeb,
 				Attempts: flags.attempts, AuditDir: auditDir(env),
-				DisproverModel: disproverModel(flags.disproverModel),
-				PolishReport:   flags.polishReport,
+				Disprover: skeptic, PolishReport: flags.polishReport,
 			})
 		}
 	case flags.disprover:
@@ -402,13 +407,8 @@ func runHunt(cmd *cobra.Command, args []string) error {
 		if slug != "" && (runErr == nil || (known && code == huntExitGate)) {
 			runErr = builtinDisproverStage(c, slug, agentStageOptions{
 				FailOn: flags.failOn, FailOnIssues: flags.failOnIssues, AuditDir: auditDir(env),
-				DisproverModel: disproverModel(flags.disproverModel),
-				PolishReport:   flags.polishReport,
+				Disprover: skeptic, PolishReport: flags.polishReport,
 			})
-		}
-	default:
-		if note := disproverNote(flags, claudeAvailable()); note != "" {
-			ui.DimText(note)
 		}
 	}
 	if runErr != nil {

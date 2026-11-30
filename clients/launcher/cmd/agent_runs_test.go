@@ -3,12 +3,17 @@ package cmd
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/saivarun3407/buggy/clients/launcher/internal/compose"
+	"github.com/saivarun3407/buggy/clients/launcher/internal/runtime"
+	"github.com/spf13/cobra"
 )
 
 // stageRecorder holds what a faked agent stage did.
@@ -309,18 +314,6 @@ func TestClaudeArgsFor_RolesAndAttempts(t *testing.T) {
 	}
 }
 
-func TestDisproverNote(t *testing.T) {
-	if disproverNote(huntFlags{noAgent: true}, true) != "" || disproverNote(huntFlags{lite: true}, false) != "" {
-		t.Error("no agent ran, so there is nothing to say")
-	}
-	if !strings.Contains(disproverNote(huntFlags{}, false), "not installed") {
-		t.Error("a missing claude is not named")
-	}
-	if !strings.Contains(disproverNote(huntFlags{}, true), "--agent claude-code") {
-		t.Error("the way to get the pass is not named")
-	}
-}
-
 func TestParseStatus(t *testing.T) {
 	st, err := parseStatus([]byte("log line\n" + `{"halted": false, "budget_total": 300, "calls_used": 12, "calls_left": 288, "open_leads": 4, "to_challenge": 1, "runs": [{"run": "r1", "calls": 12, "refused": 2, "signin_calls": 1}]}` + "\n"))
 	if err != nil || st.CallsLeft != 288 || st.OpenLeads != 4 || st.run("r1").SigninCalls != 1 || st.run("r9").Calls != 0 {
@@ -332,20 +325,9 @@ func TestParseStatus(t *testing.T) {
 }
 
 func TestBuiltinWantsDisprover(t *testing.T) {
-	prev := claudeLookPath
-	t.Cleanup(func() { claudeLookPath = prev })
-	withClaude := func(ok bool) {
-		claudeLookPath = func(string) (string, error) {
-			if ok {
-				return "/usr/bin/claude", nil
-			}
-			return "", errors.New("not found")
-		}
-	}
-
-	withClaude(true)
+	withClaude(t, false)
 	if !builtinWantsDisprover(huntFlags{}) {
-		t.Error("a keyed built-in hunt with claude installed should run the disprover")
+		t.Error("a built-in hunt runs the disprover even without the claude command (on LiteLLM)")
 	}
 	if builtinWantsDisprover(huntFlags{claudeCode: true}) {
 		t.Error("the Claude Code path runs its own disprover, not the built-in one")
@@ -355,9 +337,68 @@ func TestBuiltinWantsDisprover(t *testing.T) {
 			t.Errorf("no agent stage means no disprover: %+v", f)
 		}
 	}
-	withClaude(false)
-	if builtinWantsDisprover(huntFlags{}) {
-		t.Error("without the claude command the built-in disprover is skipped (cross-model is #23)")
+}
+
+// withClaude makes the `claude` command present or absent for one test.
+func withClaude(t *testing.T, present bool) {
+	t.Helper()
+	prev := claudeLookPath
+	t.Cleanup(func() { claudeLookPath = prev })
+	claudeLookPath = func(string) (string, error) {
+		if present {
+			return "/usr/bin/claude", nil
+		}
+		return "", errors.New("not found")
+	}
+}
+
+func TestChooseDisprover_RoutingRule(t *testing.T) {
+	cases := []struct {
+		model  string
+		claude bool
+		want   disprover
+	}{
+		{model: "", claude: true, want: disprover{}},
+		{model: "opus", claude: true, want: disprover{Model: "opus"}},
+		{model: "openai/gpt-5.5", claude: true, want: disprover{Model: "openai/gpt-5.5", LiteLLM: true}},
+		{model: "", claude: false, want: disprover{LiteLLM: true}},
+		{model: "gemini/gemini-2.5-pro", claude: false, want: disprover{Model: "gemini/gemini-2.5-pro", LiteLLM: true}},
+	}
+	for _, tc := range cases {
+		got, err := chooseDisprover(tc.model, tc.claude)
+		if err != nil || got != tc.want {
+			t.Errorf("chooseDisprover(%q, claude=%v) = %+v, %v; want %+v", tc.model, tc.claude, got, err, tc.want)
+		}
+	}
+	if _, err := chooseDisprover("opus", false); err == nil || !strings.Contains(err.Error(), "provider/model") {
+		t.Errorf("a Claude Code model without claude must be refused with the way out, got %v", err)
+	}
+}
+
+func TestDisproverModelHelp_StatesTheRoutingRule(t *testing.T) {
+	for _, cmd := range []*cobra.Command{huntCmd, agentCmd} {
+		usage := cmd.Flags().Lookup("disprover-model").Usage
+		if !strings.Contains(cmd.Flags().FlagUsages(), "--disprover-model string ") {
+			t.Errorf("%s --disprover-model help names its value wrongly:\n%s", cmd.Name(), cmd.Flags().FlagUsages())
+		}
+		for _, part := range []string{"LiteLLM model ID (provider/model", "Claude Code model", "Without the claude command"} {
+			if !strings.Contains(usage, part) {
+				t.Errorf("%s --disprover-model help does not say %q: %s", cmd.Name(), part, usage)
+			}
+		}
+	}
+}
+
+func TestHunt_RefusesAClaudeCodeDisproverModelWithoutClaude(t *testing.T) {
+	stackHome(t)
+	withClaude(t, false)
+	prevAgent, prevModel, prevOnboard := huntAgent, huntDisproverModel, runOnboardFn
+	t.Cleanup(func() { huntAgent, huntDisproverModel, runOnboardFn = prevAgent, prevModel, prevOnboard })
+	runOnboardFn = func(*cobra.Command, []string) error { return errors.New("the stack was being set up") }
+	huntAgent, huntDisproverModel = agentBuiltin, "opus"
+	err := runHunt(huntCmd, []string{"example.com"})
+	if err == nil || !strings.Contains(err.Error(), "--disprover-model \"opus\" is a Claude Code model") {
+		t.Fatalf("want the refusal before the stack starts, got %v", err)
 	}
 }
 
@@ -386,7 +427,7 @@ func TestBuiltinDisproverStage_ChallengesFindingsThenFinalizesAsBuiltin(t *testi
 	stackHome(t)
 	runs, finalized := fakeBuiltinStage(t, stageStatus{ToChallenge: 2})
 	if err := builtinDisproverStage(huntCompose(false), "acme",
-		agentStageOptions{FailOn: "high", AuditDir: t.TempDir(), DisproverModel: "opus-x"}); err != nil {
+		agentStageOptions{FailOn: "high", AuditDir: t.TempDir(), Disprover: disprover{Model: "opus-x"}}); err != nil {
 		t.Fatalf("builtinDisproverStage: %v", err)
 	}
 	if len(*runs) != 1 || (*runs)[0].Role != roleSkeptic {
@@ -412,5 +453,82 @@ func TestBuiltinDisproverStage_NoFindingSkipsSkepticStillFinalizes(t *testing.T)
 	}
 	if !slices.Equal(*finalized, []string{"acme|builtin|nothing"}) {
 		t.Errorf("finalized = %v, want the builtin runner and disprover nothing", *finalized)
+	}
+}
+
+func TestBuiltinDisproverStage_RunsOnLiteLLMNotClaudeCode(t *testing.T) {
+	stackHome(t)
+	rec := fakeStage(t, []stageStatus{{ToChallenge: 2}})
+	prev := runLiteLLMFn
+	t.Cleanup(func() { runLiteLLMFn = prev })
+	var onLiteLLM []claudeRun
+	runLiteLLMFn = func(_ *compose.Compose, _ string, run claudeRun, _ string) (claudeResult, error) {
+		onLiteLLM = append(onLiteLLM, run)
+		return claudeResult{Type: "result"}, nil
+	}
+	skeptic := disprover{Model: "openai/gpt-5.5", LiteLLM: true}
+	if err := builtinDisproverStage(huntCompose(false), "acme",
+		agentStageOptions{AuditDir: t.TempDir(), Disprover: skeptic}); err != nil {
+		t.Fatalf("builtinDisproverStage: %v", err)
+	}
+	if len(rec.runs) != 0 || len(onLiteLLM) != 1 || onLiteLLM[0].Model != "openai/gpt-5.5" {
+		t.Fatalf("want one LiteLLM skeptic on the model and no Claude Code: claude %+v, litellm %+v", rec.runs, onLiteLLM)
+	}
+	if len(rec.records) != 1 || rec.records[0].Runner != runnerLiteLLM || rec.records[0].Role != roleSkeptic {
+		t.Errorf("the session's line must name the LiteLLM runner: %+v", rec.records)
+	}
+	if line := sessionLine(rec.records[0]); !strings.HasPrefix(line, "LiteLLM disprover:") {
+		t.Errorf("the summary names the wrong runner: %q", line)
+	}
+}
+
+// TestHelperContainerRuntime is not a test on its own: TestRunLiteLLMSkeptic
+// runs this test binary as the container runtime, and it answers as the bridge.
+func TestHelperContainerRuntime(t *testing.T) {
+	argsFile := os.Getenv("BUGGY_FAKE_RUNTIME_ARGS")
+	if argsFile == "" {
+		return
+	}
+	argv := os.Args[slices.Index(os.Args, "--")+1:]
+	if err := os.WriteFile(argsFile, []byte(strings.Join(argv, "\n")), 0o600); err != nil {
+		os.Exit(3)
+	}
+	if os.Getenv("BUGGY_FAKE_RUNTIME_FAIL") != "" {
+		fmt.Fprintln(os.Stderr, "buggy.skeptic_llm: the disprover's model failed: 401 from the provider")
+		os.Exit(1)
+	}
+	fmt.Println(`{"type": "result", "num_turns": 4, "usage": {"input_tokens": 400, "output_tokens": 40}, "result": "F-1: stands"}`)
+	os.Exit(0)
+}
+
+func TestRunLiteLLMSkeptic(t *testing.T) {
+	stackHome(t)
+	argsFile := filepath.Join(t.TempDir(), "argv")
+	t.Setenv("BUGGY_FAKE_RUNTIME_ARGS", argsFile)
+	c := huntCompose(false)
+	c.Runtime = runtime.Runtime{Bin: os.Args[0], ComposeArgs: []string{"-test.run=^TestHelperContainerRuntime$", "--", "compose"}}
+	run := claudeRun{Role: roleSkeptic, RunID: "r1", Session: "s1", Attempt: 1, Attempts: 1, Share: 26,
+		Model: "openai/gpt-5.5", LiteLLM: true}
+
+	res, err := runLiteLLMSkeptic(c, "acme", run, "")
+	if err != nil || res.NumTurns == nil || *res.NumTurns != 4 || deref(res.Usage.InputTokens) != 400 {
+		t.Fatalf("the session's result was not read: %+v, %v", res, err)
+	}
+	body, _ := os.ReadFile(argsFile)
+	argv := strings.Split(string(body), "\n")
+	want := []string{"operator", "python", "-m", "buggy.agent_bridge", "--engagement", "acme",
+		"--role", "skeptic", "--llm", "--model", "openai/gpt-5.5"}
+	if !slices.Equal(argv[len(argv)-len(want):], want) {
+		t.Errorf("not the bridge's LiteLLM disprover in the operator container: %v", argv)
+	}
+	for _, env := range []string{"BUGGY_AGENT_WEB=off", "BUGGY_AGENT_CALL_SHARE=26", "BUGGY_AGENT_RUN_ID=r1"} {
+		if !slices.Contains(argv, env) {
+			t.Errorf("the run's setting %s is not passed: %v", env, argv)
+		}
+	}
+
+	t.Setenv("BUGGY_FAKE_RUNTIME_FAIL", "1")
+	if _, err := runLiteLLMSkeptic(c, "acme", run, ""); err == nil || !strings.Contains(err.Error(), "401 from the provider") {
+		t.Errorf("a failed model must surface the bridge's reason, got %v", err)
 	}
 }
