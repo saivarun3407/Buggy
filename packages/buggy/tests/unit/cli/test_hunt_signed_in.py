@@ -48,12 +48,25 @@ CRAWLS = {
 }
 
 
+NO_BROWSER = {"error": "no scoped browser is configured for the gateway (BUGGY_MCP_BROWSER_URL)"}
+OPERATION = {
+    "method": "GET",
+    "url": f"{APP}/api/Users/{{id}}",
+    "status": 200,
+    "query": ["fields"],
+    "request_properties": [],
+    "response_properties": ["id", "email", "address.city"],
+    "captures": ["cap-1"],
+}
+
+
 class Server:
-    def __init__(self, identities=("alice", "bob"), positive=(), owners=None) -> None:
+    def __init__(self, identities=("alice", "bob"), positive=(), owners=None, browser=None) -> None:
         self.calls: list[tuple[str, dict]] = []
         self.identities = [{"name": name} for name in identities]
         self.positive = set(positive)
         self.owners = owners
+        self.browser = browser or {}
 
     def __call__(self, tool: str, engagement: str, **a) -> dict:
         assert engagement == "acme"
@@ -62,6 +75,8 @@ class Server:
             return {"ok": True, "identities": self.identities}
         if tool in ("surface_crawl", "user_walk"):
             return CRAWLS.get(a["identity"], {"error": "LOGIN_FAILED", "detail": "login failed"})
+        if tool == "browser_walk":
+            return self.browser.get(a["identity"], NO_BROWSER)
         if tool == "probe_run":
             params = json.loads(a["params_json"])
             if params.get("method", "GET") != "GET":
@@ -198,6 +213,36 @@ def test_at_most_three_accounts_are_used(monkeypatch) -> None:
     server = use(monkeypatch, Server(identities=("alice", "bob", "alice", "bob", "alice")))
     hunt.run_signed_in("acme", RECORDS)
     assert len([1 for tool, _a in server.calls if tool == "user_walk"]) == hunt.MAX_ACCOUNTS
+
+
+def test_each_account_opens_the_services_in_the_browser_and_its_api_calls_go_to_recon(
+    monkeypatch, tmp_path
+) -> None:
+    walked = {"ok": True, "pages": [{"url": APP, "status": 200}], "operations": [OPERATION]}
+    server = use(monkeypatch, Server(browser={"alice": walked}))
+    reruns: list[dict] = []
+    monkeypatch.setattr(hunt, "_recon", lambda tool, _e, **a: reruns.append({tool: a}) or {})
+    out = hunt.run_signed_in("acme", RECORDS, control=tmp_path)
+    opened = [
+        (a["identity"], json.loads(a["pages_json"])) for t, a in server.calls if t == "browser_walk"
+    ]
+    assert opened == [("alice", [APP]), ("bob", [APP])]
+    kept = json.loads((tmp_path / "acme/contracts/observed/browser-alice.json").read_text())
+    assert kept == {"identity": "alice", "operations": [OPERATION]}
+    assert not (tmp_path / "acme/contracts/observed/browser-bob.json").exists()
+    assert (out["browser"]["pages"], out["browser"]["operations"]) == (1, 1)
+    assert out["browser"]["reason"] == NO_BROWSER["error"]
+    assert [list(call) for call in reruns] == [["recon_request_rerun"]]
+    assert reruns[0]["recon_request_rerun"]["asset"] == APP
+
+
+def test_without_a_control_root_or_a_browser_nothing_is_kept(monkeypatch, tmp_path) -> None:
+    server = use(monkeypatch, Server())
+    hunt.run_signed_in("acme", RECORDS)
+    assert not any(tool == "browser_walk" for tool, _a in server.calls)
+    out = hunt.run_signed_in("acme", RECORDS, control=tmp_path)
+    assert out["browser"]["files"] == [] and out["browser"]["rerun"] is None
+    assert not (tmp_path / "acme").exists()
 
 
 def test_the_stage_prints_what_it_did_and_the_result_has_counts_only(monkeypatch, capsys) -> None:

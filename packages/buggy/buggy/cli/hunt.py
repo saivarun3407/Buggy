@@ -1184,6 +1184,7 @@ def run_signed_in(
     budget: int | None = None,
     state_budget: int | None = None,
     defer: bool = False,
+    control: Path | None = None,
 ) -> dict[str, Any]:
     """Test what is behind the login, as the operator's declared test accounts. No LLM.
 
@@ -1203,6 +1204,10 @@ def run_signed_in(
     the others, and counts as broken access only when the owner's own marker
     comes back to a non-owner; an object the account reached with its own id
     is compared by content. Without declared accounts nothing is sent.
+
+    With ``control`` (the control root) each account also opens the services in
+    the scoped browser (:func:`_browser_walk`): the JSON API calls the pages made
+    are kept for recon, and one pipeline re-run is asked for to store them.
     """
     from buggy.capture.journey import walk_plan  # noqa: PLC0415
     from buggy.pipeline import sweep  # noqa: PLC0415
@@ -1220,6 +1225,7 @@ def run_signed_in(
         "inferred": {"objects": 0, "owned": 0, "broken_access": 0, "enforced": 0,
                      "inconclusive": 0, "verified": 0, "submit": 0, "findings": [],
                      "without_markers": []},
+        "browser": {"pages": 0, "operations": 0, "files": [], "rerun": None, "reason": None},
     }  # fmt: skip
     listed = _capture("identities_list", engagement)
     identities = [row for row in listed.get("identities") or [] if isinstance(row, dict)]
@@ -1288,6 +1294,8 @@ def run_signed_in(
         )
         out["urls_reached"] += len(reached[name])
         out["new_inputs"] += len(fresh)
+        if control is not None:
+            _browser_walk(engagement, name, seeds, control, out["browser"])
 
         planned = sweep.plan({"parameter": fresh}, budget=probe_budget)
         for step in planned["steps"]:
@@ -1303,9 +1311,44 @@ def run_signed_in(
 
     if len(reached) >= 2:
         _inferred_access(engagement, reached, known_issues, out["inferred"], owned)
+    if out["browser"]["files"]:
+        out["browser"]["rerun"] = _recon(
+            "recon_request_rerun",
+            engagement,
+            asset=seeds[0],
+            reason="the signed-in browser walk found API calls to store",
+        )
     if not out["ran"]:
         out["reason"] = "no declared account could be used (see the accounts list)"
     return out
+
+
+def _browser_walk(
+    engagement: str, identity: str, pages: list[str], control: Path, out: dict[str, Any]
+) -> None:
+    """Open ``pages`` as ``identity`` in the scoped browser; keep the API calls they made.
+
+    The capture server records every page, XHR and fetch and names the JSON calls
+    (``browser_walk``). They are written as ``contracts/observed/browser-<identity>.json``
+    in the engagement's control directory, which the pipeline reads and stores as
+    ``api_operation`` records (:mod:`buggy.pipeline.tools.contracts`). Names only.
+    """
+    from buggy.pipeline.tools import contracts  # noqa: PLC0415
+
+    walked = _capture("browser_walk", engagement, pages_json=json.dumps(pages), identity=identity)
+    operations = walked.get("operations")
+    if not isinstance(operations, list):
+        out["reason"] = str(walked.get("detail") or walked.get("error") or walked)[:200]
+        return
+    folder = control / engagement / contracts.DIRNAME / contracts.OBSERVED
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"browser-{re.sub(r'[^A-Za-z0-9_-]', '_', identity)[:60]}.json"
+    staged = path.with_suffix(".part")
+    staged.write_text(json.dumps({"identity": identity, "operations": operations}, indent=1))
+    staged.replace(path)
+    out["pages"] += len(walked.get("pages") or [])
+    out["operations"] += len(operations)
+    out["files"].append(_host_path(path))
 
 
 def _inferred_access(
@@ -1978,6 +2021,7 @@ def _signed_in_result(signed_in: Any) -> dict[str, Any]:
         "probes": _probes_result(signed_in.get("probes")),
         "state": _probes_result(signed_in.get("state")),
         "inferred": {k: v for k, v in inferred.items() if k != "findings"},
+        "browser": {k: v for k, v in (signed_in.get("browser") or {}).items() if k != "rerun"},
     }
 
 
@@ -2289,6 +2333,7 @@ def _signed_in_stage(
         budget=getattr(args, "probe_budget", None),
         state_budget=getattr(args, "state_probe_budget", None),
         defer=defer,
+        control=_paths.control_root(getattr(args, "control_root", None)),
     )
     if not result["ran"]:
         print(f"  signed-in        not run: {result['reason']}", file=sys.stderr)
@@ -2310,6 +2355,15 @@ def _signed_in_stage(
                 f"ids the account received, {answered} answered, {owned} of its own objects",
                 file=sys.stderr,
             )
+        browser = result["browser"]
+        if browser["files"]:
+            print(
+                f"    in the browser    {browser['pages']} pages opened, {browser['operations']} "
+                f"JSON API calls kept for recon ({', '.join(browser['files'])})",
+                file=sys.stderr,
+            )
+        elif browser["reason"]:
+            print(f"    in the browser    not run: {browser['reason']}", file=sys.stderr)
         for account in result["accounts"]:
             if "error" in account:
                 print(f"    {account['name']}: not usable ({account['error']})", file=sys.stderr)

@@ -1,5 +1,5 @@
 """Browser recipes against a real Chromium: SPA auth bypass, postMessage, prototype
-pollution and cross-site WebSocket hijacking.
+pollution and cross-site WebSocket hijacking; and the hunt's signed-in browser walk.
 
 Each class has a vulnerable app under ``/open/`` and a fixed twin under ``/safe/``
 on the same local servers, and every recipe carries a control. The capture
@@ -278,3 +278,15 @@ def test_finding_verify_loads_the_pages_of_a_browser_recipe_again(env) -> None:
     finding_id = _run(env, _spa(env, "open"))["finding_id"]
     outcome = env.bench.finding_verify("acme", finding_id)
     assert outcome["finding"]["status"] == "exploit_verified", outcome
+
+
+def test_a_browser_walk_names_the_json_call_a_signed_in_page_made(env) -> None:
+    walked = env.bench.browser_walk("acme", json.dumps([f"{env.base}/safe/app"]), "alice")
+    (operation,) = walked["operations"]
+    assert (operation["method"], operation["url"], operation["status"]) == (
+        "GET",
+        f"{env.base}/safe/api/admin",
+        200,
+    )
+    assert operation["response_properties"] == ["[].user"] and operation["captures"]
+    assert "root" not in json.dumps(walked)

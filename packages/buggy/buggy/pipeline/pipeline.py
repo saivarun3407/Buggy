@@ -1602,7 +1602,8 @@ class Pipeline:
     control_dir: Path | None = None
 
     def _load_contracts(self, stats: StageStats, *, refresh: bool) -> None:
-        """Store the operator's API contracts (``pipeline.api_contracts``). No request.
+        """Store the operator's API contracts (``pipeline.api_contracts``) and the ones the
+        hunt's browser walk wrote (``contracts/observed/``). No request.
 
         A contract is one input of its own, cached on the hash of its file: an
         unchanged file is hashed and not parsed again. All of them are parsed
@@ -1613,12 +1614,15 @@ class Pipeline:
         """
         from buggy.pipeline.tools import contracts  # noqa: PLC0415 - only this step uses it
 
-        entries = {contracts.key(entry): entry for entry in self.scope.limits.api_contracts}
+        directory = self.control_dir or contracts.control_dir_for(self.engagement)
+        entries = {
+            contracts.key(entry): entry
+            for entry in (*self.scope.limits.api_contracts, *contracts.observed_entries(directory))
+        }
         gone = set(self.store.cached_keys(self.engagement, contracts.CACHE_STAGE)) - set(entries)
         if not entries and not gone:
             return
         entry_stats = stats.tools.setdefault(contracts.NAME, {})
-        directory = self.control_dir or contracts.control_dir_for(self.engagement)
         errors: list[str] = []
         files: dict[str, tuple[bytes, str]] = {}  # key -> (content, input hash)
         refresh = refresh or self.force or bool(gone)

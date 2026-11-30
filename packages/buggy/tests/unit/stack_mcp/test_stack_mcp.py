@@ -306,13 +306,14 @@ def test_every_capture_server_tool_has_an_agent_wrapper_and_no_actor_argument() 
     # candidates_add is used by the recon stage, owners_infer and accounts_provision by
     # the hunt command (operator side), not by agents. accounts_provision creates accounts
     # on the target, which an agent must never do. user_walk is the hunt command's walk as
-    # each test account; an agent crawls with surface_crawl. browser_open_as is what the
-    # agent's browser_open calls when it names an identity.
+    # each test account (browser_walk its browser half); an agent crawls with surface_crawl.
+    # browser_open_as is what the agent's browser_open calls when it names an identity.
     for name in set(capture_server.TOOL_NAMES) - {
         "candidates_add",
         "owners_infer",
         "accounts_provision",
         "user_walk",
+        "browser_walk",
         "browser_open_as",
     }:
         assert name in wrapped, f"{name} has no agent wrapper"

@@ -87,6 +87,7 @@ WORKBENCH_TOOL_NAMES = (
     "owners_infer",
     "surface_crawl",
     "user_walk",
+    "browser_walk",
     "memory_search",
     "memory_save",
     "fact_add",
@@ -1056,6 +1057,24 @@ class Workbench:
 
         return self._guard(run)
 
+    def browser_walk(self, engagement: str, pages_json: str, identity: str) -> dict[str, Any]:
+        """Load pages in the scoped browser as one test account (:func:`journey.browser_walk`).
+
+        For the hunt command: returns the JSON API calls the pages made, by name.
+        """
+
+        def run() -> dict[str, Any]:
+            name = self._engagement(engagement)
+            pages = [str(page) for page in _json(pages_json, "pages_json", list, [])]
+            if not pages:
+                raise _refuse("BAD_ARGUMENT", "pages_json must list at least one URL")
+            return {
+                "ok": True,
+                **journey.browser_walk(self.gateway, name, pages, identity=identity),
+            }
+
+        return self._guard(run)
+
     def user_walk(
         self,
         engagement: str,
@@ -1429,6 +1448,13 @@ def register_workbench(mcp: Any, bench: Workbench) -> None:
         account itself received. Returns the crawl's fields plus filled, own_data and owned.
         For the hunt command, not for agents."""
         return bench.user_walk(engagement, seeds_json, identity, templates_json, max_requests)
+
+    @mcp.tool()
+    def browser_walk(engagement: str, pages_json: str, identity: str) -> dict[str, Any]:
+        """Load up to six pages in the scoped browser signed in as a test account and return
+        the JSON API calls their scripts made: method, URL template, query and body property
+        names, status and capture ids, never a value. For the hunt command, not for agents."""
+        return bench.browser_walk(engagement, pages_json, identity)
 
     @mcp.tool()
     def memory_search(

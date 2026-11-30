@@ -492,6 +492,12 @@ for that kind of object, answered 2xx). `owners_infer` takes `owned` as
 evidence of ownership: those objects are swapped between accounts in the
 access-control matrix and judged by content, without a marker.
 
+The user walk sends plain `GET`s, so it never sees what the front end's own
+scripts call. Each account therefore also opens the live services in the
+scoped browser (`browser_walk`, at most six pages): every page, XHR and fetch
+is a capture, and the JSON calls the pages made go to recon by name only (see
+"Observed by the browser walk" in [pipeline.md](pipeline.md)).
+
 ## Accounts Buggy creates itself
 
 **When Buggy needs you.** Buggy registers and signs in by itself wherever it
