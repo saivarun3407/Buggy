@@ -24,6 +24,11 @@ const TOKEN_ENV = "BUGGY_STACK_MCP_TOKEN";
 // A capture finding is report-ready once its exploit is verified: the store's
 // analogue of the published, confirmed findings the graph query used to return.
 const REPORTABLE_STATUS = "exploit_verified";
+// It is reportable when the grader cleared it to submit, or when grading was
+// off and it has no grade. Mirrors REPORTABLE_GRADES in buggy.findings.report,
+// which reads a missing grade as "": a finding the grader held or discarded
+// (a disprover's false_positive verdict holds it) is proven, not reportable.
+const REPORTABLE_GRADES: readonly unknown[] = ["submit", "", null, undefined];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -56,16 +61,16 @@ export function findingFromRow(row: Record<string, unknown>): Finding {
   };
 }
 
-/** The verified findings from a `findings_list` result, in the UI shape. */
+/** The reportable findings from a `findings_list` result, in the UI shape. */
 export function reportableFindings(rows: unknown): Finding[] {
   if (!Array.isArray(rows)) return [];
   return rows
     .filter(isRecord)
-    .filter((row) => str(row.status) === REPORTABLE_STATUS)
+    .filter((row) => str(row.status) === REPORTABLE_STATUS && REPORTABLE_GRADES.includes(row.grade))
     .map(findingFromRow);
 }
 
-/** Verified findings for `engagement`, or `{ error }` when capture cannot be read. */
+/** Reportable findings for `engagement`, or `{ error }` when capture cannot be read. */
 export async function captureFindings(
   engagement: string,
 ): Promise<{ findings: Finding[] } | { error: string }> {

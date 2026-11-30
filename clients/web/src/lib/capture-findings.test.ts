@@ -57,6 +57,45 @@ test("reportableFindings keeps only exploit-verified rows", () => {
   assert.equal(kept[0].id, "F-1");
 });
 
+const proven = (id: string, grade?: unknown) => ({
+  id,
+  title: id,
+  severity: "high",
+  status: "exploit_verified",
+  endpoint: "/a",
+  ...(grade === undefined ? {} : { grade }),
+});
+
+test("reportableFindings keeps a proven finding cleared to submit or never graded", () => {
+  const rows = [
+    proven("F-submit", "submit"),
+    proven("F-null", null),
+    proven("F-empty", ""),
+    proven("F-none"),
+  ];
+  assert.deepEqual(
+    reportableFindings(rows).map((finding) => finding.id),
+    ["F-submit", "F-null", "F-empty", "F-none"],
+  );
+});
+
+test("reportableFindings leaves out a proven finding the grader held or discarded", () => {
+  const rows = [
+    proven("F-hold", "hold"),
+    proven("F-discard", "discard"),
+    proven("F-submit", "submit"),
+  ];
+  assert.deepEqual(
+    reportableFindings(rows).map((finding) => finding.id),
+    ["F-submit"],
+  );
+});
+
+test("reportableFindings leaves out a grade that is not one the grader gives", () => {
+  const rows = [proven("F-case", "Submit"), proven("F-number", 0), proven("F-false", false)];
+  assert.deepEqual(reportableFindings(rows), []);
+});
+
 test("reportableFindings treats a non-array as no findings", () => {
   assert.deepEqual(reportableFindings(undefined), []);
   assert.deepEqual(reportableFindings({ findings: [] }), []);
