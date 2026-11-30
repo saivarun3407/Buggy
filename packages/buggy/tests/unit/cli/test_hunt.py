@@ -283,6 +283,38 @@ class TestTheWholeFlow:
         for absent in ("probe_run", "finding_submit", "report_record_finding", "APPROVAL_REQUIRED"):
             assert absent not in text, absent
 
+    def test_the_builtin_run_counts_the_findings_the_store_verified(
+        self, tmp_path: Path, monkeypatch, capsys
+    ) -> None:
+        monkeypatch.setattr(hunt, "_recon", _FakeRecon(["completed"], RECORDS))
+        monkeypatch.setattr(hunt, "recon_available", lambda: True)
+        monkeypatch.setattr(hunt, "_stream_kickoff", lambda **_k: {"event_count": 3})
+        monkeypatch.setattr(hunt, "model_configured", lambda: True)
+        store = [
+            _finding(1, "high", "exploit_verified", "submit"),
+            _finding(2, "medium", "exploit_verified", "hold"),
+            _finding(3, "low", "candidate"),
+        ]
+        monkeypatch.setattr(hunt, "_capture", _FakeCapture(store))
+        stray = tmp_path / "workspace" / "acme" / "findings" / "FIND-001.md"
+        stray.parent.mkdir(parents=True)
+        stray.write_text("# a file the verifier never saw\n", encoding="utf-8")
+        assert _run(tmp_path, "https://app.acme.test", "--yes") == 0
+        err = capsys.readouterr().err
+        assert "findings         2 verified, 1 reportable" in err
+
+    def test_an_unreadable_store_is_not_counted_as_no_findings(
+        self, tmp_path: Path, monkeypatch, capsys
+    ) -> None:
+        monkeypatch.setattr(hunt, "_recon", _FakeRecon(["completed"], RECORDS))
+        monkeypatch.setattr(hunt, "recon_available", lambda: True)
+        monkeypatch.setattr(hunt, "_stream_kickoff", lambda **_k: {"event_count": 3})
+        monkeypatch.setattr(hunt, "model_configured", lambda: True)
+        monkeypatch.setattr(hunt, "_capture", lambda *_a, **_k: {"error": "capture is down"})
+        assert _run(tmp_path, "https://app.acme.test", "--yes") == 0
+        err = capsys.readouterr().err
+        assert "findings         not counted: the finding store could not be read" in err
+
     def test_a_failed_agent_run_still_leaves_the_recon_report(
         self, tmp_path: Path, monkeypatch, capsys
     ) -> None:

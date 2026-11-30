@@ -156,3 +156,33 @@ def test_main_rejects_bad_scope(tmp_path: Path) -> None:
         ]
     )
     assert rc == 2
+
+
+def test_main_counts_the_findings_the_store_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from buggy.cli import engage, hunt
+
+    monkeypatch.setattr(engage, "_dispatch_engagement_via_sdk", lambda **_kwargs: {})
+    store = [
+        {"id": "F-1", "severity": "high", "status": "exploit_verified", "grade": "submit"},
+        {"id": "F-2", "severity": "low", "status": "candidate", "grade": None},
+    ]
+    monkeypatch.setattr(hunt, "_capture", lambda _tool, **_arguments: {"findings": store})
+    stray = tmp_path / "t3" / "findings" / "FIND-001.md"
+    stray.parent.mkdir(parents=True)
+    stray.write_text("# a file the verifier never saw\n", encoding="utf-8")
+    rc = main(
+        [
+            "--target",
+            "https://api.example.com",
+            "--workspace-root",
+            str(tmp_path),
+            "--control-root",
+            str(tmp_path / "control"),
+            "--engagement-name",
+            "t3",
+        ]
+    )
+    assert rc == 0
+    assert "findings: 1 verified, 1 reportable" in capsys.readouterr().err

@@ -595,14 +595,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"engagement dispatch failed: {exc}", file=sys.stderr)
         return EXIT_INTERNAL
 
+    from buggy.cli.hunt import verified_findings_line  # noqa: PLC0415 - hunt imports this module
+
     engagement_dir = root / slug
-    findings = sorted(engagement_dir.glob("findings/FIND-*.md"))
     print(f"engagement complete: {slug}", file=sys.stderr)
     print(f"workspace: {engagement_dir}", file=sys.stderr)
-    if findings:
-        print(f"findings: {len(findings)} under {engagement_dir}/findings/", file=sys.stderr)
-    else:
-        print("findings: none recorded (see workspace + audit/ for activity)", file=sys.stderr)
+    print(f"findings: {verified_findings_line(slug, control)}", file=sys.stderr)
     print(
         f"audit ledger: <audit-root>/{slug}/roe-decisions.jsonl (verify with `buggy-cli audit`)",
         file=sys.stderr,

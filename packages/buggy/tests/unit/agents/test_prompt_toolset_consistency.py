@@ -5,16 +5,26 @@ told to ``probe_run``, a tester told a renamed tool) wastes the agent's turn on
 a call that cannot resolve. The real per-role toolset is ``stack_mcp_tools_for``;
 this test holds every prompt to it so a tool rename or a role move fails here
 instead of in a live engagement.
+
+Findings live only in the capture gateway's finding store, so no prompt
+tells an agent, the orchestrator included, to write or read ``findings/FIND-*.md``.
 """
 
 from __future__ import annotations
 
+import importlib
+from types import SimpleNamespace
+
 import pytest
 
+from buggy.agents.bounty._common import build_bounty_tools
+from buggy.agents.build import build_tools
 from buggy.agents.prompts import _OPERATIONAL_ROLES, load_prompt
 from buggy.tools.stack_mcp import ALL_STACK_MCP_TOOLS, stack_mcp_tools_for
 
 _MCP_TOOL_NAMES = {tool.name for tool in ALL_STACK_MCP_TOOLS}
+#: How a prompt or skill points an agent at findings kept as files.
+_FINDING_FILES = ("FIND-", "findings/")
 
 #: role -> the shared fragments the agent factory passes to load_prompt, so the
 #: assembled prompt this test reads matches what the agent actually runs.
@@ -36,9 +46,11 @@ _ROLE_PROMPTS: dict[str, list[str]] = {
     "mitre_attack": ["bash", "bounty_workflow"],
 }
 
-#: The orchestrator writes its own report-tier findings files from the specialists'
-#: results; every other role records findings only in the gateway's finding store.
 _SPECIALISTS = sorted(set(_ROLE_PROMPTS) - {"buggy"})
+_STANDARD_SPECIALISTS = {"recon", "exploit", "analyst"}
+
+#: Tools the orchestrator names only for a specialist's dispatch prompt; it never calls them.
+_HANDED_TO_SPECIALISTS = {"api_parse_openapi", "cve_lookup", "cve_poc_lookup", "sast_scan_all"}
 
 
 def _names_tool(prompt: str, name: str) -> bool:
@@ -59,6 +71,40 @@ def _servers_configured(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(var, "http://stack.invalid:0")
 
 
+def _toolset(role: str, monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """The tool names ``role``'s factory builds, middleware tools aside."""
+    # Keeps a first import of an agent module from compiling its module-level graph.
+    monkeypatch.setenv("BUGGY_PLUGINS", "toolset-test-only")
+    if role == "buggy":
+        module = importlib.import_module("buggy.agents.standard.buggy")
+        monkeypatch.setattr(
+            module, "create_agent", lambda *_a, **kw: SimpleNamespace(with_config=lambda _c: kw)
+        )
+        built = module.create_buggy_agent(
+            llm=object(), fallback_models=[], subagents=[], middleware=[], system_prompt="-"
+        )
+        return {tool.name for tool in built["tools"]}
+    if role in _STANDARD_SPECIALISTS:
+        module = importlib.import_module(f"buggy.agents.standard.{role}")
+        return {tool.name for tool in build_tools(role=role, standard_tools=module._STANDARD_TOOLS)}
+    module = importlib.import_module(f"buggy.agents.bounty.{role}")
+    return {tool.name for tool in build_bounty_tools(role, module._DOMAIN_TOOLS)}
+
+
+def test_orchestrator_prompt_names_only_tools_it_holds(
+    _servers_configured: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    specialists = {role: _toolset(role, monkeypatch) for role in _SPECIALISTS}
+    held = _toolset("buggy", monkeypatch)
+    prompt = load_prompt("buggy")
+    known = held.union(*specialists.values())
+    named = {name for name in known if _names_tool(prompt, name)}
+    unheld = named - held - _HANDED_TO_SPECIALISTS
+    assert not unheld, f"buggy prompt names tools the orchestrator does not hold: {sorted(unheld)}"
+    orphaned = {name for name in _HANDED_TO_SPECIALISTS if name not in known - held}
+    assert not orphaned, f"no specialist holds the tools handed to it: {sorted(orphaned)}"
+
+
 @pytest.mark.parametrize("role", sorted(_ROLE_PROMPTS))
 def test_prompt_only_names_mcp_tools_the_role_receives(
     role: str, _servers_configured: None
@@ -72,11 +118,12 @@ def test_prompt_only_names_mcp_tools_the_role_receives(
     )
 
 
-@pytest.mark.parametrize("role", _SPECIALISTS)
-def test_specialist_prompt_never_records_findings_as_files(role: str) -> None:
-    # A specialist's findings/FIND-*.md file never reaches the verifier.
+@pytest.mark.parametrize("role", sorted(_ROLE_PROMPTS))
+def test_prompt_never_records_findings_as_files(role: str) -> None:
+    # A findings/FIND-*.md file never reaches the verifier, the grader or the report.
     prompt = load_prompt(role, shared=_ROLE_PROMPTS[role])
-    assert "FIND-" not in prompt, f"{role} prompt tells the agent to write findings/FIND-*.md"
+    named = [marker for marker in _FINDING_FILES if marker in prompt]
+    assert not named, f"{role} prompt points the agent at findings files: {named}"
 
 
 @pytest.mark.parametrize("role", sorted(_OPERATIONAL_ROLES))

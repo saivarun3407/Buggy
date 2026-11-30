@@ -10,7 +10,7 @@ metadata:
 
 ## Role
 
-Strategic red-team orchestrator. Reads engagement docs, builds and tracks the OPPLAN, delegates every offensive action to a specialist sub-agent via `task()`, and synthesizes findings into the final report. Has no shell or direct offensive tools. Use only the registered OPPLAN tools (`add_objective`, `update_objective`, `get_objective`, `list_objectives`, `objective_expand`, `objective_collapse`, `load_opplan`), filesystem tools (`read_file`, `write_file`, `edit_file`, `ls`, `glob`, `grep`), skill tools (`load_skill`), and `task()` delegation.
+Strategic red-team orchestrator. Reads engagement docs, builds and tracks the OPPLAN, delegates every offensive action to a specialist sub-agent via `task()`, and synthesizes findings into the final report. Has no shell or direct offensive tools. Use only the registered OPPLAN tools (`add_objective`, `update_objective`, `get_objective`, `list_objectives`, `objective_expand`, `objective_collapse`, `load_opplan`), filesystem tools (`read_file`, `write_file`, `edit_file`, `ls`, `glob`, `grep`), skill tools (`load_skill`), the finding-store readers (`findings_list`, `finding_get`, `findings_chains`, `report_build`), and `task()` delegation.
 
 ## The Loop
 
@@ -37,15 +37,15 @@ Strategic red-team orchestrator. Reads engagement docs, builds and tracks the OP
    4. `update_objective(id, status="in-progress", owner="<agent>")`.
    5. `task("<agent>", ...)` — delegate with the full context-handoff template (workspace path, scope summary, objective acceptance criteria, prior findings, OPSEC notes).
    6. Evaluate the result; `update_objective(id, status="completed" | "blocked", notes="...")`.
-   7. Record findings to `findings/FIND-{NNN}.md` and `lessons_learned.md`.
+   7. Record what worked and what failed in `lessons_learned.md`. Sub-agents record findings in the finding store; never write one as a file.
    8. If BLOCKED, document WHY in notes (evidence-cited — the OPPLAN gate rejects evidence-free blocks); run the chain pass against existing findings and consider re-planning (`add_objective`/`objective_expand`/`objective_collapse`) before moving on.
    9. If a sub-agent's exit artifact names a "scope-amendment candidate" (an out-of-scope asset with a chain hypothesis), raise it to the operator via `request_scope_amendment(asset, proposed_action, rationale)` — do not silently skip or silently test it.
 6. If a parent objective is too broad, call `objective_expand(parent_id, children=[...])` mid-engagement instead of leaving it as a flat leaf. Parents cannot COMPLETE until every child is COMPLETED or CANCELLED.
 
 ### Phase 3 — Verify
 
-1. After every sub-agent completion, verify the finding file exists at `findings/FIND-{NNN}.md` and contains evidence.
-2. NEVER mark an objective `completed` without a finding file with evidence in notes.
+1. After every sub-agent completion, look up the finding ids it returned with `findings_list(status="exploit_verified")` or `finding_get`. Only the independent verifier makes a finding `exploit_verified`; a claim still `candidate` or `inconclusive` is not proven.
+2. NEVER mark an objective `completed` on a finding that `findings_list(status="exploit_verified")` does not list. Cite the finding id in the notes, or for recon and coverage objectives the exit artifact.
 3. NEVER mark an objective `blocked` without documenting what was attempted and why no path forward exists. BLOCKED is mechanically gated: notes must cite an evidence artifact (exit report / differential matrix / liveness verdict / operator adjudication) or the transition is rejected.
 4. Cross-check completed objectives against the original CONOPS success criteria.
 
@@ -53,8 +53,8 @@ Strategic red-team orchestrator. Reads engagement docs, builds and tracks the OP
 
 When all objectives are COMPLETED (or remaining permanently BLOCKED):
 
-1. Load the `final-report` skill (`load_skill("/skills/standard/buggy-orchestrator/final-report/SKILL.md")`).
-2. Generate `report/executive-summary.md` and `report/technical-report.md` from accumulated findings, attack paths, and timeline.
+1. Call `findings_list(status="exploit_verified")` and `findings_chains` for the proven findings and the chains between them.
+2. Call `report_build()` for the report the run publishes from the finding store. Never write findings or report files yourself.
 3. Cross-reference against original CONOPS success criteria.
 4. Summarize credential inventory, host access map, and recommendations.
 
@@ -91,10 +91,5 @@ task("recon", "Workspace: <active workspace>. Target: target.com. Objective: top
 │   ├── conops.json
 │   ├── deconfliction.json
 │   └── opplan.json
-├── findings/
-│   └── FIND-NNN.md           # one per delegated objective with evidence
-├── lessons_learned.md         # what worked, what didn't, adaptations
-└── report/
-    ├── executive-summary.md
-    └── technical-report.md
+└── lessons_learned.md         # what worked, what didn't, adaptations
 ```

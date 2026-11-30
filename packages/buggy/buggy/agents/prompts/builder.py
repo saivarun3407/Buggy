@@ -101,15 +101,6 @@ Do NOT narrate your thought process ("Let me now check...", "I'll proceed to..."
 Just execute. The operator can see your tool calls.
 </OUTPUT_DISCIPLINE>"""
 
-_FINDING_PROTOCOL_POINTER = """\
-<FINDING_PROTOCOL>
-Before recording findings, load the finding-protocol skill:
-`load_skill("/skills/shared/finding-protocol/SKILL.md")`
-This skill contains the finding document template, severity guide (CVSS v4.0),
-naming conventions, and post-creation checklist. Load it before creating any
-finding files.
-</FINDING_PROTOCOL>"""
-
 # The canonical loop of agent_bridge._RULES and cli/hunt.kickoff_text, for the
 # roles that receive the capture gateway's send and finding tools.
 _TESTER_FINDING_LIFECYCLE = """\
@@ -146,7 +137,7 @@ treat what it shows as a lead to re-send through `http_send`, `probe_run` or
 `recipe_run`, never as proof.
 </FINDING_LIFECYCLE>"""
 
-# For the operational roles that read the finding store but cannot add to it.
+# For the roles, the orchestrator included, that read the finding store but cannot add to it.
 _READER_FINDING_LIFECYCLE = """\
 <FINDING_LIFECYCLE>
 Findings live in the engagement's finding store, and only the testing specialists add
@@ -307,7 +298,7 @@ _OPERATIONAL_ROLES = {
 }
 
 # Passive/analysis-only roles get the quality guardrails (faithful reporting,
-# verification gate, finding protocol, output discipline, analyst mindset) but
+# verification gate, finding lifecycle, output discipline, analyst mindset) but
 # NOT the attack-oriented cross-cutting prompts (_MISSION_DIRECTIVE,
 # _KALI_ENVIRONMENT) which contradict their agent-specific rules.
 _PASSIVE_ROLES = {}
@@ -387,13 +378,13 @@ class PromptBuilder:
             # attack-oriented _MISSION_DIRECTIVE or _KALI_ENVIRONMENT.
             parts.append(_FAITHFUL_REPORTING)
             parts.append(_VERIFICATION_GATE)
-            parts.append(_FINDING_PROTOCOL_POINTER)
+            parts.append(_READER_FINDING_LIFECYCLE)
             parts.append(_OUTPUT_DISCIPLINE)
             parts.append(_ANALYST_MINDSET)
         elif self._role == "buggy":
             # Orchestrator gets reporting + output discipline but not verification gate
             parts.append(_FAITHFUL_REPORTING)
-            parts.append(_FINDING_PROTOCOL_POINTER)
+            parts.append(_READER_FINDING_LIFECYCLE)
             parts.append(_OUTPUT_DISCIPLINE)
             parts.append(_ANALYST_MINDSET)
             parts.append(_MISSION_DIRECTIVE)

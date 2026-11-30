@@ -446,6 +446,7 @@ def test_buggy_orchestrator_prompt_has_no_crash_or_stall_dispatch():
     not tell a shell-less orchestrator to run a ``bash``/``curl`` liveness probe.
     """
     import buggy
+    from buggy.agents.prompts import load_prompt
 
     prompts = Path(buggy.__file__).resolve().parent / "agents" / "prompts"
     workflow = (prompts / "workflows" / "buggy.md").read_text(encoding="utf-8")
@@ -454,7 +455,7 @@ def test_buggy_orchestrator_prompt_has_no_crash_or_stall_dispatch():
     assert 'task("soundwave"' not in workflow
     for text in (workflow, standard):
         assert "/skills/standard/buggy/" not in text
-        assert "/skills/standard/buggy-orchestrator/" in text
+    assert "/skills/standard/buggy-orchestrator/" in load_prompt("buggy")
     # The orchestrator has no shell; the liveness probe must not be a bash curl.
     assert "curl -sSo" not in standard
 

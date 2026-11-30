@@ -19,8 +19,7 @@ Middleware stack (selected for orchestration):
   10. PatchToolCallsMiddleware — repair dangling tool calls
 
 The orchestrator carries engagement-level intelligence tools (cross-session
-memory, OSINT feeds, consensus validation, structured export,
-CART scheduling) directly — these are coordination concerns that span
+memory, OSINT feeds, CART scheduling) directly — these are coordination concerns that span
 sub-agent lifetimes. All offensive work still goes through task() delegation;
 SandboxNotificationMiddleware lives on each sub-agent (where bash runs).
 
@@ -69,10 +68,7 @@ from buggy.llm import LLMFactory
 from buggy.tools.assessment import ASSESSMENT_TOOLS
 from buggy.tools.interaction import request_scope_amendment
 from buggy.tools.research.cart import CART_TOOLS
-from buggy.tools.research.consensus import CONSENSUS_TOOLS
 from buggy.tools.research.engagement_intel import ENGAGEMENT_INTEL_TOOLS
-from buggy.tools.research.structured_findings import STRUCTURED_FINDING_TOOLS
-from buggy.tools.research.tools import allocate_finding_id
 from buggy_core.plugin_loader import (
     is_bundle_enabled,
     load_plugin_callbacks,
@@ -166,10 +162,10 @@ def create_buggy_agent(
         # The orchestrator carries these tool categories directly:
         #
         # 1. Engagement-level intelligence & coordination tools:
-        #    cross-session memory (recall/store), OSINT feeds (KEV/GHSA),
-        #    consensus validation, structured export, CART,
-        #    and finding-ID allocation for parallel dispatch. These carry no
-        #    daemon dependency, so they are always registered.
+        #    cross-session memory (recall/store), OSINT feeds (KEV/GHSA) and
+        #    CART. These carry no daemon dependency, so they are always
+        #    registered. Findings are read from the capture gateway's finding
+        #    store (``stack_mcp_tools_for``), never kept as files here.
         # 2. ``request_scope_amendment``: the operator-approval channel for
         #    out-of-scope opportunities discovered mid-engagement. Lives on
         #    the orchestrator (not sub-agents) because scope adjudication is
@@ -190,15 +186,12 @@ def create_buggy_agent(
         orchestrator_tools = [
             *ASSESSMENT_TOOLS,
             *ENGAGEMENT_INTEL_TOOLS,
-            *CONSENSUS_TOOLS,
-            *STRUCTURED_FINDING_TOOLS,
             *CART_TOOLS,
             # Session broker — operator-provided or agent-captured auth
             # sessions are stored once here and vendored to specialists via
             # ``session_get``; the orchestrator checks ``session_list``
             # before dispatching authenticated probes.
             *SESSION_TOOLS,
-            allocate_finding_id,
             request_scope_amendment,
         ]
         if devin_available():

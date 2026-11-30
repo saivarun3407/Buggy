@@ -31,9 +31,6 @@ from buggy.agents.prompts.builder import (
     _FAITHFUL_REPORTING as _FAITHFUL_REPORTING,
 )
 from buggy.agents.prompts.builder import (
-    _FINDING_PROTOCOL_POINTER as _FINDING_PROTOCOL_POINTER,
-)
-from buggy.agents.prompts.builder import (
     _OPERATIONAL_ROLES as _OPERATIONAL_ROLES,
 )
 from buggy.agents.prompts.builder import (

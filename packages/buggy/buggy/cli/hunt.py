@@ -1959,6 +1959,15 @@ def count_findings(section: Any) -> dict[str, Any]:
     return counts
 
 
+def verified_findings_line(slug: str, control: Path) -> str:
+    """How many findings the store verified, and how many of those are reportable."""
+    counts = count_findings(status_sections(slug, control).get("findings"))
+    if not counts["available"]:
+        return "not counted: the finding store could not be read"
+    verified, reportable = (sum(counts[key].values()) for key in ("exploit_verified", "reportable"))
+    return f"{verified} verified, {reportable} reportable"
+
+
 def recon_is_complete(state: str) -> bool:
     """False for a recon run that timed out or ended in any state but ``completed``.
 
@@ -2741,7 +2750,6 @@ def run_stages(  # noqa: PLR0912, PLR0915
     slug: str,
     scope: dict[str, Any],
     control: Path,
-    workspace: Path,
     *,
     since: float,
 ) -> dict[str, Any]:
@@ -2885,11 +2893,8 @@ def run_stages(  # noqa: PLR0912, PLR0915
         )
         return outcome
 
-    findings = sorted((workspace / slug).glob("findings/FIND-*.md"))
     print(f"\ndone: {slug} ({result.get('event_count', 0)} agent events)", file=sys.stderr)
-    print(
-        f"  findings         {len(findings)} under {workspace / slug / 'findings'}", file=sys.stderr
-    )
+    print(f"  findings         {verified_findings_line(slug, control)}", file=sys.stderr)
     print(f"  approvals        buggy-cli approvals list {slug}", file=sys.stderr)
     print(f"  audit ledger     buggy-cli audit {slug}", file=sys.stderr)
     return outcome
@@ -3122,9 +3127,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         )
         outcome = finalize_outcome(control, slug, args)
     else:
-        outcome = run_stages(
-            args, slug, scope, control, workspace, since=0.0 if resumed else started_at
-        )
+        outcome = run_stages(args, slug, scope, control, since=0.0 if resumed else started_at)
     result = build_result(slug, outcome, status_sections(slug, control), now=time.time())
     code = exit_code(result, fail_on=args.fail_on, fail_on_issues=args.fail_on_issues)
     try:
