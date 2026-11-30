@@ -15,13 +15,13 @@ denies, or redirects the action via a pluggable transport.
 
 Transport abstraction
 ---------------------
-The middleware does NOT hardcode any specific event-log format. PR #303
-(events.jsonl) and any future operator-UI bridge plug in via the
-:class:`ApprovalTransport` protocol: the middleware emits an
-:class:`ApprovalRequest`, awaits a :class:`ApprovalDecision`, and applies
-it. The default :class:`InProcessApprovalTransport` is useful for unit
-tests; the file-backed :class:`FileBackedApprovalTransport` reads/writes
-a JSONL queue compatible with the eventual #303 wire format.
+The middleware does NOT hardcode any specific event-log format. A future
+operator-UI bridge plugs in via the :class:`ApprovalTransport` protocol:
+the middleware emits an :class:`ApprovalRequest`, awaits a
+:class:`ApprovalDecision`, and applies it. The default
+:class:`InProcessApprovalTransport` is useful for unit tests; the
+file-backed :class:`FileBackedApprovalTransport` reads and writes an
+append-only JSONL request/decision queue.
 
 Policy
 ------
@@ -50,11 +50,6 @@ Place above SafeCommand so RoE refusals still fire after operator
 approval (operator approval cannot override RoE — defense in depth)::
 
     HITLApproval -> SafeCommand -> PromptInjectionShield -> <skill layer>
-
-The TODO note marks where the Skillogy / OPPLAN-matrix landings will
-shift the policy resolution: technique-tagged objectives will be the
-primary policy key once the matrix lands; tool-name patterns become a
-fallback.
 """
 
 from __future__ import annotations
@@ -141,7 +136,7 @@ class ApprovalDecision:
 class ApprovalTransport(Protocol):
     """Transport contract for shuttling approvals between agent runtime and operator UI.
 
-    PR #303 events.jsonl + future WebSocket bridge implement this protocol.
+    A future operator-UI or WebSocket bridge implements this protocol.
     """
 
     def submit(self, request: ApprovalRequest) -> None: ...
@@ -206,7 +201,7 @@ def approval_paths(workspace: str, engagement_name: str | None = None) -> tuple[
 
 
 class FileBackedApprovalTransport:
-    """JSONL-backed transport compatible with the planned events.jsonl wire format.
+    """JSONL-backed transport for the operator's approval request/decision queue.
 
     Writes ``approval_request`` records to ``requests_path`` and polls
     ``decisions_path`` for matching ``approval_decision`` records. Both
@@ -350,18 +345,17 @@ class HITLApprovalMiddleware(AgentMiddleware):
 
     See module docstring for stack ordering and policy semantics.
 
-    TODO(OPPLAN matrix migration): once the OPPLAN -> ATT&CK matrix
-    redesign lands, policy resolution should prefer technique-tag
-    matching from the active objective; tool-name patterns remain as a
-    fallback for unmapped tools. The data shape here already supports
-    technique-tag rules — only the resolution order needs to flip.
+    Policy resolution matches an objective's technique tag before a
+    tool-name pattern (:meth:`_match_rule`), and
+    :data:`DEFAULT_HIGH_IMPACT_POLICY` lists its technique-tag rules first,
+    so a tagged objective is matched on its technique before any tool-name
+    fallback.
 
-    TODO(events.jsonl wiring): PR #303 lands a unified events.jsonl
-    event log. When it merges, replace the FileBackedApprovalTransport's
-    bespoke files with the unified log: ``approval_request`` and
-    ``approval_decision`` records share the same file, matched by
-    ``kind`` and ``request_id``. The transport contract here does not
-    change; only its implementation does.
+    The approval round-trip needs a bidirectional request/decision queue, so
+    it keeps its own ``requests.jsonl`` and ``decisions.jsonl`` rather than
+    the engagement ``events.jsonl``: that log
+    (:class:`buggy.middleware.event_logging.EventLogMiddleware`) is an
+    append-only, content-redacted timeline with no decision read-back.
     """
 
     def __init__(

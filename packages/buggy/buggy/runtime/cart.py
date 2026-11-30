@@ -38,9 +38,6 @@ What this module deliberately does NOT do
   invocations of the orchestrator can ever execute commands, and those go
   through the same HITL / SafeCommand / PromptInjection stack as a fresh
   engagement.
-
-TODO markers flag the OPPLAN-matrix migration touch-points (see
-``OPPLANAdapter`` and ``_select_objectives_for_techniques``).
 """
 
 from __future__ import annotations
@@ -275,10 +272,9 @@ class OPPLANAdapter(Protocol):
 class LinearOPPLANAdapter:
     """Default adapter wrapping the current linear OPPLAN module.
 
-    TODO(OPPLAN matrix): once the redesign lands, swap to
-    MatrixOPPLANAdapter (or rewire this class) to enable per-technique
-    objective filtering. The CART code calling this adapter does not
-    change.
+    A different OPPLAN backend plugs in by implementing the
+    :class:`OPPLANAdapter` protocol; CART consumes only that contract, so
+    swapping the backend never touches the calling code.
     """
 
     def __init__(self, opplan: Any) -> None:
