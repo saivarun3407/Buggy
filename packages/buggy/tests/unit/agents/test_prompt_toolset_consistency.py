@@ -72,6 +72,13 @@ def test_prompt_only_names_mcp_tools_the_role_receives(
     )
 
 
+@pytest.mark.parametrize("role", _SPECIALISTS)
+def test_specialist_prompt_never_records_findings_as_files(role: str) -> None:
+    # A specialist's findings/FIND-*.md file never reaches the verifier.
+    prompt = load_prompt(role, shared=_ROLE_PROMPTS[role])
+    assert "FIND-" not in prompt, f"{role} prompt tells the agent to write findings/FIND-*.md"
+
+
 @pytest.mark.parametrize("role", sorted(_OPERATIONAL_ROLES))
 def test_operational_prompt_names_the_finding_path_its_toolset_supports(
     role: str, _servers_configured: None
