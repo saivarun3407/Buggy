@@ -44,6 +44,7 @@ var (
 	huntNoWeb          bool
 	huntAgentAttempts  int
 	huntDisproverModel string
+	huntPolishReport   bool
 )
 
 var huntCmd = &cobra.Command{
@@ -98,6 +99,7 @@ func init() {
 	huntCmd.Flags().BoolVar(&huntNoWeb, "no-web", false, noWebFlagHelp)
 	huntCmd.Flags().IntVar(&huntAgentAttempts, "agent-attempts", defaultAttempts, attemptsFlagHelp)
 	huntCmd.Flags().StringVar(&huntDisproverModel, "disprover-model", "", disproverModelHelp)
+	huntCmd.Flags().BoolVar(&huntPolishReport, "polish-report", false, "Have a model add an executive summary, business impact and a fix example per proven finding to the reports (IDs, severities, URLs, hashes and proofs unchanged)")
 	rootCmd.AddCommand(huntCmd)
 }
 
@@ -129,6 +131,8 @@ type huntFlags struct {
 	createAccounts bool
 	accountEmail   string
 	claudeCode     bool   // decided once: Claude Code runs the agent stage
+	disprover      bool   // decided once: the built-in agents' disprover stage finalizes the run
+	polishReport   bool   // the model-written narrative (--polish-report), added by whichever step writes the final reports
 	probeBudget    string // a number; empty: not set
 	lab            bool
 	internal       bool
@@ -175,6 +179,7 @@ func currentHuntFlags() huntFlags {
 		noWeb:          huntNoWeb,
 		attempts:       huntAgentAttempts,
 		disproverModel: huntDisproverModel,
+		polishReport:   huntPolishReport,
 	}
 }
 
@@ -250,6 +255,8 @@ func huntOperatorCommand(targets []string, f huntFlags) []string {
 		{"--internal", f.internal},
 		{"--allow-sandbox-network", f.allowSandbox},
 		{"--port-scan", f.portScan},
+		// A finalize step after the operator's hunt rewrites the reports; it polishes them then.
+		{"--polish-report", f.polishReport && !f.claudeCode && !f.disprover},
 	} {
 		if toggle.on {
 			cliArgs = append(cliArgs, toggle.flag)
@@ -318,6 +325,10 @@ func runHunt(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	flags.claudeCode = claude
+	if flags.polishReport && flags.lite {
+		return errors.New("--polish-report needs a model: the lite stack has none (drop --lite)")
+	}
+	flags.disprover = builtinWantsDisprover(flags)
 	_, env, err := prepareStackFor(cmd, flags.skipsModelAuth())
 	if err != nil {
 		return err
@@ -356,10 +367,9 @@ func runHunt(cmd *cobra.Command, args []string) error {
 	// stack) and is the only container with the control root mounted
 	// read-write: `buggy-cli hunt` writes the enforced scope there, which the
 	// other services can only read.
-	builtinDisprover := builtinWantsDisprover(flags)
 	var operatorEnv map[string]string
 	pointer := ""
-	if flags.claudeCode || builtinDisprover {
+	if flags.claudeCode || flags.disprover {
 		// The engagement name is derived inside the operator's hunt; it writes
 		// it to this one-time file so the agent and disprover stages know which
 		// one to run.
@@ -380,9 +390,10 @@ func runHunt(cmd *cobra.Command, args []string) error {
 				FailOn: flags.failOn, FailOnIssues: flags.failOnIssues, Web: !flags.noWeb,
 				Attempts: flags.attempts, AuditDir: auditDir(env),
 				DisproverModel: disproverModel(flags.disproverModel),
+				PolishReport:   flags.polishReport,
 			})
 		}
-	case builtinDisprover:
+	case flags.disprover:
 		slug := readHuntPointer(controlDir(env), pointer)
 		code, _, known := huntVerdict(runErr)
 		// Buggy's own agents ran inside the operator's hunt; after it, the
@@ -392,6 +403,7 @@ func runHunt(cmd *cobra.Command, args []string) error {
 			runErr = builtinDisproverStage(c, slug, agentStageOptions{
 				FailOn: flags.failOn, FailOnIssues: flags.failOnIssues, AuditDir: auditDir(env),
 				DisproverModel: disproverModel(flags.disproverModel),
+				PolishReport:   flags.polishReport,
 			})
 		}
 	default:

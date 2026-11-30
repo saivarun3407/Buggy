@@ -284,8 +284,8 @@ func TestClaudeAgentStage_FinalizesEvenWhenClaudeFails(t *testing.T) {
 		webs = append(webs, run.Web)
 		return claudeResult{}, errors.New("exit status 1")
 	}
-	finalizeHuntFn = func(_ *compose.Compose, slug, runner, failOn string, issues bool, disprover string) error {
-		finalized = append(finalized, slug+"|"+runner+"|"+failOn+"|"+disprover)
+	finalizeHuntFn = func(_ *compose.Compose, slug, runner string, opts agentStageOptions, disprover string) error {
+		finalized = append(finalized, slug+"|"+runner+"|"+opts.FailOn+"|"+disprover)
 		return nil
 	}
 	if err := claudeAgentStage(huntCompose(false), "acme", agentStageOptions{FailOn: "high", Web: true, Attempts: 3}); err != nil {

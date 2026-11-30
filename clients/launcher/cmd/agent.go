@@ -428,18 +428,26 @@ func runClaude(c *compose.Compose, slug string, run claudeRun, recordsDir string
 // after the agent stage, and returns the operator command's error (its exit
 // code is the hunt's verdict). runner names the agent that ran (claude-code or
 // builtin) so the result records it.
-func finalizeHunt(c *compose.Compose, slug, runner, failOn string, failOnIssues bool, disprover string) error {
+func finalizeHunt(c *compose.Compose, slug, runner string, opts agentStageOptions, disprover string) error {
+	return c.RunInteractive([]string{compose.Profiles.Operator}, "operator", nil, finalizeCommand(slug, runner, opts, disprover)...)
+}
+
+// finalizeCommand is the operator command finalizeHunt runs.
+func finalizeCommand(slug, runner string, opts agentStageOptions, disprover string) []string {
 	cliArgs := []string{"buggy-cli", "hunt", "--resume", slug, "--finalize", "--agent-runner", runner, "--yes"}
 	if disprover != "" {
 		cliArgs = append(cliArgs, "--disprover", disprover)
 	}
-	if failOn != "" {
-		cliArgs = append(cliArgs, "--fail-on", failOn)
+	if opts.FailOn != "" {
+		cliArgs = append(cliArgs, "--fail-on", opts.FailOn)
 	}
-	if failOnIssues {
+	if opts.FailOnIssues {
 		cliArgs = append(cliArgs, "--fail-on-issues")
 	}
-	return c.RunInteractive([]string{compose.Profiles.Operator}, "operator", nil, cliArgs...)
+	if opts.PolishReport {
+		cliArgs = append(cliArgs, "--polish-report")
+	}
+	return cliArgs
 }
 
 // agentStageOptions are the settings of one Claude Code agent stage.
@@ -453,6 +461,8 @@ type agentStageOptions struct {
 	// DisproverModel runs the skeptic session on a different model than the
 	// agent (--disprover-model / BUGGY_DISPROVER_MODEL); empty keeps the default.
 	DisproverModel string
+	// PolishReport has the finalize step add the model-written narrative (--polish-report).
+	PolishReport bool
 }
 
 // claudeAgentStage runs Claude Code on one engagement and closes the run.
@@ -469,7 +479,7 @@ func claudeAgentStage(c *compose.Compose, slug string, opts agentStageOptions) e
 	}
 	ui.Info("Agent stage: Claude Code on this machine, with your Claude sign-in (no model key). " + reach)
 	disprover := runAgentSessions(c, slug, opts)
-	return finalizeHuntFn(c, slug, agentRunner, opts.FailOn, opts.FailOnIssues, disprover)
+	return finalizeHuntFn(c, slug, agentRunner, opts, disprover)
 }
 
 func controlDir(env map[string]string) string {

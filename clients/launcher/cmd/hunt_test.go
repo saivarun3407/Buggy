@@ -473,3 +473,42 @@ func TestHuntVerdict(t *testing.T) {
 		t.Error("success was reported as a failed verdict")
 	}
 }
+
+// --polish-report goes to the one command that writes the final reports: the
+// operator's hunt, or the finalize step when an agent or disprover stage follows.
+func TestPolishReport_ReachesTheStepThatWritesTheFinalReports(t *testing.T) {
+	builtin := huntOperatorCommand([]string{"example.com"}, huntFlags{mode: "enforce", polishReport: true})
+	if !slices.Contains(builtin, "--polish-report") {
+		t.Errorf("the built-in hunt did not get --polish-report: %v", builtin)
+	}
+	for _, f := range []huntFlags{
+		{mode: "enforce", polishReport: true, claudeCode: true},
+		{mode: "enforce", polishReport: true, disprover: true},
+		{mode: "enforce"},
+	} {
+		if got := huntOperatorCommand([]string{"example.com"}, f); slices.Contains(got, "--polish-report") {
+			t.Errorf("operator polished a report a later step rewrites (%+v): %v", f, got)
+		}
+	}
+	final := finalizeCommand("acme", agentRunner, agentStageOptions{FailOn: "high", PolishReport: true}, "ran")
+	want := []string{
+		"buggy-cli", "hunt", "--resume", "acme", "--finalize", "--agent-runner", agentRunner, "--yes",
+		"--disprover", "ran", "--fail-on", "high", "--polish-report",
+	}
+	if !reflect.DeepEqual(final, want) {
+		t.Errorf("finalize argv:\n got %v\nwant %v", final, want)
+	}
+	if slices.Contains(finalizeCommand("acme", agentRunner, agentStageOptions{}, ""), "--polish-report") {
+		t.Error("finalize polished without --polish-report")
+	}
+}
+
+func TestPolishReport_IsRefusedOnTheLiteStack(t *testing.T) {
+	prevLite, prevPolish := huntLite, huntPolishReport
+	t.Cleanup(func() { huntLite, huntPolishReport = prevLite, prevPolish })
+	huntLite, huntPolishReport = true, true
+	err := runHunt(huntCmd, []string{"example.com"})
+	if err == nil || !strings.Contains(err.Error(), "--polish-report needs a model") {
+		t.Fatalf("want the lite refusal, got %v", err)
+	}
+}

@@ -355,7 +355,7 @@ func builtinDisproverStage(c *compose.Compose, slug string, opts agentStageOptio
 	records := recordsDirFor(opts.AuditDir, slug)
 	st, statusErr := bridgeStatusFn(c, slug, session, records, nil)
 	disprover := runDisprover(c, slug, session, records, st, statusErr, opts.DisproverModel)
-	return finalizeHuntFn(c, slug, agentBuiltin, opts.FailOn, opts.FailOnIssues, disprover)
+	return finalizeHuntFn(c, slug, agentBuiltin, opts, disprover)
 }
 
 // runDisprover runs the skeptic session when agent-made findings were verified.

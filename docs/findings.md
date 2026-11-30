@@ -632,9 +632,9 @@ a NUL in a response, are removed, so they cannot corrupt the file.
 
 ### Narrative (`--polish-report`)
 
-`buggy-cli hunt --polish-report` has a model (the `analyst` role, through the
-LiteLLM proxy) add, in `report.md`, `report.html`, `report.json` and
-`report.docx`:
+`buggy hunt <target> --polish-report` (or `buggy-cli hunt --polish-report` in
+the operator container) has a model (the `analyst` role, through the LiteLLM
+proxy) add, in `report.md`, `report.html`, `report.json` and `report.docx`:
 
 - an executive summary;
 - per proven finding, its business impact and a remediation example in the
@@ -650,7 +650,10 @@ a finding ID) is refused; the model is asked once more, and if that reply is
 refused too, or the model cannot be reached, the reports stay as written and
 `hunt` says why. Every narrative section is labelled as written by a model,
 and its text is escaped like any other finding text
-(`buggy.findings.narrative`).
+(`buggy.findings.narrative`). The launcher passes the flag to whichever step
+writes the final reports (the hunt itself, or the finalize step after a
+Claude Code or disprover stage), so the model is asked once. It is refused
+with `--lite`, whose stack has no model proxy.
 
 ## Retest
 

@@ -42,7 +42,7 @@ func fakeStage(t *testing.T, statuses []stageStatus) *stageRecorder {
 		rec.runs = append(rec.runs, run)
 		return claudeResult{}, nil
 	}
-	finalizeHuntFn = func(*compose.Compose, string, string, string, bool, string) error { return nil }
+	finalizeHuntFn = func(*compose.Compose, string, string, agentStageOptions, string) error { return nil }
 	return rec
 }
 
@@ -375,7 +375,7 @@ func fakeBuiltinStage(t *testing.T, st stageStatus) (*[]claudeRun, *[]string) {
 		*runs = append(*runs, run)
 		return claudeResult{}, nil
 	}
-	finalizeHuntFn = func(_ *compose.Compose, slug, runner, _ string, _ bool, disprover string) error {
+	finalizeHuntFn = func(_ *compose.Compose, slug, runner string, _ agentStageOptions, disprover string) error {
 		*finalized = append(*finalized, slug+"|"+runner+"|"+disprover)
 		return nil
 	}
