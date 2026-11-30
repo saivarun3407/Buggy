@@ -392,12 +392,6 @@
    "verified": "e8e5734b8ea453bed7d31bc0badb9921ac8b2053b0644b5c6aacc40628e80191"
   },
   {
-   "name": "ad",
-   "path": "standard/exploit/ad/SKILL.md",
-   "sha256": "309e0a3dde4ad683b0d85499d87eba26b525dd5d29d1c702dc8ba568ace50410",
-   "verified": "309e0a3dde4ad683b0d85499d87eba26b525dd5d29d1c702dc8ba568ace50410"
-  },
-  {
    "name": "api-overview",
    "path": "standard/exploit/api/SKILL.md",
    "sha256": "413a15ba9283e3e1c14957a4bb91deeaa0b93f2e6b705a8c8567ccae624b1a4e",
@@ -470,54 +464,6 @@
    "verified": "146d292ee34dd9fcaa46ecdce4daaf5b4981d40167131f6fa0f93caf86297450"
   },
   {
-   "name": "ics-ot-overview",
-   "path": "standard/exploit/ics-ot/SKILL.md",
-   "sha256": "bc2cf304bd8b0a64c1d541414e08a4999ad3d1b7789c33e86af1e7d61086ee3d",
-   "verified": "bc2cf304bd8b0a64c1d541414e08a4999ad3d1b7789c33e86af1e7d61086ee3d"
-  },
-  {
-   "name": "ics-bacnet",
-   "path": "standard/exploit/ics-ot/bacnet/SKILL.md",
-   "sha256": "677a4973ff1f4d6d3d80575fd477e93674fe82915a3667bfbcd0a61cc3181d97",
-   "verified": "677a4973ff1f4d6d3d80575fd477e93674fe82915a3667bfbcd0a61cc3181d97"
-  },
-  {
-   "name": "ics-dnp3",
-   "path": "standard/exploit/ics-ot/dnp3/SKILL.md",
-   "sha256": "b1c5b1b9ab0ee9bc16cb3257f315e738ff8266a5a8077d811b5eb4931463c262",
-   "verified": "b1c5b1b9ab0ee9bc16cb3257f315e738ff8266a5a8077d811b5eb4931463c262"
-  },
-  {
-   "name": "enip-cip",
-   "path": "standard/exploit/ics-ot/enip-cip/SKILL.md",
-   "sha256": "4875ae2e72b0a163e7d11a2e01ddfdb76403b99aa790e8b2d60cb5f82a681880",
-   "verified": "4875ae2e72b0a163e7d11a2e01ddfdb76403b99aa790e8b2d60cb5f82a681880"
-  },
-  {
-   "name": "ics-modbus",
-   "path": "standard/exploit/ics-ot/modbus/SKILL.md",
-   "sha256": "bf5ea55140e6107c969a10bc9da74331b7f9308dd40cfd75f9d81dbb8d3dae07",
-   "verified": "bf5ea55140e6107c969a10bc9da74331b7f9308dd40cfd75f9d81dbb8d3dae07"
-  },
-  {
-   "name": "opcua",
-   "path": "standard/exploit/ics-ot/opcua/SKILL.md",
-   "sha256": "01ed638029cfb791143f0e783a51b1f10831cf34b727d95338dd37e5ee43cd23",
-   "verified": "01ed638029cfb791143f0e783a51b1f10831cf34b727d95338dd37e5ee43cd23"
-  },
-  {
-   "name": "profinet",
-   "path": "standard/exploit/ics-ot/profinet/SKILL.md",
-   "sha256": "c99cd0fcf63bfc11781a1b639efd240beab23b76732f0fdda0d5591bb0bbba0a",
-   "verified": "c99cd0fcf63bfc11781a1b639efd240beab23b76732f0fdda0d5591bb0bbba0a"
-  },
-  {
-   "name": "ics-s7comm",
-   "path": "standard/exploit/ics-ot/s7comm/SKILL.md",
-   "sha256": "900dfb4379e6eeb73fea9d1c6d00496e95a91c34dde5000e751023b6353ffe81",
-   "verified": "900dfb4379e6eeb73fea9d1c6d00496e95a91c34dde5000e751023b6353ffe81"
-  },
-  {
    "name": "exploit-reporting",
    "path": "standard/exploit/reporting/SKILL.md",
    "sha256": "3a908f3725b8ad7ed7aa8962390485bbc10318b06ff4fc672fdf2c347a05d2ff",
@@ -532,8 +478,8 @@
   {
    "name": "supplychain-overview",
    "path": "standard/exploit/supplychain/SKILL.md",
-   "sha256": "31a2c5b359bc0cc89de57d83fb4e97a705be0ff166d6b26dc4137a16d3c9ee51",
-   "verified": "31a2c5b359bc0cc89de57d83fb4e97a705be0ff166d6b26dc4137a16d3c9ee51"
+   "sha256": "3862d186cdf8948db290e5299dfb13f3ddb9a3eb705f9a6b97b900f61fecf74d",
+   "verified": "3862d186cdf8948db290e5299dfb13f3ddb9a3eb705f9a6b97b900f61fecf74d"
   },
   {
    "name": "dep-confusion",
@@ -1954,8 +1900,8 @@
   {
    "name": "sandworm",
    "path": "standard/soundwave/threat-profile/emulation/sandworm/SKILL.md",
-   "sha256": "e1be230d3bc8866ad7ecf1c22d9a2ccdf7843460c0c351fd99055a774aeb9f1c",
-   "verified": "e1be230d3bc8866ad7ecf1c22d9a2ccdf7843460c0c351fd99055a774aeb9f1c"
+   "sha256": "302182051c6cbaa916ebc2aca822de41d1051b070c4c85a50af85ea61f87de51",
+   "verified": "302182051c6cbaa916ebc2aca822de41d1051b070c4c85a50af85ea61f87de51"
   },
   {
    "name": "emulation-scattered-spider",
