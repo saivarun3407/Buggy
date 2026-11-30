@@ -110,11 +110,26 @@ var (
 )
 
 var (
-	agentFailOn       string
-	agentFailOnIssues bool
-	agentNoWeb        bool
-	agentAttempts     int
+	agentFailOn         string
+	agentFailOnIssues   bool
+	agentNoWeb          bool
+	agentAttempts       int
+	agentDisproverModel string
 )
+
+// disproverModelHelp is the help of --disprover-model on `buggy agent`/`buggy hunt`.
+const disproverModelHelp = "Run the disprover (skeptic) session on this model instead of the " +
+	"agent's, so a shared model blind spot does not survive triage; falls back to " +
+	"$BUGGY_DISPROVER_MODEL"
+
+// disproverModel is the model the skeptic runs on: the flag, else the env, else
+// empty (the agent's own model).
+func disproverModel(flag string) string {
+	if flag != "" {
+		return flag
+	}
+	return os.Getenv("BUGGY_DISPROVER_MODEL")
+}
 
 var agentCmd = &cobra.Command{
 	Use:   "agent ENGAGEMENT",
@@ -135,6 +150,7 @@ func init() {
 	agentCmd.Flags().BoolVar(&agentFailOnIssues, "fail-on-issues", false, "With --fail-on: also count known issues from the recon report")
 	agentCmd.Flags().BoolVar(&agentNoWeb, "no-web", false, noWebFlagHelp)
 	agentCmd.Flags().IntVar(&agentAttempts, "attempts", defaultAttempts, attemptsFlagHelp)
+	agentCmd.Flags().StringVar(&agentDisproverModel, "disprover-model", "", disproverModelHelp)
 	rootCmd.AddCommand(agentCmd)
 }
 
@@ -182,6 +198,10 @@ type claudeRun struct {
 	Attempts int
 	Share    int // the run's tool-call cap; 0: the bridge's own budget
 	Web      bool
+	// Model overrides the model for this session (claude --model). Set only
+	// for the disprover, so it can judge findings on a different model than the
+	// one that produced them (--disprover-model / BUGGY_DISPROVER_MODEL).
+	Model string
 }
 
 // bridgeEnv is what the bridge container is told about this run.
@@ -309,7 +329,7 @@ func claudeArgsFor(configPath string, run claudeRun) []string {
 	case run.Attempt > 1:
 		prompt = claudeContinuePrompt
 	}
-	return []string{
+	args := []string{
 		"-p", prompt,
 		"--output-format", "json",
 		"--mcp-config", configPath,
@@ -318,6 +338,12 @@ func claudeArgsFor(configPath string, run claudeRun) []string {
 		"--allowedTools", allowed,
 		"--append-system-prompt", system,
 	}
+	// The disprover can run on a different model than the agent did, so a shared
+	// blind spot does not survive triage; other sessions keep the default.
+	if run.Role == roleSkeptic && run.Model != "" {
+		args = append(args, "--model", run.Model)
+	}
+	return args
 }
 
 // claudeResult is what one Claude Code session reported (--output-format json).
@@ -424,6 +450,9 @@ type agentStageOptions struct {
 	Attempts     int
 	// AuditDir is the host's audit root; the agent records go in <AuditDir>/<engagement>/agent.
 	AuditDir string
+	// DisproverModel runs the skeptic session on a different model than the
+	// agent (--disprover-model / BUGGY_DISPROVER_MODEL); empty keeps the default.
+	DisproverModel string
 }
 
 // claudeAgentStage runs Claude Code on one engagement and closes the run.
@@ -516,6 +545,7 @@ func runAgent(cmd *cobra.Command, args []string) error {
 	opts := agentStageOptions{
 		FailOn: agentFailOn, FailOnIssues: agentFailOnIssues, Web: !agentNoWeb,
 		Attempts: agentAttempts, AuditDir: auditDir(env),
+		DisproverModel: disproverModel(agentDisproverModel),
 	}
 	if err := claudeAgentStage(huntCompose(false), slug, opts); err != nil {
 		code, message, ok := huntVerdict(err)

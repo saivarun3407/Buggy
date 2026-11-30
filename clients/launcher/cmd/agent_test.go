@@ -94,6 +94,36 @@ func TestClaudeArgs_OnlyTheBridge(t *testing.T) {
 }
 
 // --no-web: no built-in tool at all, only the bridge allowed.
+func TestClaudeArgs_SkepticRunsOnTheDisproverModel(t *testing.T) {
+	withModel := claudeArgsFor("cfg.json", claudeRun{Role: roleSkeptic, Attempt: 1, Model: "opus-x"})
+	if flagValue(t, withModel, "--model") != "opus-x" {
+		t.Errorf("a skeptic with a disprover model must pass --model: %v", withModel)
+	}
+	noModel := claudeArgsFor("cfg.json", claudeRun{Role: roleSkeptic, Attempt: 1})
+	if slices.Contains(noModel, "--model") {
+		t.Errorf("a skeptic without a disprover model keeps the default: %v", noModel)
+	}
+	// Only the disprover overrides the model; an agent run never does.
+	agent := claudeArgsFor("cfg.json", claudeRun{Role: roleAgent, Attempt: 1, Model: "opus-x"})
+	if slices.Contains(agent, "--model") {
+		t.Errorf("an agent run must keep the default model: %v", agent)
+	}
+}
+
+func TestDisproverModel_FlagThenEnvThenDefault(t *testing.T) {
+	t.Setenv("BUGGY_DISPROVER_MODEL", "from-env")
+	if got := disproverModel("from-flag"); got != "from-flag" {
+		t.Errorf("the flag must win over the env: %q", got)
+	}
+	if got := disproverModel(""); got != "from-env" {
+		t.Errorf("an empty flag falls back to BUGGY_DISPROVER_MODEL: %q", got)
+	}
+	t.Setenv("BUGGY_DISPROVER_MODEL", "")
+	if got := disproverModel(""); got != "" {
+		t.Errorf("no flag and no env means the agent's own model: %q", got)
+	}
+}
+
 func TestClaudeArgs_NoWebHasNoBuiltinTools(t *testing.T) {
 	args := claudeArgs("/tmp/x/mcp.json", false)
 	if got := flagValue(t, args, "--tools"); got != "" {

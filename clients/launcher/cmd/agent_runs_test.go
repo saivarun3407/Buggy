@@ -386,11 +386,14 @@ func TestBuiltinDisproverStage_ChallengesFindingsThenFinalizesAsBuiltin(t *testi
 	stackHome(t)
 	runs, finalized := fakeBuiltinStage(t, stageStatus{ToChallenge: 2})
 	if err := builtinDisproverStage(huntCompose(false), "acme",
-		agentStageOptions{FailOn: "high", AuditDir: t.TempDir()}); err != nil {
+		agentStageOptions{FailOn: "high", AuditDir: t.TempDir(), DisproverModel: "opus-x"}); err != nil {
 		t.Fatalf("builtinDisproverStage: %v", err)
 	}
 	if len(*runs) != 1 || (*runs)[0].Role != roleSkeptic {
 		t.Fatalf("want one skeptic session, got %+v", *runs)
+	}
+	if (*runs)[0].Model != "opus-x" {
+		t.Errorf("the disprover model must reach the skeptic run, got %q", (*runs)[0].Model)
 	}
 	if !slices.Equal(*finalized, []string{"acme|builtin|ran"}) {
 		t.Errorf("finalized = %v, want the builtin runner and a disprover that ran", *finalized)

@@ -43,6 +43,7 @@ var (
 	huntFailOnIssues   bool
 	huntNoWeb          bool
 	huntAgentAttempts  int
+	huntDisproverModel string
 )
 
 var huntCmd = &cobra.Command{
@@ -96,6 +97,7 @@ func init() {
 	huntCmd.Flags().BoolVar(&huntFailOnIssues, "fail-on-issues", false, "With --fail-on: also count known issues from the recon report")
 	huntCmd.Flags().BoolVar(&huntNoWeb, "no-web", false, noWebFlagHelp)
 	huntCmd.Flags().IntVar(&huntAgentAttempts, "agent-attempts", defaultAttempts, attemptsFlagHelp)
+	huntCmd.Flags().StringVar(&huntDisproverModel, "disprover-model", "", disproverModelHelp)
 	rootCmd.AddCommand(huntCmd)
 }
 
@@ -138,8 +140,9 @@ type huntFlags struct {
 	resume         string
 	failOn         string
 	failOnIssues   bool
-	noWeb          bool // Claude Code agent stage: no web search, no research_fetch
-	attempts       int  // Claude Code agent stage: most short attempts
+	noWeb          bool   // Claude Code agent stage: no web search, no research_fetch
+	attempts       int    // Claude Code agent stage: most short attempts
+	disproverModel string // model the disprover runs on (--disprover-model); empty: the agent's
 }
 
 func currentHuntFlags() huntFlags {
@@ -171,6 +174,7 @@ func currentHuntFlags() huntFlags {
 		failOnIssues:   huntFailOnIssues,
 		noWeb:          huntNoWeb,
 		attempts:       huntAgentAttempts,
+		disproverModel: huntDisproverModel,
 	}
 }
 
@@ -375,6 +379,7 @@ func runHunt(cmd *cobra.Command, args []string) error {
 			runErr = claudeAgentStage(c, slug, agentStageOptions{
 				FailOn: flags.failOn, FailOnIssues: flags.failOnIssues, Web: !flags.noWeb,
 				Attempts: flags.attempts, AuditDir: auditDir(env),
+				DisproverModel: disproverModel(flags.disproverModel),
 			})
 		}
 	case builtinDisprover:
@@ -386,6 +391,7 @@ func runHunt(cmd *cobra.Command, args []string) error {
 		if slug != "" && (runErr == nil || (known && code == huntExitGate)) {
 			runErr = builtinDisproverStage(c, slug, agentStageOptions{
 				FailOn: flags.failOn, FailOnIssues: flags.failOnIssues, AuditDir: auditDir(env),
+				DisproverModel: disproverModel(flags.disproverModel),
 			})
 		}
 	default:
