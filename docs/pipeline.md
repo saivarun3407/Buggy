@@ -188,7 +188,10 @@ Limits: read-only GETs only (no body guessing: a POST can change state), 4
 pages per origin (answering API endpoints, pages with inputs, the root),
 headers and cookies on the first page only, 60 / 25 / 15 requests per page for
 query / header / cookie, 300 requests per run. Every request goes through the
-scoped, rate-limited client; logout or delete URLs are never used. Skipped
+scoped, rate-limited client; logout or delete URLs are never used. Every
+request carries a throwaway query parameter with a fresh value (a cache
+buster), so a response shaped by a guessed header can never be served to a
+visitor from a shared cache. Skipped
 with `passive_only`; a program can turn it off with
 `pipeline.disabled_stages: ["paramguess"]`.
 

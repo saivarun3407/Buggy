@@ -77,7 +77,9 @@ class Page:
         parser.feed(dom)
         values = {}
         for expression in run["expressions"]:
-            needle = json.loads(_INCLUDES.match(expression).group(1))
+            found = _INCLUDES.match(expression)
+            assert found is not None
+            needle = json.loads(found.group(1))
             values[expression] = {"value": needle in dom}
         return {
             "label": run["label"],

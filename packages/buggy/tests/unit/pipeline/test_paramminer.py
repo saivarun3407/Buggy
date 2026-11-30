@@ -207,6 +207,10 @@ class TestInThePipeline:
         hosts = {urlsplit(url).hostname for _m, url in env["opener"].requested}
         assert hosts <= {"www.acme.test", "api.acme.test"}
         assert {m for m, _url in env["opener"].requested if "zq" in _url} == {"GET"}
+        # Every guessing request carries a fresh cache buster: none can poison a cache.
+        guesses = [url for _m, url in env["opener"].requested if "zq" in url]
+        busters = [parse_qs(urlsplit(url).query)["zqcb"][0] for url in guesses]
+        assert len(busters) == len(set(busters)) == len(guesses)
 
     def test_passive_and_disabled_runs_guess_nothing(self, env) -> None:
         roe = json.loads(json.dumps(ROE))

@@ -128,6 +128,8 @@ LINK_TYPES = (RecordType.URL, RecordType.ENDPOINT, RecordType.JS_FILE)
 PARAM_ENDPOINTS_PER_ORIGIN = 4
 PARAM_MAX_REQUESTS = 300
 PARAM_BUDGET = {"query": 60, "header": 25, "cookie": 15}
+#: The throwaway query name every guessing request carries.
+PARAM_CACHE_BUSTER = "zqcb"
 PUBLIC_REPO_HOSTS = frozenset({"github.com", "gitlab.com", "bitbucket.org"})
 
 # (name, invocation, raw_path) -> RunResult. Injected in tests.
@@ -2272,25 +2274,35 @@ class Pipeline:
         self._complete("paramguess", stats, pending)
 
     def _param_sender(self, client: ScopedHTTP, url: str, sent: list[int]) -> paramminer.Send:
-        """The miner's request callback: names in the query, as headers or as cookies."""
+        """The miner's request callback: names in the query, as headers or as cookies.
+
+        Every request carries a throwaway query parameter with a fresh value (a
+        cache buster, as Param Miner does). A response shaped by a guessed header
+        is then stored, if at all, under a URL no visitor asks for: guessing can
+        never poison a shared cache.
+        """
 
         def send(location: str, pairs: dict[str, str]) -> paramminer.Snapshot | None:
-            target, headers = url, None
+            buster = paramminer.random_value()
+            query: dict[str, str] = {PARAM_CACHE_BUSTER: buster}
+            headers = None
             if location == "query":
-                target = f"{url}?{urlencode(pairs)}"
+                query = {**pairs, **query}
             elif location == "header":
                 headers = pairs
             else:
                 headers = {"Cookie": "; ".join(f"{k}={v}" for k, v in pairs.items())}
             try:
-                response = client.get(target, headers=headers)
+                response = client.get(f"{url}?{urlencode(query)}", headers=headers)
             except OutOfScopeRequest:
                 return None
             sent[0] += 1
             if response is None:
                 sent[1] += 1
                 return None
-            return paramminer.snapshot(response.status, response.headers, response.text())
+            # The buster's own echo (a canonical link, say) is not a change.
+            text = response.text().replace(buster, PARAM_CACHE_BUSTER)
+            return paramminer.snapshot(response.status, response.headers, text)
 
         return send
 
