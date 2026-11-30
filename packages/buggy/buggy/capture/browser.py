@@ -9,7 +9,7 @@ as a :class:`PageView` for the caller to judge.
 
 The session reaches the browser from here, never from an agent: cookies are set
 HttpOnly and headers are added to in-scope requests only, so page script cannot
-read either.
+read either. :func:`open_as` signs the agent's own browser page in the same way.
 """
 
 from __future__ import annotations
@@ -99,6 +99,25 @@ def load(
     ]
 
 
+def open_as(gateway: CaptureGateway, engagement: str, url: str, identity: str) -> dict[str, Any]:
+    """Open ``url`` in the engagement's browser page signed in as ``identity``.
+
+    Nothing is logged in for a URL outside the scope. The session goes from the
+    gateway to the browser; what comes back is the browser's ``browser_open`` result.
+    """
+    gateway.check_target(engagement, url, "GET")
+    session, _fresh = gateway._session(engagement, identity)  # noqa: SLF001
+    return _over_mcp(
+        "browser_open",
+        {
+            "engagement": engagement,
+            "url": url,
+            "identity": identity,
+            "session_json": json.dumps({"headers": session.headers, "cookies": session.cookies}),
+        },
+    )
+
+
 def _view(
     gateway: CaptureGateway, engagement: str, page: PageLoad, run: dict[str, Any], probe: str
 ) -> PageView:
@@ -135,4 +154,4 @@ def _view(
     )
 
 
-__all__ = ["HOOK", "PageLoad", "PageView", "load"]
+__all__ = ["HOOK", "PageLoad", "PageView", "load", "open_as"]

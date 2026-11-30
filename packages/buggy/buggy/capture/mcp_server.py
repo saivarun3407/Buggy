@@ -15,6 +15,7 @@ import os
 import threading
 from typing import Any
 
+from buggy.capture import browser
 from buggy.capture.canary import Canary
 from buggy.capture.gateway import CaptureGateway, GatewayRefusal, Roots
 from buggy.capture.probes import describe, run_probe
@@ -50,6 +51,7 @@ TOOL_NAMES = (
     "capture_verify",
     "probe_list",
     "probe_run",
+    "browser_open_as",
     *WORKBENCH_TOOL_NAMES,
 )
 
@@ -179,6 +181,11 @@ class CaptureTools:
 
         return self._guard(run)
 
+    def browser_open_as(self, engagement: str, url: str, identity: str) -> dict[str, Any]:
+        return self._guard(
+            lambda: browser.open_as(self.gateway, self._engagement(engagement), url, identity)
+        )
+
 
 def register_tools(mcp: Any, tools: CaptureTools) -> None:
     @mcp.tool()
@@ -234,6 +241,13 @@ def register_tools(mcp: Any, tools: CaptureTools) -> None:
         approval covers one run). A top-level "identity" in params_json names a declared test
         account the whole run is sent as (not accepted by idor and jwt_alg_none)."""
         return tools.probe_run(engagement, probe, params_json)
+
+    @mcp.tool()
+    def browser_open_as(engagement: str, url: str, identity: str) -> dict[str, Any]:
+        """Open an in-scope URL in the scoped browser signed in as a declared test account
+        (identities_list). The gateway hands the session to the browser, never to the
+        caller. The agent's browser_open calls this when it names an identity."""
+        return tools.browser_open_as(engagement, url, identity)
 
 
 def build_server(

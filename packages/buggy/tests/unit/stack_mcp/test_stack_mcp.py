@@ -306,12 +306,14 @@ def test_every_capture_server_tool_has_an_agent_wrapper_and_no_actor_argument() 
     # candidates_add is used by the recon stage, owners_infer and accounts_provision by
     # the hunt command (operator side), not by agents. accounts_provision creates accounts
     # on the target, which an agent must never do. user_walk is the hunt command's walk as
-    # each test account; an agent crawls with surface_crawl.
+    # each test account; an agent crawls with surface_crawl. browser_open_as is what the
+    # agent's browser_open calls when it names an identity.
     for name in set(capture_server.TOOL_NAMES) - {
         "candidates_add",
         "owners_infer",
         "accounts_provision",
         "user_walk",
+        "browser_open_as",
     }:
         assert name in wrapped, f"{name} has no agent wrapper"
     for name, tool in wrapped.items():
@@ -327,6 +329,22 @@ def test_every_browser_server_tool_has_an_agent_wrapper() -> None:
     # browser_check is called by the capture server's probes and recipes.
     missing = set(browser_server.TOOL_NAMES) - {"proof_record", "browser_check"} - wrapped
     assert not missing, f"browser tools without an agent wrapper: {sorted(missing)}"
+
+
+def test_browser_open_with_an_identity_is_opened_by_the_capture_server(stack) -> None:
+    _lab_scope(stack)
+    folder = stack["secrets"] / "acme"
+    folder.mkdir(parents=True)
+    alice = {"name": "alice", "static": {"cookies": {"sid": "sid-" + "7c1e9a2b5d40"}}}
+    (folder / "identities.json").write_text(json.dumps({"identities": [alice]}))
+    url = stack["target"] + "/"
+    # The browser server is not configured here: each answer names who tried to reach it.
+    signed_in = _call(stack_mcp.browser_open, url=url, identity="alice")
+    assert "no scoped browser is configured for the gateway" in signed_in["error"]
+    plain = _call(stack_mcp.browser_open, url=url)
+    assert plain["error"] == "the browser server is not configured (BUGGY_MCP_BROWSER_URL)"
+    unknown = _call(stack_mcp.browser_open, url=url, identity="mallory")
+    assert unknown["code"] == "UNKNOWN_IDENTITY"
 
 
 def test_a_claim_becomes_a_finding_only_through_the_verifier(stack) -> None:

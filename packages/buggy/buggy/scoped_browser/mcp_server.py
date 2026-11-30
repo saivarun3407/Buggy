@@ -61,9 +61,15 @@ async def _record(coro: Any) -> dict[str, Any]:
 
 def register_tools(mcp: Any, browser: ScopedBrowser) -> None:
     @mcp.tool()
-    async def browser_open(engagement: str, url: str) -> dict[str, Any]:
-        """Open an in-scope URL. Returns the final URL, status, title and any blocked requests."""
-        return await _guard(browser.open(engagement, url))
+    async def browser_open(
+        engagement: str, url: str, identity: str = "", session_json: str = ""
+    ) -> dict[str, Any]:
+        """Open an in-scope URL. Returns the final URL, status, title and any blocked requests.
+        identity and session_json come from the capture server: it opens the page signed in
+        as a test account, in a fresh session when another account was signed in."""
+        return await _guard(
+            browser.open(engagement, url, identity=identity, session_json=session_json)
+        )
 
     @mcp.tool()
     async def browser_click(engagement: str, selector: str) -> dict[str, Any]:

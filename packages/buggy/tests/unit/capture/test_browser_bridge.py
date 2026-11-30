@@ -141,3 +141,23 @@ def test_an_exchange_outside_the_scope_is_never_recorded(env) -> None:
             note="",
         )
     assert refused.value.code == "OUT_OF_SCOPE" and env.gateway.store.list("acme") == []
+
+
+def test_open_as_hands_the_session_to_the_agents_browser_page(env, monkeypatch) -> None:
+    calls: list[tuple[str, dict]] = []
+
+    def opened(tool: str, arguments: dict) -> dict:
+        calls.append((tool, arguments))
+        return {"url": PAGE, "status": 200}
+
+    monkeypatch.setattr(browser, "_over_mcp", opened)
+    assert browser.open_as(env.gateway, "acme", PAGE, "alice") == {"url": PAGE, "status": 200}
+    ((tool, arguments),) = calls
+    assert (tool, arguments["identity"], arguments["url"]) == ("browser_open", "alice", PAGE)
+    assert json.loads(arguments["session_json"]) == {"headers": {}, "cookies": {"sid": TOKEN}}
+
+
+def test_open_as_refuses_a_url_outside_the_scope_before_the_browser_is_asked(env) -> None:
+    with pytest.raises(GatewayRefusal) as refused:
+        browser.open_as(env.gateway, "acme", "https://evil.example/", "alice")
+    assert refused.value.code == "OUT_OF_SCOPE" and env.browser.plans == []

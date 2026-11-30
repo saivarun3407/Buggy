@@ -443,9 +443,14 @@ async def program_info() -> str:
 
 
 @tool
-async def browser_open(url: str) -> str:
+async def browser_open(url: str, identity: str = "") -> str:
     """Open an in-scope URL in a real browser (JavaScript runs). Requests the page makes to
-    out-of-scope hosts are blocked and reported."""
+    out-of-scope hosts are blocked and reported. identity names a test account from
+    identities_list: the gateway hands its session to the browser as HttpOnly cookies and
+    request headers that page script cannot read, so you never hold it. Another identity
+    starts a fresh session; leaving it out keeps the current one (browser_close signs out)."""
+    if identity:
+        return await _engagement_call("capture", "browser_open_as", url=url, identity=identity)
     return await _engagement_call("browser", "browser_open", url=url)
 
 

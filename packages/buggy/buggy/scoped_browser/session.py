@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 from buggy.capture import halt as halt_switch
 from buggy.capture.browser import HOOK
 from buggy.capture.gateway import SAFE_METHODS, CaptureGateway, internal_address_block
+from buggy.capture.store import MIN_SCRUBBED_VALUE, REDACTED
 from buggy.egress_guard.ledger import Ledger
 from buggy.pipeline.scope import ScopeError, ScopeFilter
 
@@ -99,6 +100,22 @@ def parse_check(plan_json: str) -> list[CheckRun]:
     if not 1 <= len(runs) <= CHECK_MAX_RUNS:
         raise BrowserError(f"a check plan has 1-{CHECK_MAX_RUNS} runs")
     return runs
+
+
+def parse_session(session_json: str) -> tuple[dict[str, str], dict[str, str]]:
+    """``(headers, cookies)`` of a test account's session, as the capture server sent it."""
+    try:
+        session = json.loads(session_json)
+        return dict(session["headers"]), dict(session["cookies"])
+    except (ValueError, TypeError, KeyError) as exc:
+        raise BrowserError(f"not a session: {exc}") from exc
+
+
+def _session_values(headers: dict[str, str], cookies: dict[str, str]) -> tuple[str, ...]:
+    """The strings of a session to keep out of what the agent reads, longest first."""
+    values = {v.strip() for v in headers.values()} | set(cookies.values())
+    values |= {v.strip().rpartition(" ")[2] for v in headers.values()}  # "Bearer <token>"
+    return tuple(sorted((v for v in values if len(v) >= MIN_SCRUBBED_VALUE), key=len, reverse=True))
 
 
 async def _record_exchange(request: Any, exchanges: list[dict[str, Any]]) -> None:
@@ -181,6 +198,9 @@ class ScopedBrowser:
         self._pages: dict[str, Any] = {}
         self._logs: dict[str, RequestLog] = {}
         self._ledgers: dict[str, Ledger] = {}
+        # Per engagement: the test account its context is signed in as, and that
+        # session's values, which never reach the agent in text, HTML or eval results.
+        self._signed_in: dict[str, tuple[str, tuple[str, ...]]] = {}
         self._lock = asyncio.Lock()
         # How a proof recording waits between steps (a test makes it instant).
         self._pause: Callable[[float], Awaitable[Any]] = asyncio.sleep
@@ -271,7 +291,9 @@ class ScopedBrowser:
                 headless=self._headless, args=args, executable_path=executable
             )
 
-    async def _page(self, engagement: str, *, create: bool = False) -> Any:
+    async def _page(
+        self, engagement: str, *, create: bool = False, headers: dict[str, str] | None = None
+    ) -> Any:
         if engagement in self._pages and not self._pages[engagement].is_closed():
             return self._pages[engagement]
         if not create:
@@ -279,7 +301,7 @@ class ScopedBrowser:
         self._scope(engagement)  # fail before launching anything
         await self._ensure_browser()
         context = await self._browser.new_context(ignore_https_errors=True, service_workers="block")
-        await self._enforce(context, engagement)
+        await self._enforce(context, engagement, headers)
         page = await context.new_page()
         self._contexts[engagement] = context
         self._pages[engagement] = page
@@ -329,6 +351,7 @@ class ScopedBrowser:
         for name in names:
             context = self._contexts.pop(name, None)
             self._pages.pop(name, None)
+            self._signed_in.pop(name, None)
             if context is not None:
                 try:
                     await context.close()
@@ -341,13 +364,37 @@ class ScopedBrowser:
 
     # ── actions ─────────────────────────────────────────────────────
 
-    async def open(self, engagement: str, url: str) -> dict[str, Any]:
+    async def open(
+        self, engagement: str, url: str, *, identity: str = "", session_json: str = ""
+    ) -> dict[str, Any]:
+        """Open ``url`` in the engagement's page.
+
+        ``identity`` with its ``session_json`` (sent by the capture server, never by an
+        agent) signs the page in as that test account, in a fresh context when another
+        account or none is signed in there. Without them the current context is kept.
+        """
+        if bool(identity) != bool(session_json):
+            raise BrowserError(
+                "a test account's session comes from the capture server: name the identity "
+                "in the agent's browser_open"
+            )
         allowed, reason = self._decide(engagement, url, "GET")
         if not allowed:
             self._drop(engagement, url, "GET", reason, "navigation")
             raise BrowserError(f"{url!r} is not in the enforced scope ({reason}); not opened")
         async with self._lock:
-            page = await self._page(engagement, create=True)
+            if identity and self._signed_in.get(engagement, ("",))[0] != identity:
+                await self.close(engagement)
+            headers, cookies = parse_session(session_json) if identity else ({}, {})
+            page = await self._page(engagement, create=True, headers=headers)
+            if identity and engagement not in self._signed_in:
+                await self._contexts[engagement].add_cookies(
+                    [
+                        {"name": k, "value": v, "url": url, "httpOnly": True}
+                        for k, v in cookies.items()
+                    ]
+                )
+                self._signed_in[engagement] = (identity, _session_values(headers, cookies))
             response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
             try:
                 await page.wait_for_load_state("networkidle", timeout=5000)
@@ -374,18 +421,23 @@ class ScopedBrowser:
     async def evaluate(self, engagement: str, expression: str) -> dict[str, Any]:
         page = await self._page(engagement)
         value = await page.evaluate(expression)
-        text = json.dumps(value, default=str)
+        text = self._scrub(engagement, json.dumps(value, default=str))
         return {"result": text[:MAX_TEXT], "truncated": len(text) > MAX_TEXT}
 
     async def text(self, engagement: str) -> dict[str, Any]:
         page = await self._page(engagement)
-        body = await page.inner_text("body")
+        body = self._scrub(engagement, await page.inner_text("body"))
         return {"url": page.url, "text": body[:MAX_TEXT], "truncated": len(body) > MAX_TEXT}
 
     async def html(self, engagement: str) -> dict[str, Any]:
         page = await self._page(engagement)
-        content = await page.content()
+        content = self._scrub(engagement, await page.content())
         return {"url": page.url, "html": content[:MAX_TEXT], "truncated": len(content) > MAX_TEXT}
+
+    def _scrub(self, engagement: str, text: str) -> str:
+        for secret in self._signed_in.get(engagement, ("", ()))[1]:
+            text = text.replace(secret, REDACTED)
+        return text
 
     async def screenshot(self, engagement: str) -> dict[str, Any]:
         page = await self._page(engagement)
