@@ -1680,6 +1680,9 @@ def kickoff_text(
     blocked = scope["enforcement_extra"]["sandbox_egress"] == "blocked"
     parts = [
         f"Begin authorized engagement '{slug}'. Targets: {', '.join(scope['targets'])}.",
+        "Work each lead in a loop, most serious first: orient on the recon the pipeline already "
+        "gathered, test the lead's bug class, prove it with a baseline control, then verify and "
+        "grade it before moving on.",
         "The scope is already enforced (plan/roe.json mirrors it); do not interview the operator "
         "for scope. Call scope_show first.",
         (
