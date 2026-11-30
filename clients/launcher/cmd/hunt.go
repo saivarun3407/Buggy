@@ -384,7 +384,8 @@ func runHunt(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 	ui.DimText("Hunt finished. Recon report: ~/.buggy/control/<engagement>/recon-report.md. " +
-		"Findings: ~/.buggy/workspace/<engagement>/findings/. " +
+		"Findings report: ~/.buggy/control/<engagement>/report.md. " +
+		"Evidence: ~/.buggy/audit/<engagement>/evidence/. " +
 		"Run 'buggy' to open the UI, or 'buggy stop' to shut the stack down.")
 	return nil
 }
