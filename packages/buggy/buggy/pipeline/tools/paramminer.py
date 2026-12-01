@@ -266,16 +266,20 @@ class Miner:
             if reason:
                 self._split(part, into)
 
+    def _drifted(self) -> bool:
+        """Send a random name that should change nothing; True when the page moved on its own."""
+        control_value = random_value()
+        control = self._request({random_value(6): control_value})
+        return control is None or bool(self._changed(control, [control_value]))
+
     def _confirm(self, name: str, reflected: bool) -> Found | None:
         """Check a single name again with a new value, next to a control that changes nothing."""
         value = random_value()
         snap = self._request({name: value})
         if snap is None:
             return None
-        control_value = random_value()
-        control = self._request({random_value(6): control_value})
-        if control is None or self._changed(control, [control_value]):
-            return None  # the page moved on its own: no verdict
+        if self._drifted():
+            return None  # no verdict
         if reflected and self.reflection and value in snap.body:
             return Found(name, self.location, "reflected", "the value comes back in the answer")
         reason = self._changed(snap, [value])
@@ -292,6 +296,8 @@ class Miner:
             snap = self._request(dict.fromkeys(switches, value))
             if snap is None or not self._changed(snap, ()):
                 continue
+            if self._drifted():
+                return out  # rate-limited or changed on its own: no verdict
             for name in list(switches):
                 single = self._request({name: value})
                 reason = self._changed(single, ()) if single is not None else ""
