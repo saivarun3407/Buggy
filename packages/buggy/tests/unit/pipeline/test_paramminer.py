@@ -57,6 +57,19 @@ def test_a_switch_name_is_tried_with_switch_values() -> None:
     ]
 
 
+def test_a_page_rate_limited_during_the_switch_pass_gives_no_switches() -> None:
+    limited = False
+
+    def throttles(_location: str, pairs: dict[str, str]) -> paramminer.Snapshot:
+        nonlocal limited
+        limited = limited or "true" in pairs.values()
+        return snapshot(429 if limited else 200, {}, "ok")
+
+    switches = ["debug", "test", "dev", "admin", "preview", "beta", "internal", "verbose", "trace"]
+    outcome = Miner(throttles, "query", max_requests=200).run(switches)
+    assert outcome.found == []
+
+
 def test_headers_and_cookies() -> None:
     assert _found(_run("header", ["X-Debug", "X-Forwarded-Host", "X-Original-URL"])) == {
         "X-Forwarded-Host": "reflected"
