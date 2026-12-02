@@ -10,16 +10,16 @@ re-proves and grades what it finds, records the proof, and writes reports.
 This repository (`saivarun3407/Buggy`) is a fork that is being turned into an
 **authorized bug-bounty testing system for web apps and APIs**. Tools run as
 plain code and write structured results; a model is only used to choose what
-to test, chain findings and judge results. Last checked 2026-11-21.
+to test, chain findings and judge results. Last checked 2026-12-02.
 
 | Part | State |
 |---|---|
-| Scope enforcement, recon pipeline, recon report | Works, no model needed. Run on local practice targets. |
-| Automatic read-only probe sweep, re-proof, grading, reports (Markdown, HTML, JSON, SARIF) | Works, no model needed. See [findings](docs/findings.md). |
-| Approval before anything state-changing, including one approval per probe run | Works. Approving is always a person's step. |
+| Scope enforcement, recon pipeline, recon report | Works, no model needed. Recon covers hosts, live services, web and API recon, pages and forms, JavaScript (lazy chunks and client routes included), hidden parameters and known issues. Run on local practice targets. |
+| Automatic probe sweep, re-proof, grading, reports (Markdown, HTML, JSON, SARIF) | Works, no model needed. Probes run class by class, access control first. Each verified finding gets a runnable `poc.py`. See [findings](docs/findings.md). |
+| Approval before anything state-changing | Works: one approval per request or probe run, or a standing rule for one class of actions as one test account (`approvals allow-class`). Approving is always a person's step. |
 | Agents (choosing tests, chaining) | Run with a model key (`buggy onboard`), or **with no key through Claude Code** on your machine (`buggy agent <engagement>`; see [Claude Code agent](docs/claude-code-agent.md)). Measured so far: one bounded Claude Code run on the practice apps. |
 | Releases and the one-line installer | The workflows publish from this repository, but **no release has been cut yet**. Until the first tag, run from source (below). See [releasing](docs/releasing.md). |
-| CI | Lint, type check, the test suite, dependency audit and compose validation pass locally on this branch. |
+| CI | Lint, type check, the test suite, dependency audit and compose validation pass on `main`. |
 
 Run from source until a release exists:
 
@@ -46,15 +46,29 @@ program's own scope data, and state-changing requests wait for your approval.
    scope of a bounty program you import). Every request the stack sends is
    checked against it. See [scope enforcement](docs/security/scope-enforcement.md).
 2. **Recon.** The deterministic [recon pipeline](docs/pipeline.md) maps the
-   target with pinned scanners; no model is involved.
-3. **Probes.** Probes run class by class through the
-   [evidence gateway](docs/evidence-and-probes.md): scope check, an approval
-   hold for any state-changing request, a rate limit, and a signed
-   [audit ledger](docs/security/audit-ledger.md) entry for every request.
-4. **Findings.** Each candidate is re-proved, graded and stored with its proof;
-   reports are written as Markdown, HTML, JSON and SARIF. See
-   [findings](docs/findings.md).
-5. **Reasoning.** Choosing what to test next and chaining findings is done
+   target with pinned scanners; no model is involved. In order: subdomains
+   (passive sources; guessing only if the program allows it), DNS, live
+   services, crawl and archives (forms become inputs), JavaScript (endpoints,
+   lazy chunks, client routes, source maps), web recon (robots, sitemaps,
+   security headers, sign-in pages), API descriptions and API recon, hidden
+   parameters (query names, headers and cookies the site reacts to), then
+   known-issue scanning. In-scope hosts found in links get one more round.
+3. **Accounts.** With `--create-accounts` (or accounts you declare), Buggy
+   signs up to two test accounts and uses the app as each of them, so access
+   control can be compared between accounts.
+4. **Probes.** Probes run class by class through the
+   [evidence gateway](docs/evidence-and-probes.md): access control (BOLA /
+   IDOR) first, then injection (SQL, command, template), XSS (reflected,
+   stored, blind, DOM), file inclusion, framing, CSRF, SSRF, open redirect
+   and the rest. Every request gets a scope check, an approval hold if it can
+   change state, a rate limit, and a signed
+   [audit ledger](docs/security/audit-ledger.md) entry.
+5. **Findings.** Each candidate is re-proved, then a separate disprover pass
+   tries to knock it down, then it is graded and stored with its proof and a
+   remediation. Reports are written as Markdown, HTML, JSON and SARIF, plus a
+   `poc.py` per verified finding. Nothing is submitted to a program without
+   you. See [findings](docs/findings.md).
+6. **Reasoning.** Choosing what to test next and chaining findings is done
    either by Buggy's built-in agents (the LangGraph runtime, with a model key)
    or by Claude Code through the agent bridge
    (`python -m buggy.agent_bridge`, see [Claude Code agent](docs/claude-code-agent.md)).
@@ -67,6 +81,7 @@ The launcher (`clients/launcher`, Go):
 |---|---|
 | `buggy hunt <url>` | Scope, recon, probes and reports in one command, then the agents |
 | `buggy agent <engagement>` | Run the agent stage with Claude Code (no model key) |
+| `buggy bounty` | List the HackerOne / Bugcrowd programs you can access, import the one you pick as an enforced scope, then hunt it |
 | `buggy demo` | The lite stack against the local practice apps |
 | `buggy doctor` | Check the host and the stack |
 | `buggy start` / `stop` / `update` / `onboard` | Manage the full stack |

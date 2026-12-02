@@ -28,6 +28,47 @@ buggy logs sandbox     # Kali Linux sandbox
 buggy logs web         # Web dashboard
 ```
 
+### Hunting
+
+| Command | Description |
+|---------|-------------|
+| `buggy hunt <url> [more targets]` | Scope, recon, probes and reports, then the agents |
+| `buggy hunt --resume <engagement>` | Continue an engagement with its stored targets and options |
+| `buggy agent <engagement>` | Run the agent stage with Claude Code (no model key) |
+| `buggy bounty [--platform hackerone\|bugcrowd]` | List the programs you can access, import the one you pick as an enforced scope, then hunt it |
+| `buggy demo` / `buggy demo --down` | Start or remove the local practice target and run recon on it |
+| `buggy doctor [--profile lite]` | Check Docker, images, secrets and folders; prints a fix per failure |
+
+`buggy hunt` runs `buggy-cli hunt` in the operator container. Its main options:
+
+| Option | What it does |
+|---|---|
+| `--plan-only` | Write the scope and stop |
+| `--no-agent` | Recon, probes and reports only; no model |
+| `--lite` (launcher) | Only the recon containers; implies `--no-agent` |
+| `--include-subdomains` | Put every subdomain of each target in scope |
+| `--scope PATTERN` / `--exclude PATTERN` / `--scope-file FILE` | Widen or narrow the scope (`*.x` one label, `**.x` any depth) |
+| `--instruction TEXT` | Focus and test-account notes for the agents |
+| `--rps N` | Requests per second (default 10, max 50) |
+| `--port-scan` | Scan the top 100 ports (off by default) |
+| `--crawl-exclude REGEX` | A URL pattern the crawler must not follow (logout and delete links are always skipped) |
+| `--create-accounts --account-email PATTERN` | Let Buggy register up to two test accounts (an address you control, with `{tag}`) |
+| `--probe-budget N` / `--no-probes` | Most read-only probe runs (default 120), or none |
+| `--state-probe-budget N` | Most state-changing probe runs planned (default 15); each waits for approval |
+| `--polish-report` | A model adds an executive summary, impact and fix examples; IDs, severities, URLs and proofs are not changed |
+| `--fail-on SEVERITY` | Exit 10 when a verified finding is at or above it (for CI) |
+| `--internal` | The target is on a private network |
+| `--lab` | A training target you own: no approval holds |
+| `--yes` | You are authorized; do not prompt |
+
+Exit codes: `0` complete, `10` something at or above `--fail-on`, `3`
+incomplete (recon timed out, the agent run failed), `2` usage or scope error.
+
+Program options for recon (in the program's `roe.json`, `pipeline` block):
+`rate_limit_rps`, `passive_only`, `port_scan`, `crawl_depth`,
+`disabled_stages` (for example `["paramguess"]`), `subdomain_guess` (off by
+default). See [pipeline](pipeline.md#program-rules).
+
 ---
 
 ## Interactive Terminal UI
