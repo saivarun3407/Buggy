@@ -16,7 +16,7 @@ var version = "dev"
 var rootCmd = &cobra.Command{
 	Use:   "buggy",
 	Short: "Buggy — Autonomous Hacking Agent for Red Team",
-	Long:  ui.RenderBanner() + "\n" + ui.Dim.Render("Autonomous Hacking Agent for Red Team"),
+	Long:  ui.RenderBanner() + "\n" + ui.Dim.Render("Authorized web and API security testing"),
 	CompletionOptions: cobra.CompletionOptions{
 		HiddenDefaultCmd: true,
 	},

@@ -20,6 +20,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/saivarun3407/buggy/clients/launcher/internal/compose"
 	"github.com/saivarun3407/buggy/clients/launcher/internal/config"
+	"github.com/saivarun3407/buggy/clients/launcher/internal/ui"
 	"github.com/spf13/cobra"
 )
 
@@ -29,14 +30,6 @@ import (
 // them: `buggy hunt <url> --no-agent` in a child process whose output goes to
 // a log file. The status line shows each shell; clicking it (or ctrl+o) opens
 // that shell's log.
-
-// bugMark is Buggy's own mark: a beetle, drawn for this console.
-const bugMark = `   \  _  /
- .-'(_)'-.
-/ .--+--. \
-| |  |  | |
-\ '--+--' /
- '-.___.-'`
 
 var (
 	accent    = lipgloss.Color("#E5484D")
@@ -400,7 +393,7 @@ func (m consoleModel) header() string {
 		info = append(info, "target      "+m.target)
 	}
 	info = append(info, "agent       "+driverName(m.driver)+" (your subscription)")
-	return lipgloss.JoinHorizontal(lipgloss.Top, markStyle.Render(bugMark), "   ", strings.Join(info, "\n")) + "\n"
+	return lipgloss.JoinHorizontal(lipgloss.Top, markStyle.Render(ui.BugMark), "   ", strings.Join(info, "\n")) + "\n"
 }
 
 func (m *consoleModel) refreshLogs() {
