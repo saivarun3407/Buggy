@@ -70,12 +70,16 @@ Running `buggy` on its own does this setup the first time, then asks two
 things:
 
 1. **Engagement name.** Press Enter for `test`.
-2. **Target URL.** A target you are authorized to test starts a hunt on it.
-   Press Enter instead to chat: with an API key, Buggy's own terminal app
-   opens; with a subscription, Claude Code or Codex opens as a chat connected
-   to Buggy's tools for that engagement (it needs an engagement that already
-   has a scope, from an earlier URL). The same scope and approval guards apply,
-   and the reports are rebuilt when you leave the chat.
+2. **Target URL.** A target you are authorized to test (you confirm that), or
+   Enter to chat about an engagement that already has a scope.
+
+With a subscription, the console opens: a chat with Claude Code or Codex,
+connected to Buggy's tools for the engagement, and a status line for the
+background shells. With a URL, recon runs in one of them (`buggy hunt <url>
+--no-agent`, logged to `~/.buggy/logs/`). Click the status line or press
+`ctrl+o` to watch the log, `esc` to go back, `ctrl+c` to leave (recon keeps
+running; `buggy hunt --resume <engagement>` continues it). With an API key, a
+URL runs the hunt in the terminal and Enter opens Buggy's own terminal app.
 
 > You need Docker + Docker Compose v2 installed and running. Everything else
 > runs in containers.

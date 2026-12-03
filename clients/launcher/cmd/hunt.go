@@ -187,7 +187,7 @@ func currentHuntFlags() huntFlags {
 // skipsModelAuth reports whether this hunt never calls a model, and so must
 // not be refused for lacking a model provider.
 func (f huntFlags) skipsModelAuth() bool {
-	return f.lite || f.claudeCode
+	return f.lite || f.claudeCode || (f.noAgent && !f.polishReport)
 }
 
 // builtinWantsDisprover reports whether a hunt whose agents are Buggy's own

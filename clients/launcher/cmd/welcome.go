@@ -70,6 +70,7 @@ func normalizeTarget(raw string) string {
 
 func askStart() (startAnswers, error) {
 	var name, url string
+	authorized := false
 	err := huh.NewForm(huh.NewGroup(
 		huh.NewInput().
 			Title("Engagement name").
@@ -81,7 +82,17 @@ func askStart() (startAnswers, error) {
 			Description("Only a target you are authorized to test. Press Enter to chat instead.").
 			Placeholder("https://example.com").
 			Value(&url),
-	)).Run()
+	), huh.NewGroup(
+		huh.NewConfirm().
+			Title("Are you authorized to test this target?").
+			Description("Buggy only tests what you name, within the scope it enforces.").
+			Affirmative("Yes, I am authorized").
+			Negative("No").
+			Value(&authorized),
+	).WithHideFunc(func() bool { return strings.TrimSpace(url) == "" })).Run()
+	if err == nil && strings.TrimSpace(url) != "" && !authorized {
+		return startAnswers{}, errors.New("not started: only test targets you are authorized to test")
+	}
 	return startAnswers{Name: engagementSlug(name), URL: normalizeTarget(url)}, err
 }
 
@@ -114,14 +125,16 @@ func runGuidedStart(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	if isSubscriptionEnv() {
+		// The console: a chat with the subscription CLI, recon in a background shell.
+		return runConsoleFn(cmd, answers.Name, answers.URL)
+	}
 	if answers.URL != "" {
 		huntEngagement = answers.Name
+		huntYes = true // asked in the start form
 		return runHuntFn(cmd, []string{answers.URL})
 	}
-	if !isSubscriptionEnv() {
-		return runBuiltinT(cmd, args)
-	}
-	return runChatFn(cmd, answers.Name)
+	return runBuiltinT(cmd, args)
 }
 
 // ── chat with the subscription CLI ───────────────────────────────────

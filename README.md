@@ -32,10 +32,34 @@ buggy
 ```
 
 `./setup.sh` builds the `buggy` command and every image from the checkout
-(slow the first time) and puts `buggy` on your PATH. `buggy` then asks: an API
-key, or your Claude Code / Codex subscription; an engagement name (Enter:
-`test`); a target URL to hunt, or Enter to chat. After `git pull`, run
+(slow the first time) and puts `buggy` on your PATH. After `git pull`, run
 `./setup.sh` again.
+
+`buggy` then asks three things: an API key, or your Claude Code / Codex
+subscription; an engagement name (Enter: `test`); a target URL, or Enter to
+chat about an earlier one. With a subscription it opens the console:
+
+```
+   \  _  /    BUGGY
+ .-'(_)'-.    engagement  shop
+/ .--+--. \   target      https://shop.example
+| |  |  | |   agent       Claude Code (your subscription)
+\ '--+--' /
+ '-.___.-'    › what did recon find so far?
+              Recon found 3 live hosts and 41 endpoints; the most promising lead is ...
+
+⠋ recon running 2m14s · crawling https://shop.example/   ctrl+o logs
+╭──────────────────────────────────────────────────────────────╮
+│ › Ask about the target, the recon or a lead…                 │
+╰──────────────────────────────────────────────────────────────╯
+```
+
+- Recon (scope, crawl, JavaScript, parameters, probe sweep, reports) runs in a
+  background shell while you chat. Click the status line or press `ctrl+o` to
+  watch its log; `esc` goes back. Leaving the console keeps it running.
+- The chat is Claude Code or Codex with Buggy's tools only: no shell, the
+  scope enforced, anything state-changing held for your approval
+  (`buggy-cli approvals list <engagement>`).
 
 Only test systems you are authorized to test. Scope is enforced from the
 program's own scope data, and state-changing requests wait for your approval.

@@ -28,41 +28,46 @@ func TestEngagementSlugAndTarget(t *testing.T) {
 func guided(t *testing.T, answers startAnswers) (*string, *[]string) {
 	t.Helper()
 	ran, hunted := "", []string{}
-	prevAsk, prevHunt, prevChat, prevTUI := askStartFn, runHuntFn, runChatFn, runBuiltinT
+	prevAsk, prevHunt, prevChat, prevTUI, prevConsole := askStartFn, runHuntFn, runChatFn, runBuiltinT, runConsoleFn
 	askStartFn = func() (startAnswers, error) { return answers, nil }
 	runHuntFn = func(_ *cobra.Command, args []string) error { ran, hunted = "hunt", args; return nil }
 	runChatFn = func(_ *cobra.Command, name string) error { ran = "chat:" + name; return nil }
 	runBuiltinT = func(*cobra.Command, []string) error { ran = "tui"; return nil }
-	prevName := huntEngagement
+	runConsoleFn = func(_ *cobra.Command, name, url string) error { ran = "console:" + name + ":" + url; return nil }
+	prevName, prevYes := huntEngagement, huntYes
 	t.Cleanup(func() {
-		askStartFn, runHuntFn, runChatFn, runBuiltinT = prevAsk, prevHunt, prevChat, prevTUI
-		huntEngagement = prevName
+		askStartFn, runHuntFn, runChatFn, runBuiltinT, runConsoleFn = prevAsk, prevHunt, prevChat, prevTUI, prevConsole
+		huntEngagement, huntYes = prevName, prevYes
 	})
 	return &ran, &hunted
 }
 
-func TestGuidedStartHuntsAURLUnderTheName(t *testing.T) {
+func TestGuidedStartOnASubscriptionOpensTheConsole(t *testing.T) {
 	withHome(t)
 	if err := writeSubscriptionEnv(driverClaude); err != nil {
+		t.Fatal(err)
+	}
+	ran, _ := guided(t, startAnswers{Name: "shop", URL: "https://shop.example"})
+	if err := runGuidedStart(nil, nil); err != nil || *ran != "console:shop:https://shop.example" {
+		t.Fatalf("ran %q, err %v", *ran, err)
+	}
+	ran, _ = guided(t, startAnswers{Name: "test"})
+	if err := runGuidedStart(nil, nil); err != nil || *ran != "console:test:" {
+		t.Fatalf("ran %q, err %v", *ran, err)
+	}
+}
+
+func TestGuidedStartOnAKeyInstallHuntsAURL(t *testing.T) {
+	home := withHome(t)
+	if err := os.WriteFile(filepath.Join(home, ".env"), []byte("BUGGY_HOME="+home+"\nANTHROPIC_API_KEY=x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ran, hunted := guided(t, startAnswers{Name: "shop", URL: "https://shop.example"})
 	if err := runGuidedStart(nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if *ran != "hunt" || !slices.Equal(*hunted, []string{"https://shop.example"}) || huntEngagement != "shop" {
-		t.Fatalf("ran %q %v as %q", *ran, *hunted, huntEngagement)
-	}
-}
-
-func TestGuidedStartWithoutAURLChats(t *testing.T) {
-	withHome(t)
-	if err := writeSubscriptionEnv(driverClaude); err != nil {
-		t.Fatal(err)
-	}
-	ran, _ := guided(t, startAnswers{Name: "test"})
-	if err := runGuidedStart(nil, nil); err != nil || *ran != "chat:test" {
-		t.Fatalf("ran %q, err %v", *ran, err)
+	if *ran != "hunt" || !slices.Equal(*hunted, []string{"https://shop.example"}) || huntEngagement != "shop" || !huntYes {
+		t.Fatalf("ran %q %v as %q (yes %v)", *ran, *hunted, huntEngagement, huntYes)
 	}
 }
 
@@ -87,7 +92,7 @@ func TestGuidedStartRunsSetupFirst(t *testing.T) {
 	if err := runGuidedStart(nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !isSubscriptionEnv() || *ran != "chat:test" {
+	if !isSubscriptionEnv() || *ran != "console:test:" {
 		t.Fatalf("subscription %v, ran %q", isSubscriptionEnv(), *ran)
 	}
 }
