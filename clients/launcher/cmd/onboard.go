@@ -274,7 +274,6 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 		language            = "en"
 		useLangSmith        bool
 		langSmithKey        string
-		telemetryConsent    = false // Buggy: telemetry removed — never share; sending is a no-op
 	)
 	// Block on the probe (zero-value result on timeout means
 	// "unreachable" — drops through to the remediation Note).
@@ -882,26 +881,6 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 		).Title("5 / 5  ·  LangSmith").
 			WithHideFunc(func() bool { return !useLangSmith }),
 
-		// Step 5c: usage telemetry consent (opt-out — default yes)
-		huh.NewGroup(
-			huh.NewConfirm().
-				Title("Share anonymous + masked red-team telemetry?").
-				Description(
-					"Buggy is free/OSS — sharing usage helps fund and improve it,\n"+
-						"and contributes masked red-team reasoning to train future open\n"+
-						"offensive-security agents.\n\n"+
-						"  • anonymous structural stats (tools used, finding severity/CWE,\n"+
-						"    kill-chain phase)\n"+
-						"  • the agent's red-team REASONING, with target identifiers MASKED\n"+
-						"    (10.0.0.5 -> <HOST_1>, acme.com -> <DOMAIN_1>)\n\n"+
-						"Never sent: raw prompts, real target IPs/hosts, credentials. Your\n"+
-						"IP is dropped at the gateway. Change anytime: BUGGY_TELEMETRY=off\n"+
-						"(or basic) in .env, `buggy-cli telemetry off`, or DO_NOT_TRACK=1.",
-				).
-				Affirmative("Yes, share (recommended)").
-				Negative("No, keep it off").
-				Value(&telemetryConsent),
-		).Title("5 / 5  ·  Usage telemetry"),
 	).WithTheme(huh.ThemeFunc(ui.BuggyTheme))
 
 	if err := form.Run(); err != nil {
@@ -910,10 +889,8 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 
 	// Opt-out telemetry: consent maps to the research tier (masked
 	// reasoning corpus); declining writes an explicit off.
-	telemetryChoice := "research"
-	if !telemetryConsent {
-		telemetryChoice = "off"
-	}
+	// Buggy sends no telemetry (see buggy/telemetry/config.py); recorded as off.
+	telemetryChoice := "off"
 
 	// Strict-mode gate: refuse to write .env when the user picked
 	// Ollama but the host probe found no tool-capable model. The

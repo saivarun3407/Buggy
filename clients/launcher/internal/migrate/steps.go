@@ -45,8 +45,8 @@ func Registry() []Step {
 		},
 		{
 			ID:          TelemetryPolicyID,
-			Description: "Re-ask telemetry consent after the opt-out policy change",
-			Interactive: true,
+			Description: "Record telemetry as off (Buggy sends no telemetry)",
+			Interactive: false,
 			Apply:       applyTelemetryReconsent,
 		},
 	}
@@ -82,49 +82,18 @@ func applyEnvBackfill(c *Ctx) (string, error) {
 	), nil
 }
 
-const telemetryConsentBlurb = "" +
-	"Buggy is free and open source. Sharing anonymous usage helps fund\n" +
-	"and improve it, and — with your consent — contributes masked red-team\n" +
-	"reasoning to train future open offensive-security agents.\n\n" +
-	"What is shared (research tier):\n" +
-	"  • anonymous structural stats (tools used, finding severity/CWE, phase)\n" +
-	"  • the agent's red-team REASONING, with target identifiers MASKED\n" +
-	"    (10.0.0.5 -> <HOST_1>, acme.com -> <DOMAIN_1>)\n\n" +
-	"Never sent at any tier: raw prompts, real target IPs/hosts, credentials.\n" +
-	"Your IP is dropped at the gateway.\n\n" +
-	"You can change this anytime: set BUGGY_TELEMETRY=off (or basic) in\n" +
-	"~/.buggy/.env, run `buggy-cli telemetry off`, or DO_NOT_TRACK=1."
-
+// applyTelemetryReconsent records telemetry as off, without asking. Buggy
+// removed telemetry: the Python side always resolves it to off and its sender
+// is inert, so a consent question would offer a choice that does nothing.
 func applyTelemetryReconsent(c *Ctx) (string, error) {
-	// Honor hard opt-outs without prompting (and record the ack so we
-	// never re-ask): DO_NOT_TRACK, or the persistent opt-out marker
-	// written by `buggy-cli telemetry off`.
-	if truthy(os.Getenv("DO_NOT_TRACK")) || truthy(c.Env["DO_NOT_TRACK"]) || hasOptOutMarker(c.Home) {
+	if c.Env["BUGGY_TELEMETRY"] == "off" {
 		return "", nil
 	}
-
-	consent := confirm(
-		"Share anonymous + masked red-team telemetry?",
-		telemetryConsentBlurb,
-		"Yes, share",
-		"No, keep it off (recommended)",
-		false, // default No — telemetry is opt-in
-	)
-
-	mode := "research"
-	if !consent {
-		mode = "off"
-	}
-	if err := config.SetEnvKey(c.EnvPath, "BUGGY_TELEMETRY", mode); err != nil {
+	if err := config.SetEnvKey(c.EnvPath, "BUGGY_TELEMETRY", "off"); err != nil {
 		return "", err
 	}
-	c.Env["BUGGY_TELEMETRY"] = mode
-
-	if consent {
-		return "Telemetry: research tier enabled (identifiers masked). " +
-			"Disable anytime with BUGGY_TELEMETRY=off or DO_NOT_TRACK=1.", nil
-	}
-	return "Telemetry: kept off.", nil
+	c.Env["BUGGY_TELEMETRY"] = "off"
+	return "", nil
 }
 
 // hasOptOutMarker mirrors the Python config's persistent opt-out marker at

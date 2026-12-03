@@ -87,25 +87,19 @@ func TestRun_InteractiveRunsOnceThenAcked(t *testing.T) {
 	}
 }
 
-func TestTelemetryReconsent_Yes(t *testing.T) {
-	defer swapConfirm(true)()
-	c := newTestCtx(t, map[string]string{"BUGGY_TELEMETRY": "off"}, true)
-	if _, err := applyTelemetryReconsent(c); err != nil {
-		t.Fatalf("applyTelemetryReconsent: %v", err)
-	}
-	assertEnvKey(t, c.EnvPath, "BUGGY_TELEMETRY", "research")
-	if c.Env["BUGGY_TELEMETRY"] != "research" {
-		t.Errorf("in-memory env not updated: %q", c.Env["BUGGY_TELEMETRY"])
-	}
-}
-
-func TestTelemetryReconsent_No(t *testing.T) {
-	defer swapConfirm(false)()
-	c := newTestCtx(t, map[string]string{"BUGGY_TELEMETRY": "off"}, true)
+func TestTelemetryIsRecordedOffWithoutAsking(t *testing.T) {
+	asked := false
+	restore := confirm
+	confirm = func(_, _, _, _ string, _ bool) bool { asked = true; return true }
+	defer func() { confirm = restore }()
+	c := newTestCtx(t, map[string]string{"BUGGY_TELEMETRY": "research"}, true)
 	if _, err := applyTelemetryReconsent(c); err != nil {
 		t.Fatalf("applyTelemetryReconsent: %v", err)
 	}
 	assertEnvKey(t, c.EnvPath, "BUGGY_TELEMETRY", "off")
+	if asked || c.Env["BUGGY_TELEMETRY"] != "off" {
+		t.Errorf("asked %v, env %q", asked, c.Env["BUGGY_TELEMETRY"])
+	}
 }
 
 func TestTelemetryReconsent_HardOptOutDoNotTrack(t *testing.T) {
@@ -162,9 +156,8 @@ func TestEnvBackfillStepReflectsIntoEnv(t *testing.T) {
 }
 
 // TestRunAll_ExistingUserUpgrade exercises the fully wired path an existing
-// (pre-endpoint) user hits at `buggy start`: env-backfill adds the
-// telemetry endpoint their .env never had, and the one-time re-consent
-// prompt flips them to research — then never fires again.
+// (pre-endpoint) user hits at `buggy start`: env-backfill adds the keys
+// their .env never had, and telemetry is recorded as off without a prompt.
 func TestRunAll_ExistingUserUpgrade(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("BUGGY_HOME", home)
@@ -192,20 +185,20 @@ func TestRunAll_ExistingUserUpgrade(t *testing.T) {
 	if _, ok := got["BUGGY_TELEMETRY_ENDPOINT"]; !ok {
 		t.Error("endpoint not backfilled for existing user")
 	}
-	if got["BUGGY_TELEMETRY"] != "research" {
-		t.Errorf("BUGGY_TELEMETRY = %q, want research after consent", got["BUGGY_TELEMETRY"])
+	if got["BUGGY_TELEMETRY"] != "off" {
+		t.Errorf("BUGGY_TELEMETRY = %q, want off", got["BUGGY_TELEMETRY"])
 	}
 	if got["ANTHROPIC_API_KEY"] != "sk-real" {
 		t.Errorf("real key not preserved: %q", got["ANTHROPIC_API_KEY"])
 	}
 
-	// Second start: consent must NOT be asked again.
+	// No start ever asks.
 	asked := false
 	confirm = func(_, _, _, _ string, _ bool) bool { asked = true; return true }
 	env2, _ := config.LoadEnv(envPath)
 	RunAll(env2)
 	if asked {
-		t.Error("re-consent prompt fired a second time (ack not honored)")
+		t.Error("a telemetry prompt was shown")
 	}
 }
 
