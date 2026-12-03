@@ -373,6 +373,17 @@ func bindEngagementDirs(home string, choice engagement.Choice) error {
 // the non-interactive hunt path leaves the whole tree mounted, which is the
 // convention buggy-cli engage/hunt relies on).
 func startServices(env map[string]string) error {
+	// A subscription install writes a minimal .env; heal a missing
+	// database/proxy credential here so the stack is not refused below. Only a
+	// missing key is generated, so a weak value someone set by hand is still
+	// caught, and an API-key install (creds already present) is untouched.
+	if isSubscriptionEnv() {
+		if healed, err := config.EnsureStackSecrets(config.EnvPath(), env); err != nil {
+			return fmt.Errorf("generate stack secrets: %w", err)
+		} else if len(healed) > 0 {
+			ui.Info("Generated " + strings.Join(healed, ", ") + " in " + config.EnvPath())
+		}
+	}
 	// Refuse to start with default credentials.
 	if err := checkDefaultCredentials(env); err != nil {
 		return err

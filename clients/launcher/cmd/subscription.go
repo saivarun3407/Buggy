@@ -140,6 +140,16 @@ func writeSubscriptionEnv(driver string) error {
 			return fmt.Errorf("update config: %w", err)
 		}
 	}
+	// A subscription .env is otherwise minimal, so the full stack a hunt
+	// starts would be refused for missing database/scope credentials. Generate
+	// them now (the API-key wizard does this through NewInstallationSecrets).
+	env, err := config.LoadEnv(path)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	if _, err := config.EnsureStackSecrets(path, env); err != nil {
+		return fmt.Errorf("generate stack secrets: %w", err)
+	}
 	return nil
 }
 

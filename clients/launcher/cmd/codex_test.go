@@ -175,3 +175,28 @@ func TestDoctorSaysWhoRunsTheAgentStage(t *testing.T) {
 		}
 	}
 }
+
+func TestSubscriptionSetupGeneratesStackSecrets(t *testing.T) {
+	home := withHome(t)
+	stubCLIs(t, cliStatus{Installed: true, SignedIn: true}, cliStatus{})
+	if err := runSubscriptionSetup(); err != nil {
+		t.Fatal(err)
+	}
+	env, err := config.LoadEnv(filepath.Join(home, ".env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"LITELLM_MASTER_KEY", "LITELLM_SALT_KEY", "POSTGRES_PASSWORD",
+		"NEO4J_PASSWORD", "SANDBOX_TOKEN", "EGRESS_GUARD_TOKEN", "BUGGY_STACK_MCP_TOKEN", "BUGGY_AUDIT_HMAC_KEY"} {
+		if strings.TrimSpace(env[key]) == "" {
+			t.Errorf("stack secret %s was not generated", key)
+		}
+	}
+	if !strings.HasPrefix(env["LITELLM_MASTER_KEY"], "sk-") {
+		t.Errorf("LITELLM_MASTER_KEY lacks the sk- prefix: %q", env["LITELLM_MASTER_KEY"])
+	}
+	// checkDefaultCredentials, which rejected recon before, now passes.
+	if err := checkDefaultCredentials(env); err != nil {
+		t.Errorf("default-credentials check still fails: %v", err)
+	}
+}

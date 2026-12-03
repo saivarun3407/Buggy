@@ -80,6 +80,52 @@ func randomHex(byteLength int) (string, error) {
 // missing one can be generated at any start.
 var ScopeSecretKeys = []string{"SANDBOX_TOKEN", "EGRESS_GUARD_TOKEN", "BUGGY_STACK_MCP_TOKEN", "BUGGY_AUDIT_HMAC_KEY"}
 
+// EnsureStackSecrets generates every secret the full stack needs that is not
+// already in the .env: the database/proxy credentials checkDefaultCredentials
+// requires (LITELLM_MASTER_KEY, LITELLM_SALT_KEY, POSTGRES_PASSWORD,
+// NEO4J_PASSWORD) and the scope-enforcement secrets. It is for a setup path
+// that writes a minimal .env (a subscription install) so a later `buggy hunt`
+// is not refused for missing credentials. Existing values are never changed.
+func EnsureStackSecrets(envPath string, env map[string]string) ([]string, error) {
+	var generated []string
+	ensure := func(key string, make func() (string, error)) error {
+		if strings.TrimSpace(env[key]) != "" {
+			return nil
+		}
+		value, err := make()
+		if err != nil {
+			return fmt.Errorf("generate %s: %w", key, err)
+		}
+		if err := SetEnvKey(envPath, key, value); err != nil {
+			return fmt.Errorf("write %s to %s: %w", key, envPath, err)
+		}
+		env[key] = value
+		generated = append(generated, key)
+		return nil
+	}
+	hexPrefixed := func(prefix string, n int) func() (string, error) {
+		return func() (string, error) {
+			h, err := randomHex(n)
+			return prefix + h, err
+		}
+	}
+	for _, pair := range []struct {
+		key  string
+		make func() (string, error)
+	}{
+		{"LITELLM_MASTER_KEY", hexPrefixed("sk-", 32)},
+		{"LITELLM_SALT_KEY", hexPrefixed("sk-", 32)},
+		{"POSTGRES_PASSWORD", hexPrefixed("", 24)},
+		{"NEO4J_PASSWORD", hexPrefixed("", 32)},
+	} {
+		if err := ensure(pair.key, pair.make); err != nil {
+			return generated, err
+		}
+	}
+	scope, err := EnsureScopeSecrets(envPath, env)
+	return append(generated, scope...), err
+}
+
 // EnsureScopeSecrets generates any missing scope-enforcement secret, writes it
 // to the .env at envPath, and mirrors it into env. It returns the keys it
 // generated. Existing values are never changed.
