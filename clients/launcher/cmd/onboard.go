@@ -880,7 +880,6 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 				Validate(nonEmpty),
 		).Title("5 / 5  ·  LangSmith").
 			WithHideFunc(func() bool { return !useLangSmith }),
-
 	).WithTheme(huh.ThemeFunc(ui.BuggyTheme))
 
 	if err := form.Run(); err != nil {
