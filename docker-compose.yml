@@ -565,6 +565,9 @@ services:
       - BUGGY_PIPELINE_DATA=/data/pipeline
       - BUGGY_PIPELINE_QUEUE=/data/queue
       - BUGGY_CONTROL_ROOT=/control
+      # Requests browsed through the browsing proxy (capture-proxy), as shapes
+      # without credentials. Recon turns them into url / api_operation records.
+      - BUGGY_BROWSED_ROOT=/browsed
       # 0 = run only when a scope is new/changed or a re-run is requested.
       - BUGGY_PIPELINE_REFRESH_SECONDS=${BUGGY_PIPELINE_REFRESH_SECONDS:-0}
     volumes:
@@ -572,6 +575,7 @@ services:
       - pipeline_queue:/data/queue
       # The enforced scope of every engagement, by slug. Read-only.
       - ${BUGGY_HOME:-~/.buggy}/control:/control:ro
+      - ${BUGGY_HOME:-~/.buggy}/browsed:/browsed:ro
     networks:
       - pipeline-net
     restart: unless-stopped
@@ -686,6 +690,49 @@ services:
       - buggy-net
       - pipeline-net
     restart: unless-stopped
+    logging: *default-logging
+
+  # Browsing proxy — point a browser at 127.0.0.1:8899 (a person, Claude in
+  # Chrome or Playwright) and every request goes through the capture gateway:
+  # scope, rate limit, approval holds, recorded. Opt-in, one engagement per run:
+  #   docker compose --profile proxy run --rm --service-ports capture-proxy <engagement>
+  capture-proxy:
+    image: ${BUGGY_IMAGE_PREFIX:-}buggy-pipeline:${BUGGY_VERSION:-stable}
+    container_name: buggy${BUGGY_STACK_NAME:+-${BUGGY_STACK_NAME}}-capture-proxy
+    entrypoint: ["python", "-m", "buggy.capture.proxy", "--host", "0.0.0.0", "--port", "8899"]
+    command: []
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE  # append to the bind-mounted audit ledger
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 512m
+    pids_limit: 256
+    environment:
+      - BUGGY_CONTROL_ROOT=/control
+      - BUGGY_AUDIT_ROOT=/audit
+      - BUGGY_CAPTURE_DATA=/data/capture
+      - BUGGY_SECRETS_ROOT=/secrets
+      - BUGGY_BROWSED_ROOT=/browsed
+      - BUGGY_AUDIT_HMAC_KEY=${BUGGY_AUDIT_HMAC_KEY:-}
+    ports:
+      - "127.0.0.1:${BUGGY_PROXY_PORT:-8899}:8899"
+    volumes:
+      - capture_data:/data/capture
+      - ${BUGGY_HOME:-~/.buggy}/control:/control:ro
+      - ${BUGGY_HOME:-~/.buggy}/audit:/audit
+      - ${BUGGY_HOME:-~/.buggy}/secrets:/secrets:ro
+      - ${BUGGY_HOME:-~/.buggy}/browsed:/browsed
+    networks:
+      - buggy-net
+      - pipeline-net
+    profiles:
+      - proxy
     logging: *default-logging
 
   # Scope lookup — the enforced scope and the imported program data

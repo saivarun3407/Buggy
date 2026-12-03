@@ -50,6 +50,7 @@ from buggy.pipeline.store import ReconStore
 from buggy.pipeline.tools import (
     apirecon,
     apispec,
+    browsed,
     crtsh,
     jsparse,
     paramminer,
@@ -281,6 +282,7 @@ class Pipeline:
         self.max_age = max_age
         self.only_asset = normalize_host(only_asset) if only_asset else None
         self._round_hosts: set[str] | None = None  # set during the linked-hosts round
+        self._browsed: list[dict[str, Any]] | None = None  # read once per run
         self.linked_hosts: list[str] = []
         self.linked_stats: dict[str, StageStats] = {}
         self.public_repos = tuple(public_repos)
@@ -1370,9 +1372,57 @@ class Pipeline:
             and self.scope.admit([record.value], stage="urls", tool="katana", direction="input")
         ]
 
+    def _browsed_entries(self) -> list[dict[str, Any]]:
+        """What was browsed through Buggy's proxy for this engagement (read once)."""
+        if self._browsed is None:
+            self._browsed = browsed.load(self.engagement)
+        return self._browsed
+
+    def _with_browsed(self, candidates: dict[str, str]) -> dict[str, str]:
+        """Input hashes that also change when new requests were browsed on the input's host.
+
+        With nothing browsed the hashes are unchanged, so caching works as before.
+        """
+        by_host = browsed.digests(self._browsed_entries())
+        if not by_host:
+            return candidates
+        return {
+            key: _hash(digest, by_host[host_of(key)]) if host_of(key) in by_host else digest
+            for key, digest in candidates.items()
+        }
+
+    def _store_browsed(self, stats: StageStats, pending: dict[str, str]) -> None:
+        """Requests browsed through the proxy on the pending services' hosts, as records."""
+        entries = self._browsed_entries()
+        if not entries:
+            return
+        owners: dict[str, str] = {}
+        for key in sorted(pending):
+            owners.setdefault(host_of(key), key)
+        pairs = [
+            (record, owners[record.asset])
+            for record in browsed.records(entries)
+            if record.asset in owners
+        ]
+        if not pairs:
+            return
+        lines = [
+            json.dumps({"type": r.type.value, "value": r.value, **r.attrs}, sort_keys=True)
+            for r, _key in pairs
+        ]
+        ref = self._save_raw("urls", browsed.NAME, "\n".join(lines) + "\n")
+        self._store(
+            "urls",
+            stats,
+            browsed.NAME,
+            ((_with_line(record, n), key) for n, (record, key) in enumerate(pairs, 1)),
+            version=versions.BUILTIN_VERSION,
+            raw_ref=ref,
+        )
+
     def _stage_urls(self, stats: StageStats) -> None:
         services = self._live_services()
-        candidates = {record.value: record.content_hash for record in services}
+        candidates = self._with_browsed({record.value: record.content_hash for record in services})
         pending = self._pending("urls", stats, candidates)
         self._processed_services = list(pending)
         if not pending:
@@ -1404,6 +1454,7 @@ class Pipeline:
                     version=version,
                     raw_ref=ref,
                 )
+        self._store_browsed(stats, pending)
         self._parse_javascript(stats, {host_of(url) for url in pending})
         self._complete("urls", stats, pending)
 
@@ -1918,7 +1969,7 @@ class Pipeline:
                 [origin], stage="apispec", tool=apispec.OPENAPI_TOOL, direction="input"
             )
         }
-        pending = self._pending("apispec", stats, origins)
+        pending = self._pending("apispec", stats, self._with_browsed(origins))
         # Before any origin is probed, so the stage's parameter extraction and
         # its retirement of what a re-probed origin stopped reporting see them.
         self._load_contracts(stats, refresh=bool(pending))

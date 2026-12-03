@@ -82,6 +82,7 @@ The launcher (`clients/launcher`, Go):
 | `buggy hunt <url>` | Scope, recon, probes and reports in one command, then the agents |
 | `buggy agent <engagement>` | Run the agent stage with Claude Code (no model key) |
 | `buggy bounty` | List the HackerOne / Bugcrowd programs you can access, import the one you pick as an enforced scope, then hunt it |
+| `buggy record <engagement>` | Browse the target yourself, with Claude in Chrome or Playwright, through Buggy's proxy: scope, approvals and recording still apply, and the next `hunt --resume` tests what you browsed |
 | `buggy demo` | The lite stack against the local practice apps |
 | `buggy doctor` | Check the host and the stack |
 | `buggy start` / `stop` / `update` / `onboard` | Manage the full stack |
@@ -147,6 +148,7 @@ See [agents](docs/agents.md) and [models](docs/models.md).
 | Recon pipeline | [Pipeline](docs/pipeline.md) |
 | Running against a bounty program | [Bounty programs](docs/bounty-programs.md) |
 | Claude Code as the agent | [Claude Code agent](docs/claude-code-agent.md) |
+| Browsing through Buggy (`buggy record`) | [Browser proxy](docs/browser-proxy.md) |
 | CI gate and SARIF | [Buggy in CI](docs/ci.md) |
 | Security controls | [Security](docs/security/security-controls.md) |
 | All CLI commands | [CLI Reference](docs/cli-reference.md) |

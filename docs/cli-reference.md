@@ -36,6 +36,7 @@ buggy logs web         # Web dashboard
 | `buggy hunt --resume <engagement>` | Continue an engagement with its stored targets and options |
 | `buggy agent <engagement>` | Run the agent stage with Claude Code (no model key) |
 | `buggy bounty [--platform hackerone\|bugcrowd]` | List the programs you can access, import the one you pick as an enforced scope, then hunt it |
+| `buggy record <engagement> [--port 8899]` | Start the browsing proxy: a browser pointed at it goes through the capture gateway (scope, rate limit, approval holds, recorded); `hunt --resume` then tests what was browsed. See [Browser proxy](browser-proxy.md) |
 | `buggy demo` / `buggy demo --down` | Start or remove the local practice target and run recon on it |
 | `buggy doctor [--profile lite]` | Check Docker, images, secrets and folders; prints a fix per failure |
 

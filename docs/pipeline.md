@@ -162,6 +162,17 @@ the run's work directory and reads them with fixed rules. Nothing is run.
   only answers with a made-up name's addresses is a wildcard echo and is
   dropped. Skipped with `passive_only`.
 
+### What was browsed
+
+Requests made in a browser through `buggy record` (see
+[Browser proxy](browser-proxy.md)) are read from
+`<BUGGY_BROWSED_ROOT>/<engagement>/browsed.jsonl` in the `urls` stage, for the
+hosts of the services being processed (tool `browser_proxy`): a `GET` becomes
+a `url` record, a script a `js_file`, any other method an `api_operation`
+whose query, form and JSON field names become parameters. The file holds no
+credential values. New browsing on a host changes that host's input hash for
+`urls` and `apispec`, so only that host is processed again.
+
 ### Hidden parameters
 
 The `paramguess` stage (`pipeline/tools/paramminer.py`) finds inputs the site

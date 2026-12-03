@@ -43,6 +43,10 @@ services:
     networks:
       lab-net: {}
 
+  capture-proxy:
+    networks:
+      lab-net: {}
+
   juice-shop:
     image: ${LAB_JUICE_SHOP_IMAGE:-bkimminich/juice-shop:v17.1.1}
     networks:
