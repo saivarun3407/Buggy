@@ -47,8 +47,16 @@ report in about 5 minutes.
 ```bash
 buggy onboard
 ```
-Pick a provider and paste one API key (or a subscription login). That's the
-only setup. Config is saved to `~/.buggy/.env`.
+The first question is whether you have an API key for Buggy to use.
+
+- **Yes:** pick a provider and paste the key. Buggy's own agents use it.
+- **No:** Buggy uses the subscription already on your machine. It checks for
+  Claude Code (`claude`) and Codex (`codex`) and whether each is signed in,
+  and asks which one to use when both are there. That CLI then runs the agent
+  stage of every hunt with your own sign-in; no key is stored in Buggy.
+
+That's the only setup. Config is saved to `~/.buggy/.env`. `buggy doctor`
+shows which one a hunt will use.
 
 > You need Docker + Docker Compose v2 installed and running. Everything else
 > runs in containers.

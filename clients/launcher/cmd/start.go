@@ -217,6 +217,8 @@ func prepareStackFor(cmd *cobra.Command, skipModelAuth bool) (string, map[string
 			return "", nil, err
 		}
 		fmt.Println()
+	case !skipModelAuth && isSubscriptionEnv():
+		return "", nil, subscriptionOnlyError()
 	case !skipModelAuth && isReconOnlyEnv():
 		ui.Warning("This install was set up for recon only. Running setup wizard...")
 		fmt.Println()

@@ -290,6 +290,7 @@ const containerReport = `{"ok": true, "checks": [
 // container's, and a warning does not fail it.
 func TestRunDoctor_HealthyHostMergesTheContainerChecks(t *testing.T) {
 	stackHome(t)
+	stubCLIs(t, cliStatus{}, cliStatus{})
 	calls := containerSays(t, containerReport, 0, nil)
 	out, code, err := runDoctorOn(t, healthyHost(), "lite", true)
 	if err != nil || code != -1 {
@@ -307,13 +308,13 @@ func TestRunDoctor_HealthyHostMergesTheContainerChecks(t *testing.T) {
 		names = append(names, check.Name)
 	}
 	want := []string{"docker", "docker compose", "docker daemon", "image buggy-pipeline:stable", "stack files",
-		"secret BUGGY_STACK_MCP_TOKEN", "mounts", "model"}
+		"secret BUGGY_STACK_MCP_TOKEN", "mounts", "model", "agent stage"}
 	if !report.OK || !reflect.DeepEqual(names, want) || *calls != 1 {
 		t.Errorf("ok=%v calls=%d names=%v", report.OK, *calls, names)
 	}
 
 	table, code, err := runDoctorOn(t, healthyHost(), "lite", false)
-	if err != nil || code != -1 || !strings.Contains(table, "ready: 7 ok, 1 warn, 0 failed") ||
+	if err != nil || code != -1 || !strings.Contains(table, "ready: 7 ok, 2 warn, 0 failed") ||
 		!strings.Contains(table, "warn  model") {
 		t.Errorf("table run: err=%v exit=%d\n%s", err, code, table)
 	}

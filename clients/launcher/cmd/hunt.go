@@ -81,7 +81,7 @@ func init() {
 	huntCmd.Flags().BoolVarP(&huntNonInteractive, "non-interactive", "n", false, "Emit JSONL events instead of progress lines")
 	huntCmd.Flags().BoolVarP(&huntYes, "yes", "y", false, "I am authorized to test these targets; do not prompt")
 	huntCmd.Flags().BoolVar(&huntNoAgent, "no-agent", false, "Recon and report only; no LLM")
-	huntCmd.Flags().StringVar(&huntAgent, "agent", agentAuto, "Who runs the agent stage: auto (Buggy's agents when a model is configured, else Claude Code on this machine if installed), builtin, or claude-code")
+	huntCmd.Flags().StringVar(&huntAgent, "agent", agentAuto, "Who runs the agent stage: auto (Buggy's agents when an API key is configured, else the Claude Code or Codex subscription on this machine), builtin, claude-code or codex")
 	huntCmd.Flags().BoolVar(&huntCreateAccounts, "create-accounts", false, "Allow Buggy to register up to two test accounts on the target (your approval for those requests); needs --account-email unless --lab")
 	huntCmd.Flags().StringVar(&huntAccountEmail, "account-email", "", "Email pattern you control for created accounts, with {tag}, e.g. you+{tag}@your-domain.example")
 	huntCmd.Flags().BoolVar(&huntNoProbes, "no-probes", false, "Do not run the automatic read-only probe sweep after recon")
@@ -130,7 +130,8 @@ type huntFlags struct {
 	agent          string // auto | builtin | claude-code
 	createAccounts bool
 	accountEmail   string
-	claudeCode     bool   // decided once: Claude Code runs the agent stage
+	claudeCode     bool   // decided once: a subscription CLI (driver) runs the agent stage
+	driver         string // claude-code or codex when claudeCode
 	disprover      bool   // decided once: the built-in agents' disprover stage finalizes the run
 	polishReport   bool   // the model-written narrative (--polish-report), added by whichever step writes the final reports
 	probeBudget    string // a number; empty: not set
@@ -319,11 +320,16 @@ func huntVerdict(err error) (code int, message string, ok bool) {
 
 func runHunt(cmd *cobra.Command, args []string) error {
 	flags := currentHuntFlags()
-	claude, err := useClaudeCode(flags.agent, flags.lite, flags.noAgent, noModelSetup(), claudeAvailable())
+	driver, err := chooseAgentDriver(flags.agent, flags.lite, flags.noAgent, noModelSetup(), preferredDriver(), cliStatuses)
 	if err != nil {
 		return err
 	}
-	flags.claudeCode = claude
+	flags.driver = driver
+	flags.claudeCode = driver != ""
+	if !flags.claudeCode && !flags.lite && !flags.noAgent && !flags.planOnly && isSubscriptionEnv() {
+		return errors.New("this install runs its agent stage on your subscription, but neither Claude Code " +
+			"nor Codex is installed here.\n" + subscriptionHelp() + "\nOr hunt without the agent stage: add --no-agent")
+	}
 	if flags.polishReport && flags.lite {
 		return errors.New("--polish-report needs a model: the lite stack has none (drop --lite)")
 	}
@@ -331,8 +337,11 @@ func runHunt(cmd *cobra.Command, args []string) error {
 	var skeptic disprover
 	if flags.claudeCode || flags.disprover {
 		// Decided before the stack starts, so a model the host cannot run fails fast.
-		if skeptic, err = chooseDisprover(disproverModel(flags.disproverModel), claudeAvailable()); err != nil {
+		if skeptic, err = chooseDisprover(disproverModel(flags.disproverModel), flags.claudeCode || claudeAvailable()); err != nil {
 			return err
+		}
+		if !skeptic.LiteLLM && flags.driver == driverCodex {
+			skeptic.Driver = driverCodex
 		}
 	}
 	_, env, err := prepareStackFor(cmd, flags.skipsModelAuth())
@@ -395,7 +404,7 @@ func runHunt(cmd *cobra.Command, args []string) error {
 			runErr = claudeAgentStage(c, slug, agentStageOptions{
 				FailOn: flags.failOn, FailOnIssues: flags.failOnIssues, Web: !flags.noWeb,
 				Attempts: flags.attempts, AuditDir: auditDir(env),
-				Disprover: skeptic, PolishReport: flags.polishReport,
+				Disprover: skeptic, PolishReport: flags.polishReport, Driver: flags.driver,
 			})
 		}
 	case flags.disprover:

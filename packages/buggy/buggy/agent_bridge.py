@@ -76,6 +76,9 @@ log = logging.getLogger("buggy.agent_bridge")
 
 ACTOR = "claude-code"
 SKEPTIC_ACTOR = "claude-code-skeptic"
+#: The launcher names the CLI that drives the bridge when it is not Claude Code.
+CODEX_ACTOR = "codex"
+CODEX_SKEPTIC_ACTOR = "codex-skeptic"
 LLM_SKEPTIC_ACTOR = "litellm-skeptic"
 BRIEF_TOOL = "engagement_brief"
 RESEARCH_TOOL = "research_fetch"
@@ -800,6 +803,16 @@ def _env_int(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
+def _actor(role: Any, *, llm: bool) -> str:
+    """Who is acting, for the ledgers: the CLI driving this bridge and its role."""
+    if llm:
+        return LLM_SKEPTIC_ACTOR
+    codex = os.environ.get("BUGGY_AGENT_DRIVER", "") == "codex"
+    if role == SKEPTIC:
+        return CODEX_SKEPTIC_ACTOR if codex else SKEPTIC_ACTOR
+    return CODEX_ACTOR if codex else ACTOR
+
+
 def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
     parser = argparse.ArgumentParser(prog="python -m buggy.agent_bridge", description=__doc__)
     parser.add_argument("--engagement", required=True)
@@ -859,9 +872,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
     role = ROLES[args.role]
     # The tool wrappers read these: the engagement and who is acting are fixed here.
     os.environ["BUGGY_ENGAGEMENT_ID"] = args.engagement
-    os.environ["BUGGY_ACTOR"] = (
-        LLM_SKEPTIC_ACTOR if args.llm else SKEPTIC_ACTOR if role == SKEPTIC else ACTOR
-    )
+    os.environ["BUGGY_ACTOR"] = _actor(role, llm=args.llm)
 
     if args.status:
         record: dict[str, Any] | None = None

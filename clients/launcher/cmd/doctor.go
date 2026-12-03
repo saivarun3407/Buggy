@@ -356,6 +356,7 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 	checks, inContainer := doctorPreflight(doctorHostFn(), image, files)
 	if inContainer {
 		checks = append(checks, doctorContainerChecks(doctorContainerFn(c, doctorProfile))...)
+		checks = append(checks, checkDoctorAgentStage(env, claudeStatusFn, codexStatusFn))
 	}
 
 	fmt.Println(renderDoctorReport(checks, doctorJSON))
@@ -380,4 +381,31 @@ func renderDoctorReport(checks []doctorCheck, asJSON bool) string {
 		return renderDoctorJSON(checks)
 	}
 	return renderDoctorTable(checks)
+}
+
+// checkDoctorAgentStage says who will run a hunt's agent stage: Buggy's own
+// agents with the API key configured, or the subscription CLI on this machine.
+// It only warns: a hunt still runs recon, the probes and the reports without it.
+func checkDoctorAgentStage(env map[string]string, claude, codex func() cliStatus) doctorCheck {
+	const name = "agent stage"
+	setup := env[reconOnlyKey]
+	if len(env) > 0 && setup != reconOnlyValue && setup != setupSubscription {
+		return doctorCheck{name, doctorOK, "Buggy's own agents, with the API key you configured", ""}
+	}
+	claudeNow, codexNow := claude(), codex()
+	driver := pickDriver(env[driverEnvKey], claudeNow, codexNow)
+	status := claudeNow
+	signIn := "claude"
+	if driver == driverCodex {
+		status, signIn = codexNow, "codex login"
+	}
+	switch {
+	case driver == "":
+		return doctorCheck{name, doctorWarn, "no API key, and neither Claude Code nor Codex is installed",
+			"install Claude Code (npm install -g @anthropic-ai/claude-code) or Codex (npm install -g @openai/codex) and sign in, or add an API key: buggy onboard --reset"}
+	case !status.SignedIn:
+		return doctorCheck{name, doctorWarn, driverName(driver) + " subscription, but it is not signed in",
+			"run `" + signIn + "` once and sign in"}
+	}
+	return doctorCheck{name, doctorOK, driverName(driver) + " subscription (signed in)", ""}
 }

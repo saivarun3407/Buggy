@@ -182,7 +182,7 @@ type agentRunRecord struct {
 	Session     string        `json:"session"`
 	Run         string        `json:"run"`
 	Role        string        `json:"role"`
-	Runner      string        `json:"runner,omitempty"` // litellm; empty: Claude Code
+	Runner      string        `json:"runner,omitempty"` // litellm or codex; empty: Claude Code
 	Attempt     int           `json:"attempt"`
 	CallBudget  int           `json:"call_budget"`
 	WallSeconds float64       `json:"wall_seconds"`
@@ -201,8 +201,11 @@ func newAgentRunRecord(slug string, run claudeRun, started time.Time, res claude
 		WallSeconds: res.Wall.Round(100 * time.Millisecond).Seconds(), Exit: "ok",
 		ToolCalls: counts.Calls, Refused: counts.Refused, SigninCalls: counts.SigninCalls,
 	}
-	if run.LiteLLM {
+	switch {
+	case run.LiteLLM:
 		rec.Runner = runnerLiteLLM
+	case run.Driver == driverCodex:
+		rec.Runner = driverCodex
 	}
 	if runErr != nil {
 		rec.Exit, rec.Error = "error", runErr.Error()
@@ -227,12 +230,12 @@ func sessionLine(rec agentRunRecord) string {
 		parts = append(parts, "cost not reported")
 	}
 	parts = append(parts, time.Duration(rec.WallSeconds*float64(time.Second)).Round(time.Second).String())
-	label := "Claude Code attempt " + fmt.Sprint(rec.Attempt)
+	label := driverName(rec.Runner) + " attempt " + fmt.Sprint(rec.Attempt)
 	switch {
 	case rec.Runner == runnerLiteLLM:
 		label = "LiteLLM disprover"
 	case rec.Role == roleSkeptic:
-		label = "Claude Code disprover"
+		label = driverName(rec.Runner) + " disprover"
 	}
 	return label + ": " + strings.Join(parts, ", ")
 }
@@ -271,8 +274,11 @@ func recordsDirFor(audit, slug string) string {
 func runSession(c *compose.Compose, slug string, run claudeRun, records string) sessionOutcome {
 	started := time.Now()
 	runFn := runClaudeFn
-	if run.LiteLLM {
+	switch {
+	case run.LiteLLM:
 		runFn = runLiteLLMFn
+	case run.Driver == driverCodex:
+		runFn = runCodexFn
 	}
 	res, runErr := runFn(c, slug, run, records)
 	ok := res.Usage != nil || res.TotalCostUSD != nil || res.Type != ""
@@ -329,7 +335,7 @@ func runAgentSessions(c *compose.Compose, slug string, opts agentStageOptions) s
 	for attempt := 1; ; attempt++ {
 		runID, _ := newID(8)
 		run := claudeRun{Role: roleAgent, RunID: runID, Session: session, Attempt: attempt,
-			Attempts: attempts, Share: share, Web: opts.Web}
+			Attempts: attempts, Share: share, Web: opts.Web, Driver: opts.Driver}
 		if attempt > 1 {
 			ui.Info(fmt.Sprintf("Attempt %d of %d: %d lead(s) still open and %d tool calls left; a fresh session gets %d of them.",
 				attempt, attempts, st.OpenLeads, st.CallsLeft, share))
@@ -382,7 +388,7 @@ func runDisprover(c *compose.Compose, slug, session, records string, st stageSta
 		ui.DimText("Disprover pass: no agent-made finding to judge.")
 		return "nothing"
 	}
-	who := "a second Claude Code session"
+	who := "a second " + driverName(skeptic.Driver) + " session"
 	if skeptic.LiteLLM {
 		who = "a LiteLLM model in the operator container"
 	}
@@ -390,7 +396,8 @@ func runDisprover(c *compose.Compose, slug, session, records string, st stageSta
 		"'false_positive' or 'undetermined' keeps a finding out of the report until you override it.", who, st.ToChallenge))
 	runID, _ := newID(8)
 	run := claudeRun{Role: roleSkeptic, RunID: runID, Session: session, Attempt: 1, Attempts: 1,
-		Share: skepticShare(st.ToChallenge), Model: skeptic.Model, LiteLLM: skeptic.LiteLLM}
+		Share: skepticShare(st.ToChallenge), Model: skeptic.Model, LiteLLM: skeptic.LiteLLM,
+		Driver: skeptic.Driver}
 	if err := runSession(c, slug, run, records).runErr; err != nil {
 		ui.Warning("The disprover did not finish cleanly: " + err.Error() + ". Findings it did not judge are graded as usual.")
 		return "failed"

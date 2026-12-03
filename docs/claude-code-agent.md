@@ -22,9 +22,14 @@ buggy agent <engagement>
 
 | Value | Meaning |
 |---|---|
-| `auto` (default) | Buggy's agents when a model is configured; otherwise Claude Code if it is installed; otherwise the agent stage is skipped and the run says so. |
+| `auto` (default) | Buggy's agents when an API key is configured. Otherwise your subscription: the CLI picked in `buggy onboard`, else a signed-in Claude Code, then a signed-in Codex. Otherwise the agent stage is skipped and the run says so. |
 | `builtin` | Buggy's agents only. |
-| `claude-code` | Claude Code, even if a model is configured. |
+| `claude-code` | Claude Code, even if a key is configured. |
+| `codex` | Codex, even if a key is configured. |
+
+`buggy agent <engagement> --driver claude-code|codex` does the same for the
+agent stage alone. `buggy doctor` prints which one a hunt will use and whether
+it is signed in.
 
 `--no-agent` and `--lite` never start an agent.
 
@@ -65,6 +70,26 @@ bridge before a call is forwarded:
 2. the same call three times in a row is withheld;
 3. a cap on tool calls (`BUGGY_MAX_TOOL_CALLS`, default 300) for the whole
    agent stage, shared by its attempts (see "Several short attempts").
+
+## Codex instead of Claude Code
+
+With `--agent codex` (or a Codex subscription picked in `buggy onboard`), the
+same bridge runs under `codex exec`, with the same scope, approval, rate-limit
+and halt guards on the server side. Codex is started so that it has nothing
+but the bridge:
+
+- `--ignore-user-config`: your own Codex settings and MCP servers are not
+  loaded; the sign-in still comes from your `~/.codex`;
+- its shell (`shell_tool`, `unified_exec`), browser, computer use, apps,
+  plugins and image tools are switched off, and web search is disabled;
+- the sandbox is read-only and approvals are `never`, in an empty folder;
+- `--ephemeral`: no session files are kept.
+
+Differences from Claude Code: no web search at all (`research_fetch` is left
+out too), and Codex reports tokens but not cost. The ledgers name the actor
+`codex` (`codex-skeptic` for the disprover), and the result records the runner
+as `codex`. The Codex path is covered by tests of the command line it builds;
+it has not yet been run against a live Codex session.
 
 ## Halting an engagement
 

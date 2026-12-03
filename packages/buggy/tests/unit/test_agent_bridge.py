@@ -284,3 +284,14 @@ class TestMain:
         assert stack_mcp.current_actor() == "claude-code"
         monkeypatch.delenv("BUGGY_ACTOR")
         assert stack_mcp.current_actor() == "agent"
+
+
+def test_the_ledger_names_the_cli_that_drives_the_bridge(monkeypatch) -> None:
+    bridge = agent_bridge
+    monkeypatch.delenv("BUGGY_AGENT_DRIVER", raising=False)
+    assert bridge._actor("agent", llm=False) == "claude-code"
+    assert bridge._actor(bridge.SKEPTIC, llm=False) == "claude-code-skeptic"
+    monkeypatch.setenv("BUGGY_AGENT_DRIVER", "codex")
+    assert bridge._actor("agent", llm=False) == "codex"
+    assert bridge._actor(bridge.SKEPTIC, llm=False) == "codex-skeptic"
+    assert bridge._actor(bridge.SKEPTIC, llm=True) == "litellm-skeptic"

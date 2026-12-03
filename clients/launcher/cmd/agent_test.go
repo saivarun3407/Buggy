@@ -12,30 +12,41 @@ import (
 	"github.com/saivarun3407/buggy/clients/launcher/internal/compose"
 )
 
-func TestUseClaudeCode(t *testing.T) {
+func TestChooseAgentDriver(t *testing.T) {
+	signedIn := cliStatus{Installed: true, SignedIn: true}
+	installed := cliStatus{Installed: true}
 	cases := []struct {
-		name                           string
-		mode                           string
-		lite, noAgent, noModel, claude bool
-		want                           bool
-		wantErr                        string
+		name                   string
+		mode, preferred        string
+		lite, noAgent, noModel bool
+		claude, codex          cliStatus
+		want                   string
+		wantErr                string
 	}{
-		{name: "auto: no model, claude installed", mode: "auto", noModel: true, claude: true, want: true},
-		{name: "default is auto", mode: "", noModel: true, claude: true, want: true},
-		{name: "auto: a model is configured", mode: "auto", claude: true},
-		{name: "auto: claude not installed", mode: "auto", noModel: true},
-		{name: "auto: --no-agent wins", mode: "auto", noAgent: true, noModel: true, claude: true},
-		{name: "auto: --lite has no gateway", mode: "auto", lite: true, noModel: true, claude: true},
-		{name: "builtin never uses it", mode: "builtin", noModel: true, claude: true},
-		{name: "explicit, even with a model", mode: "claude-code", claude: true, want: true},
-		{name: "explicit without claude", mode: "claude-code", wantErr: "not on PATH"},
-		{name: "explicit with --lite", mode: "claude-code", lite: true, claude: true, wantErr: "full stack"},
-		{name: "explicit with --no-agent", mode: "claude-code", noAgent: true, claude: true, wantErr: "contradict"},
-		{name: "unknown mode", mode: "gpt", wantErr: "must be auto, builtin or claude-code"},
+		{name: "auto: no key, claude signed in", mode: "auto", noModel: true, claude: signedIn, want: driverClaude},
+		{name: "default is auto", mode: "", noModel: true, claude: signedIn, want: driverClaude},
+		{name: "auto: an API key wins", mode: "auto", claude: signedIn, codex: signedIn},
+		{name: "auto: nothing installed", mode: "auto", noModel: true},
+		{name: "auto: only codex", mode: "auto", noModel: true, codex: signedIn, want: driverCodex},
+		{name: "auto: signed-in codex over a signed-out claude", mode: "auto", noModel: true,
+			claude: installed, codex: signedIn, want: driverCodex},
+		{name: "auto: the setup choice wins", mode: "auto", noModel: true, preferred: driverCodex,
+			claude: signedIn, codex: installed, want: driverCodex},
+		{name: "auto: --no-agent wins", mode: "auto", noAgent: true, noModel: true, claude: signedIn},
+		{name: "auto: --lite has no gateway", mode: "auto", lite: true, noModel: true, claude: signedIn},
+		{name: "builtin never uses one", mode: "builtin", noModel: true, claude: signedIn},
+		{name: "explicit claude, even with a key", mode: "claude-code", claude: installed, want: driverClaude},
+		{name: "explicit codex", mode: "codex", codex: installed, want: driverCodex},
+		{name: "explicit without claude", mode: "claude-code", codex: signedIn, wantErr: "`claude` command is not on PATH"},
+		{name: "explicit without codex", mode: "codex", claude: signedIn, wantErr: "`codex` command is not on PATH"},
+		{name: "explicit with --lite", mode: "claude-code", lite: true, claude: signedIn, wantErr: "full stack"},
+		{name: "explicit with --no-agent", mode: "codex", noAgent: true, codex: signedIn, wantErr: "contradict"},
+		{name: "unknown mode", mode: "gpt", wantErr: "must be auto, builtin, claude-code or codex"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := useClaudeCode(tc.mode, tc.lite, tc.noAgent, tc.noModel, tc.claude)
+			status := func() (cliStatus, cliStatus) { return tc.claude, tc.codex }
+			got, err := chooseAgentDriver(tc.mode, tc.lite, tc.noAgent, tc.noModel, tc.preferred, status)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("error = %v, want one containing %q", err, tc.wantErr)
@@ -43,7 +54,7 @@ func TestUseClaudeCode(t *testing.T) {
 				return
 			}
 			if err != nil || got != tc.want {
-				t.Fatalf("got (%v, %v), want (%v, nil)", got, err, tc.want)
+				t.Fatalf("got (%q, %v), want (%q, nil)", got, err, tc.want)
 			}
 		})
 	}

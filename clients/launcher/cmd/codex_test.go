@@ -1,0 +1,177 @@
+package cmd
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/saivarun3407/buggy/clients/launcher/internal/config"
+)
+
+// Codex must get nothing but the bridge: the operator's own config and MCP
+// servers ignored, its shell and other built-ins off, web search disabled.
+func TestCodexArgs_OnlyTheBridge(t *testing.T) {
+	args := codexArgs("/w", "/w/last.txt", "docker", []string{"compose", "run", "it's"},
+		map[string]string{"BUGGY_HOME": `/h "q"`}, claudeRun{Role: roleAgent, Attempt: 1})
+	joined := strings.Join(args, "\n")
+	for _, want := range []string{
+		"exec", "--ignore-user-config", "--ephemeral", "--json",
+		`approval_policy="never"`, `sandbox_mode="read-only"`, `web_search="disabled"`,
+		`mcp_servers.buggy.command="docker"`,
+		`mcp_servers.buggy.args=["compose", "run", "it's"]`,
+		`mcp_servers.buggy.env={ "BUGGY_HOME" = "/h \"q\"" }`,
+		"features.shell_tool=false", "features.unified_exec=false", "features.browser_use=false",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("codex args lack %q:\n%s", want, joined)
+		}
+	}
+	if !strings.HasPrefix(args[len(args)-1], claudeSystem) || !strings.Contains(args[len(args)-1], claudePrompt) {
+		t.Errorf("the prompt must carry the system text and the task: %q", args[len(args)-1])
+	}
+	if slices.Contains(args, "--model") {
+		t.Error("an agent session keeps the default model")
+	}
+	skeptic := codexArgs("/w", "/w/l", "docker", nil, nil, claudeRun{Role: roleSkeptic, Model: "gpt-x"})
+	if flagValue(t, skeptic, "--model") != "gpt-x" || !strings.Contains(skeptic[len(skeptic)-1], skepticPrompt) {
+		t.Errorf("the disprover runs its own prompt on its own model: %v", skeptic)
+	}
+}
+
+func TestParseCodexEvents(t *testing.T) {
+	out := []byte(`{"type":"thread.started"}
+{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50}}
+not json
+{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":0,"output_tokens":10}}
+`)
+	usage, ok := parseCodexEvents(out)
+	if !ok || deref(usage.InputTokens) != 800 || deref(usage.CacheReadInputTokens) != 400 || deref(usage.OutputTokens) != 60 {
+		t.Fatalf("usage = %+v, ok = %v", usage, ok)
+	}
+	if _, ok := parseCodexEvents([]byte("{}\n")); ok {
+		t.Error("no usage event means no usage")
+	}
+}
+
+func TestCodexBridgeIsToldWhoIsActing(t *testing.T) {
+	env := claudeRun{Role: roleAgent, Driver: driverCodex, Web: true}.bridgeEnv()
+	if env[driverEnvKey] != driverCodex || env[webEnvKey] != "off" {
+		t.Errorf("bridge env = %v", env)
+	}
+	if _, ok := (claudeRun{Role: roleAgent, Web: true}).bridgeEnv()[driverEnvKey]; ok {
+		t.Error("a Claude Code run names no driver")
+	}
+}
+
+func withHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("BUGGY_HOME", home)
+	return home
+}
+
+func stubCLIs(t *testing.T, claude, codex cliStatus) {
+	t.Helper()
+	prevClaude, prevCodex := claudeStatusFn, codexStatusFn
+	claudeStatusFn = func() cliStatus { return claude }
+	codexStatusFn = func() cliStatus { return codex }
+	t.Cleanup(func() { claudeStatusFn, codexStatusFn = prevClaude, prevCodex })
+}
+
+func TestSubscriptionSetupRecordsTheChoice(t *testing.T) {
+	home := withHome(t)
+	stubCLIs(t, cliStatus{}, cliStatus{Installed: true, SignedIn: true})
+	if err := runSubscriptionSetup(); err != nil {
+		t.Fatal(err)
+	}
+	env, err := config.LoadEnv(filepath.Join(home, ".env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env[reconOnlyKey] != setupSubscription || env[driverEnvKey] != driverCodex {
+		t.Fatalf(".env = %v", env)
+	}
+	if !isSubscriptionEnv() || !noModelSetup() || isReconOnlyEnv() || preferredDriver() != driverCodex {
+		t.Error("a subscription install has no model of its own and is not recon-only")
+	}
+}
+
+func TestSubscriptionSetupAsksWhenBothAreInstalled(t *testing.T) {
+	withHome(t)
+	stubCLIs(t, cliStatus{Installed: true, SignedIn: true}, cliStatus{Installed: true, SignedIn: true})
+	prev := chooseDriverFn
+	asked := ""
+	chooseDriverFn = func(suggested string, _, _ cliStatus) (string, error) {
+		asked = suggested
+		return driverCodex, nil
+	}
+	t.Cleanup(func() { chooseDriverFn = prev })
+	if err := runSubscriptionSetup(); err != nil {
+		t.Fatal(err)
+	}
+	if asked != driverClaude || preferredDriver() != driverCodex {
+		t.Fatalf("suggested %q, kept %q", asked, preferredDriver())
+	}
+}
+
+func TestSubscriptionSetupWithNothingInstalled(t *testing.T) {
+	withHome(t)
+	stubCLIs(t, cliStatus{}, cliStatus{})
+	if err := runSubscriptionSetup(); err != nil {
+		t.Fatal(err)
+	}
+	if !isSubscriptionEnv() || preferredDriver() != "" {
+		t.Error("the choice is recorded even before a CLI is installed")
+	}
+}
+
+func TestOnboardWithoutAKeyGoesToTheSubscription(t *testing.T) {
+	home := withHome(t)
+	stubCLIs(t, cliStatus{Installed: true, SignedIn: true}, cliStatus{})
+	prev := askAPIKeyFn
+	askAPIKeyFn = func() (bool, error) { return false, nil }
+	t.Cleanup(func() { askAPIKeyFn = prev })
+	if err := runOnboard(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := os.ReadFile(filepath.Join(home, ".env"))
+	if !strings.Contains(string(body), driverEnvKey+"="+driverClaude) {
+		t.Fatalf(".env = %s", body)
+	}
+}
+
+func TestStartRefusesOnASubscriptionInstall(t *testing.T) {
+	withHome(t)
+	stubCLIs(t, cliStatus{Installed: true, SignedIn: true}, cliStatus{})
+	if err := writeSubscriptionEnv(driverClaude); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := prepareStackFor(nil, false)
+	if err == nil || !strings.Contains(err.Error(), "needs an API key") || !strings.Contains(err.Error(), "buggy hunt") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestDoctorSaysWhoRunsTheAgentStage(t *testing.T) {
+	signed := func() cliStatus { return cliStatus{Installed: true, SignedIn: true} }
+	out := func() cliStatus { return cliStatus{Installed: true} }
+	none := func() cliStatus { return cliStatus{} }
+	cases := []struct {
+		env           map[string]string
+		claude, codex func() cliStatus
+		status, has   string
+	}{
+		{map[string]string{"ANTHROPIC_API_KEY": "x"}, none, none, doctorOK, "API key"},
+		{map[string]string{reconOnlyKey: setupSubscription}, signed, none, doctorOK, "Claude Code subscription"},
+		{map[string]string{reconOnlyKey: setupSubscription, driverEnvKey: driverCodex}, signed, out, doctorWarn, "Codex subscription, but it is not signed in"},
+		{map[string]string{}, none, none, doctorWarn, "neither Claude Code nor Codex"},
+	}
+	for _, tc := range cases {
+		got := checkDoctorAgentStage(tc.env, tc.claude, tc.codex)
+		if got.Status != tc.status || !strings.Contains(got.Detail, tc.has) {
+			t.Errorf("env %v: %+v", tc.env, got)
+		}
+	}
+}

@@ -17,7 +17,7 @@ to test, chain findings and judge results. Last checked 2026-12-02.
 | Scope enforcement, recon pipeline, recon report | Works, no model needed. Recon covers hosts, live services, web and API recon, pages and forms, JavaScript (lazy chunks and client routes included), hidden parameters and known issues. Run on local practice targets. |
 | Automatic probe sweep, re-proof, grading, reports (Markdown, HTML, JSON, SARIF) | Works, no model needed. Probes run class by class, access control first. Each verified finding gets a runnable `poc.py`. See [findings](docs/findings.md). |
 | Approval before anything state-changing | Works: one approval per request or probe run, or a standing rule for one class of actions as one test account (`approvals allow-class`). Approving is always a person's step. |
-| Agents (choosing tests, chaining) | Run with a model key (`buggy onboard`), or **with no key through Claude Code** on your machine (`buggy agent <engagement>`; see [Claude Code agent](docs/claude-code-agent.md)). Measured so far: one bounded Claude Code run on the practice apps. |
+| Agents (choosing tests, chaining) | Run with an API key, or **with no key through the Claude Code or Codex subscription on your machine**: `buggy onboard` asks which (see [Claude Code agent](docs/claude-code-agent.md)). Measured so far: one bounded Claude Code run on the practice apps; the Codex path is tested only without a live session. |
 | Releases and the one-line installer | The workflows publish from this repository, but **no release has been cut yet**. Until the first tag, run from source (below). See [releasing](docs/releasing.md). |
 | CI | Lint, type check, the test suite, dependency audit and compose validation pass on `main`. |
 
@@ -80,7 +80,7 @@ The launcher (`clients/launcher`, Go):
 | Command | What it does |
 |---|---|
 | `buggy hunt <url>` | Scope, recon, probes and reports in one command, then the agents |
-| `buggy agent <engagement>` | Run the agent stage with Claude Code (no model key) |
+| `buggy agent <engagement>` | Run the agent stage with Claude Code or Codex (no model key) |
 | `buggy bounty` | List the HackerOne / Bugcrowd programs you can access, import the one you pick as an enforced scope, then hunt it |
 | `buggy record <engagement>` | Browse the target yourself, with Claude in Chrome or Playwright, through Buggy's proxy: scope, approvals and recording still apply, and the next `hunt --resume` tests what you browsed |
 | `buggy demo` | The lite stack against the local practice apps |
@@ -100,7 +100,7 @@ Once a release exists:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/saivarun3407/Buggy/main/scripts/install.sh | bash
-buggy onboard                     # model provider and key (or skip and use Claude Code)
+buggy onboard                     # an API key, or your Claude Code / Codex subscription
 buggy hunt https://example.com    # scope, recon, probes, reports, then agents
 ```
 

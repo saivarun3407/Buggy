@@ -204,6 +204,16 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// First question: an API key (Buggy's own agents) or the subscription CLI
+	// already on this machine (Claude Code or Codex runs the agent stage).
+	useKey, err := askAPIKeyFn()
+	if err != nil {
+		return err
+	}
+	if !useKey {
+		return runSubscriptionSetup()
+	}
+
 	// Kick off Ollama discovery in the background so the network
 	// round-trip overlaps with huh's startup work; the OLLAMA_MODEL
 	// field type depends on the result (Select vs remediation Note).
@@ -1077,6 +1087,12 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 	if err := config.WriteEnvFromEmbed(config.EnvPath(), values); err != nil {
 		return fmt.Errorf("write .env: %w", err)
 	}
+	// A key replaces an earlier subscription setup.
+	if existingEnv[reconOnlyKey] == setupSubscription {
+		if err := config.SetEnvKey(config.EnvPath(), reconOnlyKey, "done"); err != nil {
+			return fmt.Errorf("update .env: %w", err)
+		}
+	}
 
 	// Record the telemetry policy as acknowledged: this fresh install just
 	// answered the same consent question the start-time re-consent migration
@@ -1232,4 +1248,82 @@ func ollamaUnusableError(probe ollamaProbeResult, baseURL string) error {
 			"  ollama show qwen3-coder:30b   # capabilities should list 'tools'\n"+
 			"  buggy onboard --reset",
 		baseURL)
+}
+
+// askAPIKeyFn is indirected so tests can answer the first question.
+var askAPIKeyFn = askAPIKey
+
+// askAPIKey asks whether the operator has an API key for Buggy's own agents.
+func askAPIKey() (bool, error) {
+	useKey := true
+	err := huh.NewForm(huh.NewGroup(
+		huh.NewConfirm().
+			Title("Do you have an API key you want Buggy to use?").
+			Description("Anthropic, OpenAI, Gemini or another provider: Buggy's own agents use it.\n" +
+				"No key: Buggy uses the Claude Code or Codex subscription already signed in on this machine.").
+			Affirmative("Yes, I'll enter a key").
+			Negative("No, use my subscription").
+			Value(&useKey),
+	)).Run()
+	return useKey, err
+}
+
+// chooseDriverFn is indirected so tests can pick between two installed CLIs.
+var chooseDriverFn = chooseDriver
+
+// chooseDriver asks which CLI to use when both are installed.
+func chooseDriver(suggested string, claude, codex cliStatus) (string, error) {
+	choice := suggested
+	err := huh.NewForm(huh.NewGroup(
+		huh.NewSelect[string]().
+			Title("Which subscription should run the agent stage?").
+			Options(
+				huh.NewOption("Claude Code ("+claude.String()+")", driverClaude),
+				huh.NewOption("Codex ("+codex.String()+")", driverCodex),
+			).
+			Value(&choice),
+	)).Run()
+	return choice, err
+}
+
+// runSubscriptionSetup records the subscription choice: which CLI runs the
+// agent stage, with no model key stored in Buggy.
+func runSubscriptionSetup() error {
+	claude, codex := claudeStatusFn(), codexStatusFn()
+	fmt.Println()
+	fmt.Println(ui.Cyan.Render("  Subscriptions on this machine"))
+	fmt.Println(ui.Dim.Render("    Claude Code  ") + claude.String())
+	fmt.Println(ui.Dim.Render("    Codex        ") + codex.String())
+	fmt.Println()
+
+	driver := pickDriver("", claude, codex)
+	if claude.Installed && codex.Installed {
+		chosen, err := chooseDriverFn(driver, claude, codex)
+		if err != nil {
+			return err
+		}
+		driver = chosen
+	}
+	if err := writeSubscriptionEnv(driver); err != nil {
+		return err
+	}
+	if driver == "" {
+		ui.Warning("No Claude Code or Codex found on this machine.")
+		fmt.Println(subscriptionHelp())
+		return nil
+	}
+	status := claude
+	if driver == driverCodex {
+		status = codex
+	}
+	fmt.Println(ui.Green.Render("  ✓ Agent stage: " + driverName(driver) + ", with your own sign-in (no key stored in Buggy)"))
+	if !status.SignedIn {
+		signIn := "claude"
+		if driver == driverCodex {
+			signIn = "codex login"
+		}
+		ui.Warning(driverName(driver) + " is installed but not signed in. Run `" + signIn + "` once before your first hunt.")
+	}
+	ui.DimText("  Next: buggy hunt https://your-target.example")
+	return nil
 }

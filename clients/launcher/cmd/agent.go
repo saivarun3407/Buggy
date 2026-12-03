@@ -106,6 +106,7 @@ var engagementName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$`)
 var (
 	claudeLookPath = exec.LookPath
 	runClaudeFn    = runClaude
+	runCodexFn     = runCodex
 	runLiteLLMFn   = runLiteLLMSkeptic
 	finalizeHuntFn = finalizeHunt
 	bridgeStatusFn = bridgeStatus
@@ -117,6 +118,7 @@ var (
 	agentNoWeb          bool
 	agentAttempts       int
 	agentDisproverModel string
+	agentDriverFlag     string
 )
 
 // disproverModelHelp is the help of --disprover-model on `buggy agent`/`buggy hunt`.
@@ -143,6 +145,8 @@ type disprover struct {
 	// LiteLLM runs it in the operator container through the stack's LiteLLM
 	// proxy (python -m buggy.agent_bridge --role skeptic --llm), not Claude Code.
 	LiteLLM bool
+	// Driver is the CLI that runs it when not LiteLLM: claude-code ("" too) or codex.
+	Driver string
 }
 
 // chooseDisprover is the disprover's routing rule (disproverModelHelp):
@@ -166,7 +170,7 @@ func chooseDisprover(model string, claude bool) (disprover, error) {
 
 var agentCmd = &cobra.Command{
 	Use:   "agent ENGAGEMENT",
-	Short: "Run the agent stage of an engagement with Claude Code (no model key)",
+	Short: "Run the agent stage of an engagement with Claude Code or Codex (no model key)",
 	Long: "Runs the agent stage of an engagement that `buggy hunt` already mapped, using " +
 		"Claude Code on this machine with your own Claude sign-in. No model key is stored " +
 		"in Buggy. Claude Code only gets Buggy's tools for this one engagement, plus web " +
@@ -183,6 +187,7 @@ func init() {
 	agentCmd.Flags().BoolVar(&agentFailOnIssues, "fail-on-issues", false, "With --fail-on: also count known issues from the recon report")
 	agentCmd.Flags().BoolVar(&agentNoWeb, "no-web", false, noWebFlagHelp)
 	agentCmd.Flags().IntVar(&agentAttempts, "attempts", defaultAttempts, attemptsFlagHelp)
+	agentCmd.Flags().StringVar(&agentDriverFlag, "driver", agentAuto, "Which subscription runs the stage: auto (the one chosen at setup, else a signed-in Claude Code, then Codex), claude-code or codex")
 	agentCmd.Flags().StringVar(&agentDisproverModel, "disprover-model", "", disproverModelHelp)
 	rootCmd.AddCommand(agentCmd)
 }
@@ -193,33 +198,51 @@ func claudeAvailable() bool {
 }
 
 // noModelSetup reports whether this install has no model configured: it was
-// never set up, or it was set up for recon only.
+// never set up, set up for recon only, or set up for a subscription CLI.
 func noModelSetup() bool {
-	return !config.EnvExists() || isReconOnlyEnv()
+	return !config.EnvExists() || isReconOnlyEnv() || isSubscriptionEnv()
 }
 
-// useClaudeCode decides who runs the agent stage of a hunt. "auto" picks
-// Claude Code exactly when Buggy has no model of its own and Claude Code is
-// installed, so a hunt on a machine without a key still gets its agent stage.
-func useClaudeCode(mode string, lite, noAgent, noModel, claude bool) (bool, error) {
-	switch mode {
-	case agentBuiltin:
-		return false, nil
-	case agentClaude:
+// chooseAgentDriver decides which subscription CLI runs the agent stage of a
+// hunt: "" means none (Buggy's own agents run it, or nothing does). "auto"
+// picks one exactly when Buggy has no model of its own: the CLI chosen at
+// setup when it is installed, else a signed-in Claude Code, then Codex. A key
+// configured in Buggy always wins, so the API-key path is unchanged.
+func chooseAgentDriver(mode string, lite, noAgent, noModel bool, preferred string, status func() (cliStatus, cliStatus)) (string, error) {
+	explicit := func(driver string, ready func(cliStatus, cliStatus) cliStatus, install string) (string, error) {
 		if lite {
-			return false, errors.New("--agent claude-code needs the full stack: the lite stack has no evidence gateway (drop --lite)")
+			return "", fmt.Errorf("--agent %s needs the full stack: the lite stack has no evidence gateway (drop --lite)", driver)
 		}
 		if noAgent {
-			return false, errors.New("--agent claude-code and --no-agent contradict each other")
+			return "", fmt.Errorf("--agent %s and --no-agent contradict each other", driver)
 		}
-		if !claude {
-			return false, errors.New("--agent claude-code: the `claude` command is not on PATH; install Claude Code and sign in (`claude`), then retry")
+		if !ready(status()).Installed {
+			return "", fmt.Errorf("--agent %s: %s", driver, install)
 		}
-		return true, nil
-	case agentAuto, "":
-		return !lite && !noAgent && noModel && claude, nil
+		return driver, nil
 	}
-	return false, fmt.Errorf("--agent must be auto, builtin or claude-code, not %q", mode)
+	switch mode {
+	case agentBuiltin:
+		return "", nil
+	case agentClaude:
+		return explicit(driverClaude, func(cl, _ cliStatus) cliStatus { return cl },
+			"the `claude` command is not on PATH; install Claude Code and sign in (`claude`), then retry")
+	case driverCodex:
+		return explicit(driverCodex, func(_, cx cliStatus) cliStatus { return cx },
+			"the `codex` command is not on PATH; install Codex (npm install -g @openai/codex) and sign in (`codex login`), then retry")
+	case agentAuto, "":
+		if lite || noAgent || !noModel {
+			return "", nil
+		}
+		claude, codex := status()
+		return pickDriver(preferred, claude, codex), nil
+	}
+	return "", fmt.Errorf("--agent must be auto, builtin, claude-code or codex, not %q", mode)
+}
+
+// cliStatuses reports both subscription CLIs of this machine.
+func cliStatuses() (cliStatus, cliStatus) {
+	return claudeStatusFn(), codexStatusFn()
 }
 
 // claudeRun is one Claude Code session of the agent stage.
@@ -238,6 +261,8 @@ type claudeRun struct {
 	// LiteLLM runs this skeptic session on a LiteLLM model (runLiteLLMSkeptic)
 	// instead of Claude Code.
 	LiteLLM bool
+	// Driver is the CLI that runs the session: claude-code ("" too) or codex.
+	Driver string
 }
 
 // bridgeEnv is what the bridge container is told about this run.
@@ -258,8 +283,11 @@ func (r claudeRun) bridgeEnv() map[string]string {
 	if r.Share > 0 {
 		env[shareEnvKey] = strconv.Itoa(r.Share)
 	}
-	if !r.Web || r.Role == roleSkeptic {
+	if !r.Web || r.Role == roleSkeptic || r.Driver == driverCodex {
 		env[webEnvKey] = "off"
+	}
+	if r.Driver == driverCodex {
+		env[driverEnvKey] = driverCodex
 	}
 	return env
 }
@@ -520,6 +548,8 @@ type agentStageOptions struct {
 	AuditDir string
 	// Disprover is who runs the skeptic session and on which model (chooseDisprover).
 	Disprover disprover
+	// Driver is the CLI that runs the agent sessions: claude-code ("" too) or codex.
+	Driver string
 	// PolishReport has the finalize step add the model-written narrative (--polish-report).
 	PolishReport bool
 }
@@ -536,9 +566,14 @@ func claudeAgentStage(c *compose.Compose, slug string, opts agentStageOptions) e
 		reach = "It reaches " + slug + " only through Buggy's tools; it may search the web and " +
 			"read public pages through Buggy (--no-web turns that off)."
 	}
-	ui.Info("Agent stage: Claude Code on this machine, with your Claude sign-in (no model key). " + reach)
+	runner := agentRunner
+	if opts.Driver == driverCodex {
+		runner = driverCodex
+		reach = "It can only use Buggy's tools for " + slug + " (no shell and no web search)."
+	}
+	ui.Info("Agent stage: " + driverName(opts.Driver) + " on this machine, with your own sign-in (no model key). " + reach)
 	disprover := runAgentSessions(c, slug, opts)
-	return finalizeHuntFn(c, slug, agentRunner, opts, disprover)
+	return finalizeHuntFn(c, slug, runner, opts, disprover)
 }
 
 func controlDir(env map[string]string) string {
@@ -598,12 +633,25 @@ func runAgent(cmd *cobra.Command, args []string) error {
 	if !engagementName.MatchString(slug) {
 		return fmt.Errorf("%q is not an engagement name", slug)
 	}
-	if !claudeAvailable() {
-		return errors.New("the `claude` command is not on PATH; install Claude Code and sign in (`claude`), then retry")
+	mode := agentDriverFlag
+	if mode == agentAuto || mode == "" {
+		claude, codex := cliStatuses()
+		mode = pickDriver(preferredDriver(), claude, codex)
+		if mode == "" {
+			return errors.New("neither Claude Code nor Codex is installed here.\n" + subscriptionHelp())
+		}
+	}
+	// noModel: true, so "auto" never falls back to Buggy's own agents here.
+	driver, err := chooseAgentDriver(mode, false, false, true, "", cliStatuses)
+	if err != nil {
+		return err
 	}
 	skeptic, err := chooseDisprover(disproverModel(agentDisproverModel), true)
 	if err != nil {
 		return err
+	}
+	if !skeptic.LiteLLM && driver == driverCodex {
+		skeptic.Driver = driverCodex
 	}
 	_, env, err := prepareStackFor(cmd, true)
 	if err != nil {
@@ -617,7 +665,7 @@ func runAgent(cmd *cobra.Command, args []string) error {
 	}
 	opts := agentStageOptions{
 		FailOn: agentFailOn, FailOnIssues: agentFailOnIssues, Web: !agentNoWeb,
-		Attempts: agentAttempts, AuditDir: auditDir(env), Disprover: skeptic,
+		Attempts: agentAttempts, AuditDir: auditDir(env), Disprover: skeptic, Driver: driver,
 	}
 	if err := claudeAgentStage(huntCompose(false), slug, opts); err != nil {
 		code, message, ok := huntVerdict(err)
