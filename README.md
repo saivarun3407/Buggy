@@ -79,13 +79,14 @@ The launcher (`clients/launcher`, Go):
 
 | Command | What it does |
 |---|---|
+| `buggy` | Guided start: setup on the first run (an API key, or your Claude Code / Codex subscription), the engagement name (Enter: `test`), then a target URL to hunt, or Enter to chat |
 | `buggy hunt <url>` | Scope, recon, probes and reports in one command, then the agents |
 | `buggy agent <engagement>` | Run the agent stage with Claude Code or Codex (no model key) |
 | `buggy bounty` | List the HackerOne / Bugcrowd programs you can access, import the one you pick as an enforced scope, then hunt it |
 | `buggy record <engagement>` | Browse the target yourself, with Claude in Chrome or Playwright, through Buggy's proxy: scope, approvals and recording still apply, and the next `hunt --resume` tests what you browsed |
 | `buggy demo` | The lite stack against the local practice apps |
 | `buggy doctor` | Check the host and the stack |
-| `buggy start` / `stop` / `update` / `onboard` | Manage the full stack |
+| `buggy start` / `stop` / `update` / `onboard` | Manage the full stack (`start` opens Buggy's own terminal app; it needs an API key) |
 
 The headless CLI (`buggy-cli`, also inside the operator image): `hunt`,
 `doctor`, `status`, `approvals`, `audit`, `scope`, `program`, `retest`,

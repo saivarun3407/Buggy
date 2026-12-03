@@ -32,6 +32,7 @@ buggy logs web         # Web dashboard
 
 | Command | Description |
 |---------|-------------|
+| `buggy` | Guided start: setup on the first run (an API key, or your Claude Code / Codex subscription), the engagement name (Enter: `test`), then a target URL to hunt, or Enter to chat |
 | `buggy hunt <url> [more targets]` | Scope, recon, probes and reports, then the agents |
 | `buggy hunt --resume <engagement>` | Continue an engagement with its stored targets and options |
 | `buggy agent <engagement> [--driver auto\|claude-code\|codex]` | Run the agent stage with your Claude Code or Codex subscription (no model key) |

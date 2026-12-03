@@ -102,8 +102,10 @@ func init() {
 	rootCmd.PersistentFlags().BoolVar(&skipUpdate, "no-update", false,
 		"Skip the self-update check for this launch (does not change AUTO_UPDATE in .env)")
 
+	// `buggy` alone is the guided start: setup, engagement name, then a URL to
+	// hunt or a chat (welcome.go). `buggy start` opens the terminal app directly.
 	rootCmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runStart(cmd, args)
+		return runGuidedStart(cmd, args)
 	}
 }
 

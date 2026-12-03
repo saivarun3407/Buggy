@@ -58,6 +58,17 @@ The first question is whether you have an API key for Buggy to use.
 That's the only setup. Config is saved to `~/.buggy/.env`. `buggy doctor`
 shows which one a hunt will use.
 
+Running `buggy` on its own does this setup the first time, then asks two
+things:
+
+1. **Engagement name.** Press Enter for `test`.
+2. **Target URL.** A target you are authorized to test starts a hunt on it.
+   Press Enter instead to chat: with an API key, Buggy's own terminal app
+   opens; with a subscription, Claude Code or Codex opens as a chat connected
+   to Buggy's tools for that engagement (it needs an engagement that already
+   has a scope, from an earlier URL). The same scope and approval guards apply,
+   and the reports are rebuilt when you leave the chat.
+
 > You need Docker + Docker Compose v2 installed and running. Everything else
 > runs in containers.
 

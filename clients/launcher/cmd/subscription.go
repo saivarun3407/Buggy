@@ -169,6 +169,6 @@ func subscriptionHelp() string {
 // model on an install set up for a subscription CLI.
 func subscriptionOnlyError() error {
 	return fmt.Errorf("this install uses your %s subscription, not an API key, and this command needs an API key "+
-		"(Buggy's own agents). With your subscription use: buggy hunt <target>, buggy agent <engagement>, "+
-		"buggy record <engagement>. To add an API key: buggy onboard --reset", driverName(preferredDriver()))
+		"(Buggy's own agents). With your subscription use: buggy (asks for a URL or opens a chat), "+
+		"buggy hunt <target>, buggy agent <engagement>, buggy record <engagement>. To add an API key: buggy onboard --reset", driverName(preferredDriver()))
 }
