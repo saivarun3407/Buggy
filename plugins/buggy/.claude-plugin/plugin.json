@@ -1,0 +1,10 @@
+{
+  "name": "buggy",
+  "version": "2.0.0",
+  "description": "Drive Buggy — authorized web and API security testing — from Claude Code or Codex: launch an engagement against an in-scope target, watch recon and the probe sweep, steer it live, and pull findings as SARIF. The skill and the buggy_* MCP tools talk to a running Buggy server.",
+  "author": { "name": "Buggy", "url": "https://github.com/saivarun3407/buggy" },
+  "homepage": "https://github.com/saivarun3407/buggy",
+  "repository": "https://github.com/saivarun3407/buggy",
+  "license": "Apache-2.0",
+  "keywords": ["security", "pentest", "bug-bounty", "red-team", "recon", "mcp"]
+}

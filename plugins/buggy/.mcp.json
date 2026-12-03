@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "buggy": {
+      "command": "buggy-mcp",
+      "args": [],
+      "env": {
+        "BUGGY_API_URL": "${BUGGY_API_URL:-http://localhost:2024}"
+      }
+    }
+  }
+}

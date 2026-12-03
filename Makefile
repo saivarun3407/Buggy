@@ -240,6 +240,8 @@ ci-lint:
 	@echo "==> basedpyright (errors only — pre-existing warnings tracked but non-blocking)"
 	uv run basedpyright --outputjson > bp.json || true
 	uv run python scripts/check_basedpyright_errors.py bp.json
+	@echo "==> plugin skill in sync"
+	uv run python scripts/check_plugin_skill.py
 
 ## PR lane: fast, no coverage, slow tests excluded.
 ci-test:

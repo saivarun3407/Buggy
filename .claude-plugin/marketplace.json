@@ -1,0 +1,21 @@
+{
+  "name": "buggy",
+  "owner": {
+    "name": "Buggy",
+    "url": "https://github.com/saivarun3407/buggy"
+  },
+  "metadata": {
+    "description": "Buggy — authorized web and API security testing, driven from Claude Code or Codex.",
+    "version": "2.0.0"
+  },
+  "plugins": [
+    {
+      "name": "buggy",
+      "source": "./plugins/buggy",
+      "description": "Run authorized pentests and bug-bounty hunts with Buggy: launch an engagement against an in-scope target, watch recon and probes, steer it, and pull findings as SARIF — all from chat.",
+      "version": "2.0.0",
+      "license": "Apache-2.0",
+      "keywords": ["security", "pentest", "bug-bounty", "red-team", "recon", "sarif", "mcp"]
+    }
+  ]
+}

@@ -137,6 +137,22 @@ irm https://raw.githubusercontent.com/saivarun3407/Buggy/main/scripts/install.ps
 
 → **[Quick start](docs/quickstart.md)** · **[Full setup walkthrough](docs/setup-guide.md)**
 
+### Use it from Claude Code or Codex
+
+Install the plugin so your coding agent picks Buggy up — the **buggy** skill, a `/buggy` command, and the `buggy_*` MCP tools:
+
+```bash
+# Claude Code
+/plugin marketplace add saivarun3407/buggy
+/plugin install buggy@buggy
+
+# Codex
+codex plugin marketplace add saivarun3407/buggy
+codex plugin add buggy@buggy
+```
+
+The MCP tools drive a running Buggy server (`buggy start`) and need `buggy-mcp` on your PATH (`pipx install "buggy[mcp]"`). See **[plugins/buggy](plugins/buggy/README.md)**.
+
 ## What the stack runs
 
 | Service | Role |
@@ -173,6 +189,7 @@ See [agents](docs/agents.md) and [models](docs/models.md).
 | Recon pipeline | [Pipeline](docs/pipeline.md) |
 | Running against a bounty program | [Bounty programs](docs/bounty-programs.md) |
 | Claude Code as the agent | [Claude Code agent](docs/claude-code-agent.md) |
+| Plugin for Claude Code / Codex | [plugins/buggy](plugins/buggy/README.md) |
 | Browsing through Buggy (`buggy record`) | [Browser proxy](docs/browser-proxy.md) |
 | CI gate and SARIF | [Buggy in CI](docs/ci.md) |
 | Security controls | [Security](docs/security/security-controls.md) |
