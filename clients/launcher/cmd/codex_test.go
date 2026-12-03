@@ -176,6 +176,26 @@ func TestDoctorSaysWhoRunsTheAgentStage(t *testing.T) {
 	}
 }
 
+func TestEnsureStackSecretsReplacesDefaults(t *testing.T) {
+	home := withHome(t)
+	path := filepath.Join(home, ".env")
+	// A .env where the backfill left compose defaults for the LLM keys.
+	if err := os.WriteFile(path, []byte("BUGGY_HOME="+home+"\nLITELLM_MASTER_KEY=sk-buggy-master\nLITELLM_SALT_KEY=sk-buggy-salt-change-me\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env, _ := config.LoadEnv(path)
+	if _, err := config.EnsureStackSecrets(path, env); err != nil {
+		t.Fatal(err)
+	}
+	if config.IsInsecure("LITELLM_MASTER_KEY", env["LITELLM_MASTER_KEY"]) ||
+		config.IsInsecure("LITELLM_SALT_KEY", env["LITELLM_SALT_KEY"]) {
+		t.Fatalf("defaults not replaced: master=%q salt=%q", env["LITELLM_MASTER_KEY"], env["LITELLM_SALT_KEY"])
+	}
+	if err := checkDefaultCredentials(env); err != nil {
+		t.Errorf("default-credentials check still fails: %v", err)
+	}
+}
+
 func TestSubscriptionSetupGeneratesStackSecrets(t *testing.T) {
 	home := withHome(t)
 	stubCLIs(t, cliStatus{Installed: true, SignedIn: true}, cliStatus{})

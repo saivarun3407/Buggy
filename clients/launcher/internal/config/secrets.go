@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -80,16 +81,36 @@ func randomHex(byteLength int) (string, error) {
 // missing one can be generated at any start.
 var ScopeSecretKeys = []string{"SANDBOX_TOKEN", "EGRESS_GUARD_TOKEN", "BUGGY_STACK_MCP_TOKEN", "BUGGY_AUDIT_HMAC_KEY"}
 
+// InsecureDefaults are the compose fallback credentials a real install must
+// not keep. A value here (or an empty one) means the key still needs a
+// generated secret; checkDefaultCredentials refuses to start while one is set.
+var InsecureDefaults = map[string][]string{
+	"LITELLM_MASTER_KEY": {"sk-buggy-master"},
+	"LITELLM_SALT_KEY":   {"sk-buggy-salt-change-me", "sk-buggy-salt"},
+	"POSTGRES_PASSWORD":  {"buggy"},
+	"NEO4J_PASSWORD":     {"buggy-graph"},
+}
+
+// IsInsecure reports whether value is empty or a known default for key.
+func IsInsecure(key, value string) bool {
+	v := strings.TrimSpace(value)
+	return v == "" || slices.Contains(InsecureDefaults[key], v)
+}
+
 // EnsureStackSecrets generates every secret the full stack needs that is not
-// already in the .env: the database/proxy credentials checkDefaultCredentials
-// requires (LITELLM_MASTER_KEY, LITELLM_SALT_KEY, POSTGRES_PASSWORD,
-// NEO4J_PASSWORD) and the scope-enforcement secrets. It is for a setup path
-// that writes a minimal .env (a subscription install) so a later `buggy hunt`
-// is not refused for missing credentials. Existing values are never changed.
+// already a real value in the .env: the database/proxy credentials
+// checkDefaultCredentials requires (LITELLM_MASTER_KEY, LITELLM_SALT_KEY,
+// POSTGRES_PASSWORD, NEO4J_PASSWORD) and the scope-enforcement secrets. A key
+// that is empty OR still holds a compose default is (re)generated; any other
+// value is left alone. It is for a setup path that writes a minimal .env (a
+// subscription install), so a later `buggy hunt` is not refused for missing or
+// default credentials. Call it only before the stack's data volumes exist
+// (a subscription install that has never started): regenerating a database
+// password after its volume is created would break that service.
 func EnsureStackSecrets(envPath string, env map[string]string) ([]string, error) {
 	var generated []string
 	ensure := func(key string, make func() (string, error)) error {
-		if strings.TrimSpace(env[key]) != "" {
+		if !IsInsecure(key, env[key]) {
 			return nil
 		}
 		value, err := make()

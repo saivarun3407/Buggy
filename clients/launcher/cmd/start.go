@@ -462,16 +462,9 @@ func launchInteractive(env map[string]string, choice engagement.Choice, extraEnv
 // are still in effect. A bare docker compose up remains available for dev,
 // while the supported launcher path cannot expose a default-keyed service.
 func checkDefaultCredentials(env map[string]string) error {
-	defaults := map[string][]string{
-		"LITELLM_MASTER_KEY": {"sk-buggy-master"},
-		"LITELLM_SALT_KEY":   {"sk-buggy-salt-change-me", "sk-buggy-salt"},
-		"POSTGRES_PASSWORD":  {"buggy"},
-		"NEO4J_PASSWORD":     {"buggy-graph"},
-	}
-	insecure := make([]string, 0, len(defaults))
-	for name, fallbacks := range defaults {
-		value := strings.TrimSpace(config.Get(env, name, ""))
-		if value == "" || slices.Contains(fallbacks, value) {
+	insecure := make([]string, 0, len(config.InsecureDefaults))
+	for name := range config.InsecureDefaults {
+		if config.IsInsecure(name, config.Get(env, name, "")) {
 			insecure = append(insecure, name)
 		}
 	}
