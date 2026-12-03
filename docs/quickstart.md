@@ -5,7 +5,15 @@ The fastest path from zero to a running hunt. If you want the full tour
 
 ## 1. Install
 
-The installer downloads this repository's latest release and pulls its images
+**From source (until the first release):** you need Docker Desktop, running.
+
+```bash
+git clone https://github.com/saivarun3407/Buggy.git && cd Buggy && ./setup.sh
+```
+
+Then type `buggy`. Run `./setup.sh` again after `git pull`.
+
+**From a release:** the installer downloads this repository's latest release and pulls its images
 from `ghcr.io/saivarun3407/`. Set `BUGGY_REPO=<owner>/<name>` to install from
 another fork; see [Releasing](releasing.md) for what a release contains.
 

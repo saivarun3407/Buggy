@@ -21,21 +21,21 @@ to test, chain findings and judge results. Last checked 2026-12-02.
 | Releases and the one-line installer | The workflows publish from this repository, but **no release has been cut yet**. Until the first tag, run from source (below). See [releasing](docs/releasing.md). |
 | CI | Lint, type check, the test suite, dependency audit and compose validation pass on `main`. |
 
-Run from source until a release exists:
+Run from source until a release exists. You need Docker Desktop (running);
+nothing else:
 
 ```bash
 git clone https://github.com/saivarun3407/Buggy.git
 cd Buggy
-make build-images        # builds every image the stack starts (slow the first time)
-mkdir -p ~/.buggy/workspace ~/.buggy/control ~/.buggy/audit ~/.buggy/secrets ~/.buggy/telemetry
-for name in SANDBOX_TOKEN EGRESS_GUARD_TOKEN BUGGY_STACK_MCP_TOKEN BUGGY_AUDIT_HMAC_KEY; do echo "$name=$(openssl rand -hex 24)"; done >> .env
-docker compose up -d
-docker compose --profile operator run --rm operator buggy-cli doctor --in-container
-docker compose --profile operator run --rm operator buggy-cli hunt https://your-target.example --no-agent
+./setup.sh
+buggy
 ```
 
-`--no-agent` stops after recon, the probe sweep and the reports; drop it once
-a model is configured.
+`./setup.sh` builds the `buggy` command and every image from the checkout
+(slow the first time) and puts `buggy` on your PATH. `buggy` then asks: an API
+key, or your Claude Code / Codex subscription; an engagement name (Enter:
+`test`); a target URL to hunt, or Enter to chat. After `git pull`, run
+`./setup.sh` again.
 
 Only test systems you are authorized to test. Scope is enforced from the
 program's own scope data, and state-changing requests wait for your approval.

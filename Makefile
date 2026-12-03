@@ -54,7 +54,7 @@ export CLAUDE_CREDENTIALS_VOLUME ?= $(shell test -f $(HOME)/.claude/.credentials
 export CODEX_AUTH_VOLUME ?= $(shell test -f $(HOME)/.codex/auth.json && echo $(HOME)/.codex/auth.json || echo /dev/null)
 
 .PHONY: help stack-secrets \
-        dogfood launcher smoke \
+        setup dogfood launcher smoke \
         dev cli-dev web-dev infra \
         quality quality-strict quality-cli test test-local lint lint-fix \
         ci-lint ci-test ci-test-coverage ci-test-coverage-report \
@@ -125,6 +125,10 @@ dogfood: launcher
 	@echo "[dogfood] Launching ./$(LAUNCHER_BIN) (BUGGY_HOME=$(DOGFOOD_HOME))"
 	@echo ""
 	BUGGY_VERSION=dev BUGGY_HOME=$(DOGFOOD_HOME) ./$(LAUNCHER_BIN)
+
+## Build everything from this checkout and install the `buggy` command (see setup.sh).
+setup:
+	./setup.sh
 
 ## Build the Go launcher binary (version=dev, gates auto-update + config sync).
 launcher:
