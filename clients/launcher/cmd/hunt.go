@@ -363,7 +363,16 @@ func runHunt(cmd *cobra.Command, args []string) error {
 		// plan/roe.json under <root>/<slug> and tells the agent workspace_path is
 		// /workspace/<slug>; keeping the root at /workspace makes those resolve
 		// identically for the langgraph agent and the sandbox.
-		if err := startServices(env); err != nil {
+		//
+		// Only Buggy's own agents (the builtin disprover path) or a LiteLLM
+		// disprover need litellm + langgraph; recon, a --no-agent hunt and a
+		// Claude Code / Codex agent stage do not, so they start the lighter
+		// recon set and never wait on the LLM proxy's slow first boot.
+		start := startReconServices
+		if flags.disprover || (flags.claudeCode && skeptic.LiteLLM) {
+			start = startServices
+		}
+		if err := start(env); err != nil {
 			return err
 		}
 	}

@@ -220,3 +220,17 @@ func TestSubscriptionSetupGeneratesStackSecrets(t *testing.T) {
 		t.Errorf("default-credentials check still fails: %v", err)
 	}
 }
+
+func TestReconServicesExcludeTheModelStack(t *testing.T) {
+	has := func(s string) bool { return slices.Contains(reconServices, s) }
+	for _, needed := range []string{"pipeline", "pipeline-mcp", "capture-mcp", "scope-mcp", "browser-mcp", "egress-guard"} {
+		if !has(needed) {
+			t.Errorf("recon needs %s", needed)
+		}
+	}
+	for _, excluded := range []string{"litellm", "langgraph", "skillogy"} {
+		if has(excluded) {
+			t.Errorf("recon must not wait on %s", excluded)
+		}
+	}
+}

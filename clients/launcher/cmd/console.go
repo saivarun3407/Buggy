@@ -670,7 +670,9 @@ func runConsole(cmd *cobra.Command, name, target string) error {
 		if slug, err = chooseChatEngagementFn(name, chatEngagements(controlDir(env))); err != nil {
 			return err
 		}
-		if err := startServices(env); err != nil {
+		// The chat drives Claude Code / Codex over Buggy's tools (the bridge),
+		// which use the recon services, not litellm or langgraph.
+		if err := startReconServices(env); err != nil {
 			return err
 		}
 	}

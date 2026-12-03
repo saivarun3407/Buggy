@@ -276,7 +276,9 @@ func runChat(cmd *cobra.Command, name string) error {
 	if err != nil {
 		return err
 	}
-	if err := startServices(env); err != nil {
+	// The chat and its Claude Code / Codex disprover use the recon services
+	// (the bridge), not litellm or langgraph.
+	if err := startReconServices(env); err != nil {
 		return err
 	}
 	c := huntCompose(false)

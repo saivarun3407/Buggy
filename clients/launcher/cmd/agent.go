@@ -660,7 +660,14 @@ func runAgent(cmd *cobra.Command, args []string) error {
 	if _, statErr := os.Stat(filepath.Join(controlDir(env), slug, "roe.json")); statErr != nil {
 		return fmt.Errorf("no engagement %q here: run `buggy hunt <target>` first (it maps the target and enforces the scope)", slug)
 	}
-	if err := startServices(env); err != nil {
+	// Claude Code / Codex drive the agent stage over the bridge, so only a
+	// LiteLLM disprover needs litellm + langgraph; otherwise the recon set is
+	// enough and does not wait on the LLM proxy.
+	start := startReconServices
+	if skeptic.LiteLLM {
+		start = startServices
+	}
+	if err := start(env); err != nil {
 		return err
 	}
 	opts := agentStageOptions{

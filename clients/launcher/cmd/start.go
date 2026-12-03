@@ -372,11 +372,22 @@ func bindEngagementDirs(home string, choice engagement.Choice) error {
 // engagement-scoped /workspace bind is wanted (the interactive paths do;
 // the non-interactive hunt path leaves the whole tree mounted, which is the
 // convention buggy-cli engage/hunt relies on).
-func startServices(env map[string]string) error {
-	// A subscription install writes a minimal .env; heal a missing
-	// database/proxy credential here so the stack is not refused below. Only a
-	// missing key is generated, so a weak value someone set by hand is still
-	// caught, and an API-key install (creds already present) is untouched.
+// reconServices are the long-running services a recon/probe run — and a
+// subscription agent stage driven by Claude Code or Codex — needs: the
+// pipeline, the evidence gateway and the scope/browser servers, plus the
+// egress guard and sandbox they route through, and the knowledge-graph store.
+// It deliberately excludes litellm, langgraph and skillogy, which only Buggy's
+// own (API-key) agents use, so recon never blocks on the LLM proxy's slow
+// first boot.
+var reconServices = []string{
+	"pipeline", "pipeline-mcp", "capture-mcp", "scope-mcp",
+	"browser-mcp", "egress-guard", "sandbox", "neo4j",
+}
+
+// ensureStackCredentials heals a subscription .env's missing or default stack
+// secrets, refuses known-default credentials, and generates any missing
+// scope-enforcement secret. Both start paths share it.
+func ensureStackCredentials(env map[string]string) error {
 	if isSubscriptionEnv() {
 		if healed, err := config.EnsureStackSecrets(config.EnvPath(), env); err != nil {
 			return fmt.Errorf("generate stack secrets: %w", err)
@@ -384,11 +395,9 @@ func startServices(env map[string]string) error {
 			ui.Info("Generated " + strings.Join(healed, ", ") + " in " + config.EnvPath())
 		}
 	}
-	// Refuse to start with default credentials.
 	if err := checkDefaultCredentials(env); err != nil {
 		return err
 	}
-
 	// The sandbox daemon and the egress guard have no unauthenticated mode,
 	// so compose will not render without their tokens. Installs onboarded
 	// before these existed get them generated here.
@@ -399,7 +408,29 @@ func startServices(env map[string]string) error {
 	if len(generated) > 0 {
 		ui.Info("Generated " + strings.Join(generated, ", ") + " in " + config.EnvPath())
 	}
+	return nil
+}
 
+// startReconServices brings up and waits on only reconServices — no litellm,
+// langgraph or skillogy, and no langgraph readiness probe. It is the start
+// path for recon, a `--no-agent` hunt, and the subscription console/chat,
+// none of which use Buggy's own model-backed agents.
+func startReconServices(env map[string]string) error {
+	if err := ensureStackCredentials(env); err != nil {
+		return err
+	}
+	c := compose.New()
+	ui.Info("Starting recon services...")
+	if err := c.UpServices(reconServices...); err != nil {
+		return fmt.Errorf("start services: %w", err)
+	}
+	return nil
+}
+
+func startServices(env map[string]string) error {
+	if err := ensureStackCredentials(env); err != nil {
+		return err
+	}
 	// Start services and block on healthchecks.
 	c := compose.New()
 	ui.Info("Starting Buggy services...")
