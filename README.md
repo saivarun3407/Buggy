@@ -5,39 +5,20 @@ a scope for that target, maps it with a deterministic recon pipeline, signs in
 as your test accounts, runs probes class by class through an evidence gateway,
 re-proves and grades what it finds, records the proof, and writes reports.
 
-## Status of this repository
+## Install
 
-This repository (`saivarun3407/Buggy`) is a fork that is being turned into an
-**authorized bug-bounty testing system for web apps and APIs**. Tools run as
-plain code and write structured results; a model is only used to choose what
-to test, chain findings and judge results. Last checked 2026-12-02.
-
-| Part | State |
-|---|---|
-| Scope enforcement, recon pipeline, recon report | Works, no model needed. Recon covers hosts, live services, web and API recon, pages and forms, JavaScript (lazy chunks and client routes included), hidden parameters and known issues. Run on local practice targets. |
-| Automatic probe sweep, re-proof, grading, reports (Markdown, HTML, JSON, SARIF) | Works, no model needed. Probes run class by class, access control first. Each verified finding gets a runnable `poc.py`. See [findings](docs/findings.md). |
-| Approval before anything state-changing | Works: one approval per request or probe run, or a standing rule for one class of actions as one test account (`approvals allow-class`). Approving is always a person's step. |
-| Agents (choosing tests, chaining) | Run with an API key, or **with no key through the Claude Code or Codex subscription on your machine**: `buggy onboard` asks which (see [Claude Code agent](docs/claude-code-agent.md)). Measured so far: one bounded Claude Code run on the practice apps; the Codex path is tested only without a live session. |
-| Releases and the one-line installer | The workflows publish from this repository, but **no release has been cut yet**. Until the first tag, run from source (below). See [releasing](docs/releasing.md). |
-| CI | Lint, type check, the test suite, dependency audit and compose validation pass on `main`. |
-
-Run from source until a release exists. You need Docker Desktop (running);
-nothing else:
+**Prerequisites**: [Docker](https://docs.docker.com/get-docker/) Desktop, running. Nothing else — `./setup.sh` builds the `buggy` command (with Go, or in a Go container) and every image from the checkout.
 
 ```bash
-git clone https://github.com/saivarun3407/Buggy.git
-cd Buggy
+git clone https://github.com/saivarun3407/buggy.git
+cd buggy
 ./setup.sh
 buggy
 ```
 
-`./setup.sh` builds the `buggy` command and every image from the checkout
-(slow the first time) and puts `buggy` on your PATH. After `git pull`, run
-`./setup.sh` again.
+`./setup.sh` puts `buggy` on your PATH; the first build is slow (it builds all images). After a `git pull`, run `./setup.sh` again (`BUGGY_SKIP_IMAGES=1 ./setup.sh` rebuilds only the command).
 
-`buggy` then asks three things: an API key, or your Claude Code / Codex
-subscription; an engagement name (Enter: `test`); a target URL, or Enter to
-chat about an earlier one. With a subscription it opens the console:
+`buggy` then asks: an API key, or your **Claude Code / Codex subscription** (no key stored); an engagement name (Enter for `test`); and a target URL you're authorized to test — or Enter to chat about an earlier engagement. With a subscription it opens the console:
 
 ```
    \  _  /    BUGGY
@@ -61,8 +42,50 @@ chat about an earlier one. With a subscription it opens the console:
   scope enforced, anything state-changing held for your approval
   (`buggy-cli approvals list <engagement>`).
 
-Only test systems you are authorized to test. Scope is enforced from the
-program's own scope data, and state-changing requests wait for your approval.
+Only test systems you are authorized to test. Scope is enforced from the program's own scope data, and state-changing requests wait for your approval.
+
+Once a release is cut, a one-line installer will also work:
+
+```bash
+# macOS / Linux / WSL2 (after the first release tag)
+curl -fsSL https://raw.githubusercontent.com/saivarun3407/Buggy/main/scripts/install.sh | bash
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/saivarun3407/Buggy/main/scripts/install.ps1 | iex
+```
+
+→ **[Quick start](docs/quickstart.md)** · **[Full setup walkthrough](docs/setup-guide.md)**
+
+### Use it from Claude Code or Codex
+
+Install the plugin so your coding agent picks Buggy up — the **buggy** skill, a `/buggy` command, and the `buggy_*` MCP tools:
+
+```bash
+# Claude Code
+/plugin marketplace add saivarun3407/buggy
+/plugin install buggy@buggy
+
+# Codex
+codex plugin marketplace add saivarun3407/buggy
+codex plugin add buggy@buggy
+```
+
+The MCP tools drive a running Buggy server (`buggy start`) and need `buggy-mcp` on your PATH (`pipx install "buggy[mcp]"`). See **[plugins/buggy](plugins/buggy/README.md)**.
+
+## Status of this repository
+
+This repository (`saivarun3407/Buggy`) is a fork that is being turned into an
+**authorized bug-bounty testing system for web apps and APIs**. Tools run as
+plain code and write structured results; a model is only used to choose what
+to test, chain findings and judge results. Last checked 2026-12-02.
+
+| Part | State |
+|---|---|
+| Scope enforcement, recon pipeline, recon report | Works, no model needed. Recon covers hosts, live services, web and API recon, pages and forms, JavaScript (lazy chunks and client routes included), hidden parameters and known issues. Run on local practice targets. |
+| Automatic probe sweep, re-proof, grading, reports (Markdown, HTML, JSON, SARIF) | Works, no model needed. Probes run class by class, access control first. Each verified finding gets a runnable `poc.py`. See [findings](docs/findings.md). |
+| Approval before anything state-changing | Works: one approval per request or probe run, or a standing rule for one class of actions as one test account (`approvals allow-class`). Approving is always a person's step. |
+| Agents (choosing tests, chaining) | Run with an API key, or **with no key through the Claude Code or Codex subscription on your machine**: `buggy onboard` asks which (see [Claude Code agent](docs/claude-code-agent.md)). Measured so far: one bounded Claude Code run on the practice apps; the Codex path is tested only without a live session. |
+| Releases and the one-line installer | The workflows publish from this repository, but **no release has been cut yet**. Until the first tag, run from source (below). See [releasing](docs/releasing.md). |
+| CI | Lint, type check, the test suite, dependency audit and compose validation pass on `main`. |
 
 ## How a hunt runs
 
@@ -116,42 +139,6 @@ The headless CLI (`buggy-cli`, also inside the operator image): `hunt`,
 `doctor`, `status`, `approvals`, `audit`, `scope`, `program`, `retest`,
 `ci-gate`, `tools`, and more — see [CLI reference](docs/cli-reference.md) and
 [Buggy in CI](docs/ci.md).
-
-## Install
-
-**Prerequisites**: [Docker](https://docs.docker.com/get-docker/) and Docker Compose v2.
-
-Once a release exists:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/saivarun3407/Buggy/main/scripts/install.sh | bash
-buggy onboard                     # an API key, or your Claude Code / Codex subscription
-buggy hunt https://example.com    # scope, recon, probes, reports, then agents
-```
-
-Windows (PowerShell):
-
-```powershell
-irm https://raw.githubusercontent.com/saivarun3407/Buggy/main/scripts/install.ps1 | iex
-```
-
-→ **[Quick start](docs/quickstart.md)** · **[Full setup walkthrough](docs/setup-guide.md)**
-
-### Use it from Claude Code or Codex
-
-Install the plugin so your coding agent picks Buggy up — the **buggy** skill, a `/buggy` command, and the `buggy_*` MCP tools:
-
-```bash
-# Claude Code
-/plugin marketplace add saivarun3407/buggy
-/plugin install buggy@buggy
-
-# Codex
-codex plugin marketplace add saivarun3407/buggy
-codex plugin add buggy@buggy
-```
-
-The MCP tools drive a running Buggy server (`buggy start`) and need `buggy-mcp` on your PATH (`pipx install "buggy[mcp]"`). See **[plugins/buggy](plugins/buggy/README.md)**.
 
 ## What the stack runs
 
