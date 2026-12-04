@@ -204,14 +204,17 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// First question: an API key (Buggy's own agents) or the subscription CLI
-	// already on this machine (Claude Code or Codex runs the agent stage).
-	useKey, err := askAPIKeyFn()
+	// Detect the subscription CLIs on this machine first, then let what was
+	// found shape the first question: with a subscription present, offer it (or
+	// an API key, or a choice between two subscriptions); with none, go
+	// straight to the API key flow.
+	claude, codex := claudeStatusFn(), codexStatusFn()
+	useSubscription, subDriver, err := chooseModelSourceFn(claude, codex)
 	if err != nil {
 		return err
 	}
-	if !useKey {
-		return runSubscriptionSetup()
+	if useSubscription {
+		return finishSubscriptionSetup(subDriver, claude, codex)
 	}
 
 	// Kick off Ollama discovery in the background so the network
@@ -923,13 +926,13 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 		"BUGGY_AUTH_GROK":        boolStr(contains(methods, methodGrokOAuth)),
 		"BUGGY_AUTH_COPILOT":     boolStr(contains(methods, methodCopilotOAuth)),
 		"BUGGY_AUTH_PERPLEXITY":  boolStr(contains(methods, methodPerplexityOAuth)),
-		"LITELLM_MASTER_KEY":          installationSecrets.LiteLLMMasterKey,
-		"LITELLM_SALT_KEY":            installationSecrets.LiteLLMSaltKey,
-		"POSTGRES_PASSWORD":           installationSecrets.PostgresPassword,
-		"NEO4J_PASSWORD":              installationSecrets.Neo4jPassword,
-		"SANDBOX_TOKEN":               installationSecrets.SandboxToken,
-		"EGRESS_GUARD_TOKEN":          installationSecrets.EgressGuardToken,
-		"BUGGY_AUDIT_HMAC_KEY":        installationSecrets.AuditHMACKey,
+		"LITELLM_MASTER_KEY":     installationSecrets.LiteLLMMasterKey,
+		"LITELLM_SALT_KEY":       installationSecrets.LiteLLMSaltKey,
+		"POSTGRES_PASSWORD":      installationSecrets.PostgresPassword,
+		"NEO4J_PASSWORD":         installationSecrets.Neo4jPassword,
+		"SANDBOX_TOKEN":          installationSecrets.SandboxToken,
+		"EGRESS_GUARD_TOKEN":     installationSecrets.EgressGuardToken,
+		"BUGGY_AUDIT_HMAC_KEY":   installationSecrets.AuditHMACKey,
 	}
 
 	if anthropicKey != "" {
@@ -1226,22 +1229,82 @@ func ollamaUnusableError(probe ollamaProbeResult, baseURL string) error {
 		baseURL)
 }
 
-// askAPIKeyFn is indirected so tests can answer the first question.
-var askAPIKeyFn = askAPIKey
+// chooseModelSourceFn is indirected so tests can answer the first question.
+var chooseModelSourceFn = chooseModelSource
 
-// askAPIKey asks whether the operator has an API key for Buggy's own agents.
-func askAPIKey() (bool, error) {
-	useKey := true
-	err := huh.NewForm(huh.NewGroup(
-		huh.NewConfirm().
-			Title("Do you have an API key you want Buggy to use?").
-			Description("Anthropic, OpenAI, Gemini or another provider: Buggy's own agents use it.\n" +
-				"No key: Buggy uses the Claude Code or Codex subscription already signed in on this machine.").
-			Affirmative("Yes, I'll enter a key").
-			Negative("No, use my subscription").
-			Value(&useKey),
-	)).Run()
-	return useKey, err
+// chooseModelSource is the setup wizard's first question, shaped by what is on
+// this machine. It returns whether to use a subscription and, if so, which
+// driver; a false return means the API key flow.
+//
+//   - No Claude Code or Codex found: no question — straight to the API key flow.
+//   - One found: offer that subscription or an API key.
+//   - Both found: offer each subscription or an API key.
+func chooseModelSource(claude, codex cliStatus) (useSubscription bool, driver string, err error) {
+	var found []string
+	if claude.Installed {
+		found = append(found, driverClaude)
+	}
+	if codex.Installed {
+		found = append(found, driverCodex)
+	}
+	if len(found) == 0 {
+		ui.Info("No Claude Code or Codex subscription found on this machine; set up an API key.")
+		return false, "", nil
+	}
+
+	fmt.Println()
+	fmt.Println(ui.Cyan.Render("  Subscriptions on this machine"))
+	fmt.Println(ui.Dim.Render("    Claude Code  ") + claude.String())
+	fmt.Println(ui.Dim.Render("    Codex        ") + codex.String())
+	fmt.Println()
+
+	const apiOption = "api"
+	options := make([]huh.Option[string], 0, len(found)+1)
+	for _, d := range found {
+		st := claude
+		if d == driverCodex {
+			st = codex
+		}
+		options = append(options, huh.NewOption("Use my "+driverName(d)+" subscription ("+st.String()+")", d))
+	}
+	options = append(options, huh.NewOption("Enter an API key instead (Anthropic, OpenAI, Gemini, …)", apiOption))
+
+	title := "Found your " + driverName(found[0]) + " subscription — use it, or an API key?"
+	if len(found) > 1 {
+		title = "Found Claude Code and Codex — which should run the agent stage?"
+	}
+	choice := found[0]
+	if err := huh.NewForm(huh.NewGroup(
+		huh.NewSelect[string]().Title(title).Options(options...).Value(&choice),
+	)).Run(); err != nil {
+		return false, "", err
+	}
+	if choice == apiOption {
+		return false, "", nil
+	}
+	return true, choice, nil
+}
+
+// finishSubscriptionSetup records a chosen subscription driver: the .env marker
+// and driver, with no model key, plus the confirmation and sign-in hint.
+func finishSubscriptionSetup(driver string, claude, codex cliStatus) error {
+	if err := writeSubscriptionEnv(driver); err != nil {
+		return err
+	}
+	status := claude
+	if driver == driverCodex {
+		status = codex
+	}
+	fmt.Println(ui.Green.Render("  ✓ Agent stage: " + driverName(driver) + ", with your own sign-in (no key stored in Buggy)"))
+	if !status.SignedIn {
+		signIn := "claude"
+		if driver == driverCodex {
+			signIn = "codex login"
+		}
+		ui.Warning(driverName(driver) + " is installed but not signed in. Run `" + signIn + "` once before your first hunt.")
+	}
+	ui.DimText("  Next: buggy hunt https://your-target.example")
+	return nil
 }
 
 // chooseDriverFn is indirected so tests can pick between two installed CLIs.
@@ -1280,26 +1343,13 @@ func runSubscriptionSetup() error {
 		}
 		driver = chosen
 	}
-	if err := writeSubscriptionEnv(driver); err != nil {
-		return err
-	}
 	if driver == "" {
+		if err := writeSubscriptionEnv(driver); err != nil {
+			return err
+		}
 		ui.Warning("No Claude Code or Codex found on this machine.")
 		fmt.Println(subscriptionHelp())
 		return nil
 	}
-	status := claude
-	if driver == driverCodex {
-		status = codex
-	}
-	fmt.Println(ui.Green.Render("  ✓ Agent stage: " + driverName(driver) + ", with your own sign-in (no key stored in Buggy)"))
-	if !status.SignedIn {
-		signIn := "claude"
-		if driver == driverCodex {
-			signIn = "codex login"
-		}
-		ui.Warning(driverName(driver) + " is installed but not signed in. Run `" + signIn + "` once before your first hunt.")
-	}
-	ui.DimText("  Next: buggy hunt https://your-target.example")
-	return nil
+	return finishSubscriptionSetup(driver, claude, codex)
 }
