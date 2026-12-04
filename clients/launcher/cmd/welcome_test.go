@@ -85,9 +85,9 @@ func TestGuidedStartOnAKeyInstallOpensTheTerminalApp(t *testing.T) {
 func TestGuidedStartRunsSetupFirst(t *testing.T) {
 	withHome(t)
 	stubCLIs(t, cliStatus{Installed: true, SignedIn: true}, cliStatus{})
-	prevAsk := askAPIKeyFn
-	askAPIKeyFn = func() (bool, error) { return false, nil }
-	t.Cleanup(func() { askAPIKeyFn = prevAsk })
+	prevAsk := chooseModelSourceFn
+	chooseModelSourceFn = func(_, _ cliStatus) (bool, string, error) { return true, driverClaude, nil }
+	t.Cleanup(func() { chooseModelSourceFn = prevAsk })
 	ran, _ := guided(t, startAnswers{Name: "test"})
 	if err := runGuidedStart(nil, nil); err != nil {
 		t.Fatal(err)

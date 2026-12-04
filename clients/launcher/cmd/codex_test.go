@@ -127,18 +127,34 @@ func TestSubscriptionSetupWithNothingInstalled(t *testing.T) {
 	}
 }
 
-func TestOnboardWithoutAKeyGoesToTheSubscription(t *testing.T) {
+func TestOnboardChoosingTheSubscriptionRecordsTheDriver(t *testing.T) {
 	home := withHome(t)
 	stubCLIs(t, cliStatus{Installed: true, SignedIn: true}, cliStatus{})
-	prev := askAPIKeyFn
-	askAPIKeyFn = func() (bool, error) { return false, nil }
-	t.Cleanup(func() { askAPIKeyFn = prev })
+	var sawClaude, sawCodex cliStatus
+	prev := chooseModelSourceFn
+	chooseModelSourceFn = func(claude, codex cliStatus) (bool, string, error) {
+		sawClaude, sawCodex = claude, codex
+		return true, driverClaude, nil
+	}
+	t.Cleanup(func() { chooseModelSourceFn = prev })
 	if err := runOnboard(nil, nil); err != nil {
 		t.Fatal(err)
+	}
+	// The wizard detects the subscriptions before asking.
+	if !sawClaude.SignedIn || sawCodex.Installed {
+		t.Errorf("detection not passed to the question: claude=%+v codex=%+v", sawClaude, sawCodex)
 	}
 	body, _ := os.ReadFile(filepath.Join(home, ".env"))
 	if !strings.Contains(string(body), driverEnvKey+"="+driverClaude) {
 		t.Fatalf(".env = %s", body)
+	}
+}
+
+func TestChooseModelSourceShapesTheQuestion(t *testing.T) {
+	// Nothing installed: no question, straight to the API key flow.
+	useSub, _, err := chooseModelSource(cliStatus{}, cliStatus{})
+	if err != nil || useSub {
+		t.Fatalf("no subscription: useSub=%v err=%v", useSub, err)
 	}
 }
 
