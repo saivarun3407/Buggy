@@ -10,10 +10,13 @@ an operator promotes it here:
     buggy-cli scope approve <engagement> [--yes]    # promote the draft
     buggy-cli scope set     <engagement> --file roe.json [--yes]
     buggy-cli scope import  --platform hackerone --handle <program> [--csv scope.csv]
+    buggy-cli scope import  --url https://program.example/security/rules   # scrape a RoE page
     buggy-cli scope test-call <engagement> --tool NAME --args JSON   # tool-guard dry run
 
 ``import`` builds the enforced scope from a bounty program's official scope
-data (platform API, or the scope CSV downloaded from the program page). The
+data (platform API, or the scope CSV downloaded from the program page), or by
+scraping a rules-of-engagement page with ``--url`` (the operator confirms what
+was scraped before anything is written). The
 result is always enforce mode, with operator approval required for
 state-changing requests and for releasing a report.
 
@@ -59,10 +62,23 @@ def _build_parser() -> argparse.ArgumentParser:
     setp.add_argument("--file", type=Path, required=True)
     setp.add_argument("--yes", action="store_true", help="Do not prompt for confirmation.")
     imp = sub.add_parser(
-        "import", help="Build the enforced scope from a bounty program's official scope data."
+        "import",
+        help="Build the enforced scope from a program's official scope data, or scrape a "
+        "rules-of-engagement page with --url.",
     )
-    imp.add_argument("--platform", required=True, choices=["hackerone", "bugcrowd"])
-    imp.add_argument("--handle", required=True, help="Program handle as it appears in its URL.")
+    imp.add_argument("--platform", choices=["hackerone", "bugcrowd"], help="With --handle.")
+    imp.add_argument("--handle", default="", help="Program handle as it appears in its URL.")
+    imp.add_argument(
+        "--url",
+        default="",
+        help="Scrape the scope from a rules-of-engagement / policy page at this link "
+        "(you confirm what it found before anything is written).",
+    )
+    imp.add_argument(
+        "--no-follow",
+        action="store_true",
+        help="With --url: do not follow same-host scope/policy subpages.",
+    )
     imp.add_argument(
         "--csv", type=Path, default=None, help="HackerOne scope CSV from the program page."
     )
@@ -129,15 +145,29 @@ def _import_program(args: argparse.Namespace, control: Path) -> int:
     from buggy.program.record import PROGRAM_FILE
 
     try:
-        if args.csv is not None:
+        if args.url:
+            if args.platform or args.handle or args.csv is not None:
+                raise importer.ScopeImportError(
+                    "--url scrapes a page; do not combine it with --platform/--handle/--csv"
+                )
+            from buggy.program import roe_scrape  # noqa: PLC0415 - only this path needs it
+
+            official = roe_scrape.from_roe_url(args.url, follow=not args.no_follow)
+        elif args.csv is not None:
             if args.platform != "hackerone":
                 raise importer.ScopeImportError("--csv is a HackerOne scope export")
+            if not args.handle:
+                raise importer.ScopeImportError("--csv needs --handle")
             try:
                 text = args.csv.read_text(encoding="utf-8-sig")
             except OSError as exc:
                 raise importer.ScopeImportError(f"cannot read {args.csv}: {exc}") from exc
             official = importer.from_hackerone_csv(text, args.handle)
         else:
+            if not args.platform or not args.handle:
+                raise importer.ScopeImportError(
+                    "give --url <link>, or --platform and --handle (optionally --csv)"
+                )
             official = importer.fetch_official(args.platform, args.handle)
         slug = args.engagement or f"{official.platform}-{official.handle}"
         roe, program, rejected = importer.build_documents(

@@ -19,6 +19,22 @@ Without API access, download the scope CSV from the program's HackerOne page:
 docker compose --profile operator run --rm operator buggy-cli scope import --platform hackerone --handle <program> --csv /control/<program>-scope.csv
 ```
 
+Or, when the scope lives on a rules-of-engagement / policy page, give the link
+and Buggy scrapes it — it fetches the page (and a same-host scope/policy
+subpage it points at), extracts the domains, `*.` wildcards, URLs, IPs and
+CIDRs under the in-scope and out-of-scope headings, and asks you to confirm
+before anything is written:
+
+```bash
+docker compose --profile operator run --rm operator buggy-cli scope import --url https://<program>.example/security/rules
+```
+
+A scraped page is untrusted text, not an official source: assets are extracted
+by pattern (never executed), the same validation rejects over-broad or private
+entries, and you confirm the in/out lists before the enforced RoE is written.
+If the page needs JavaScript or sits behind a login, download it and pass the
+text with `--scope-file`, or list the assets with `--scope`.
+
 API tokens (`H1_API_USERNAME`, `H1_API_TOKEN`, `BUGCROWD_API_USERNAME`,
 `BUGCROWD_API_TOKEN`) are read from the operator's environment only. No agent
 container has them.
