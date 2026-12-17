@@ -11,8 +11,9 @@ No browser is involved.
 Request sequence (never more than ``MAX_REQUESTS``):
 
 1. the bare marker (the baseline, and the control): not reflected in the
-   body means not vulnerable; reflected in a JSON response means not
-   exploitable, because a browser does not render JSON as HTML;
+   body means not vulnerable; reflected in a JSON response, in the body of a
+   redirect or in a download means not exploitable, because a browser does
+   not render any of them as HTML;
 2. the baseline is tokenized and every reflection is classified by context;
 3. one request per distinct context, each with a fresh marker and that
    context's breaking characters. The context is vulnerable when the
@@ -64,6 +65,7 @@ CONTEXTS = (
     "attribute_unquoted",
     "script_string",
     "script_code",
+    "attribute_script",
     "comment",
     "url_attribute",
     "json_body",
@@ -74,6 +76,7 @@ PRIORITY = (
     "attribute_quoted",
     "attribute_unquoted",
     "script_string",
+    "attribute_script",
     "url_attribute",
     "script_code",
     "comment",
@@ -82,14 +85,21 @@ PRIORITY = (
 # One probe string per context. ``{marker}`` is a fresh marker; ``{variant}`` is
 # the quote character of the context, or the raw-text element the text sits in.
 # The script strings try both ways out of a script: ending the string literal
-# or statement, and ending the whole block with its end tag.
+# or statement, and ending the whole block with its end tag. A string literal is
+# ended twice: by its quote, and by a backslash in front of the quote, which ends
+# it where the page escapes the quote with a backslash but not the backslash.
+# ``attribute_script`` is script source inside an attribute (an event handler, a
+# ``javascript:`` URL): a browser decodes entities there before it runs the
+# script, so HTML encoding does not keep a quote in.
 PAYLOADS: dict[str, str] = {
     "html_text": "<{marker}x>",
     "html_text_in_element": "</{variant}><{marker}x>",
     "attribute_quoted": "{variant}{marker}=x",
     "attribute_unquoted": "x {marker}=x",
-    "script_string": "{variant};{marker}//</script><{marker}x>",
+    "script_string": "{variant};{marker}//\\{variant};{marker}//</script><{marker}x>",
     "script_code": ";{marker}//</script><{marker}x>",
+    "script_code_in_comment": "*/;{marker}//</script><{marker}x>",
+    "attribute_script": "{variant};{marker}//\\{variant};{marker}//",
     "url_attribute": "javascript:{marker}",
     "comment": "--><{marker}x>",
 }
@@ -158,6 +168,11 @@ FIXES: dict[str, str] = {
         "script_code: never write request data into script source as code; accept a strict "
         "allow-list (for example an integer) or move the value into a data attribute"
     ),
+    "attribute_script": (
+        "attribute_script: do not build an event handler or a javascript: URL from request "
+        "data (HTML encoding does not help there: the browser decodes it before running the "
+        "script); put the value in a data attribute and read it from script"
+    ),
     "url_attribute": (
         "url_attribute: accept only http(s) or relative URLs (reject javascript: and data:), "
         "then HTML-attribute-encode the value"
@@ -186,6 +201,8 @@ _TAG_NAME = re.compile(r"<[^\t\n\r\f />]*")
 # A "/" after one of these (or at the start) opens a regular expression, not a division.
 _REGEX_AFTER = "(,=:[!&|?{};+-*%<>~^"
 _JS_QUOTES = ("'", '"', "`")
+_EVENT_HANDLER = re.compile(r"on[a-z]{3,}")
+_REDIRECTS = (301, 302, 303, 307, 308)
 
 
 # ── tokenizing ───────────────────────────────────────────────────────
@@ -380,12 +397,41 @@ def _in_script(state: str) -> _Reflection:
     if state in _JS_QUOTES:
         return _Reflection("script_string", state, f"<script> string literal ({state})")
     if state in ("line_comment", "block_comment"):
-        return _Reflection(
-            "script_code",
-            where="<script> comment",
-            untestable="inside a JavaScript comment: this probe does not test a comment breakout",
-        )
+        return _Reflection("script_code", "comment", "<script> comment")
     return _Reflection("script_code", where="<script> code")
+
+
+def _attribute_script(tag: str, name: str, value: str) -> str:
+    """The script source an attribute holds (an event handler, a ``javascript:`` URL), or ``""``.
+
+    ``value`` is the attribute as the tokenizer returns it, entities decoded:
+    what a browser hands to its script engine.
+    """
+    if _EVENT_HANDLER.fullmatch(name):
+        return value
+    if (tag, name) in URL_SINKS and _url_start(value).startswith("javascript:"):
+        return value
+    return ""
+
+
+def _in_attribute_script(where: str, source: str, marker: str) -> list[_Reflection]:
+    found: list[_Reflection] = []
+    for _index, state in _script_hits(source, marker):
+        if state in ("line_comment", "block_comment"):
+            found.append(
+                _Reflection(
+                    "attribute_script",
+                    where=f"{where} script comment",
+                    untestable="inside a JavaScript comment of an attribute: not tested",
+                )
+            )
+        elif state in _JS_QUOTES:
+            found.append(
+                _Reflection("attribute_script", state, f"{where} script string literal ({state})")
+            )
+        else:
+            found.append(_Reflection("attribute_script", where=f"{where} script code"))
+    return found
 
 
 def _in_start_tag(token: _Token, marker: str) -> list[_Reflection]:
@@ -401,6 +447,9 @@ def _in_start_tag(token: _Token, marker: str) -> list[_Reflection]:
         sink = (token.name, name) in URL_SINKS
         if sink and _url_start(value).startswith(marker):
             found.append(_Reflection("url_attribute", where=where, url_sink=True))
+        found.extend(
+            _in_attribute_script(where, _attribute_script(token.name, name, value), marker)
+        )
         if not aligned:
             found.append(
                 _Reflection(
@@ -449,18 +498,38 @@ def find_proof(context: str, variant: str, tokens: list[_Token], marker: str) ->
                 if (token.name, name) in URL_SINKS and _url_start(value or "").startswith(wanted):
                     return f"<{token.name} {name}> now starts with the javascript: scheme"
         return ""
+    if context == "attribute_script":
+        for token in tokens:
+            for name, value in token.attrs if token.kind == "start" else ():
+                source = _attribute_script(token.name, name, value or "")
+                proof = _script_breakout(source, marker, variant)
+                if proof:
+                    return f"in <{token.name} {name}> (entities decoded) {proof}"
+        return ""
     for token in tokens:
-        if token.kind != "text" or not token.executable:
-            continue
-        for index, state in _script_hits(token.data, marker):
-            before, after = token.data[:index], token.data[index + len(marker) :]
-            if state != "code":
-                continue
-            if context == "script_string" and before.endswith(f"{variant};"):
-                return f"the {variant} string literal was terminated: {marker} is now script code"
-            if context == "script_code" and before.endswith(";") and after.startswith("//"):
-                return f"statement syntax (; and //) around {marker} arrived intact in script code"
+        if token.kind == "text" and token.executable:
+            proof = _script_breakout(token.data, marker, variant)
+            if proof:
+                return proof
     return _element_after(tokens, element, "script")
+
+
+def _script_breakout(source: str, marker: str, variant: str) -> str:
+    """Proof that ``marker`` arrived in ``source`` as script code, or ``""``.
+
+    ``variant`` is the quote of the string literal the value sat in; anything
+    else means it sat in code (or a comment) already.
+    """
+    for index, state in _script_hits(source, marker):
+        before, after = source[:index], source[index + len(marker) :]
+        if state != "code":
+            continue
+        if variant in _JS_QUOTES:
+            if before.endswith(f"{variant};"):
+                return f"the {variant} string literal was terminated: {marker} is now script code"
+        elif before.endswith(";") and after.startswith("//"):
+            return f"statement syntax (; and //) around {marker} arrived intact in script code"
+    return ""
 
 
 def _element_after(tokens: list[_Token], element: str, closed: str) -> str:
@@ -494,7 +563,11 @@ def _still_reflected(context: str, variant: str, tokens: list[_Token], marker: s
 
 def payload_for(context: str, variant: str, marker: str) -> str:
     """The fixed probe string of a context, built around ``marker``."""
-    template = "html_text_in_element" if context == "html_text" and variant else context
+    template = context
+    if context == "html_text" and variant:
+        template = "html_text_in_element"
+    elif context == "script_code" and variant:
+        template = "script_code_in_comment"
     return PAYLOADS[template].format(marker=marker, variant=variant)
 
 
@@ -593,10 +666,25 @@ def _media_type(capture: Capture) -> str:
     return _header(capture, "content-type").split(";")[0].strip().lower()
 
 
+def _unrendered(capture: Capture) -> str:
+    """Why a browser does not render this response at all, or ``""``."""
+    if capture.status in _REDIRECTS and _header(capture, "location"):
+        return (
+            f"the body of a redirect (HTTP {capture.status} with a Location header): a browser "
+            "follows the redirect and never renders that body"
+        )
+    if _header(capture, "content-disposition").strip().lower().startswith("attachment"):
+        return (
+            "a download (Content-Disposition: attachment): a browser saves it instead of "
+            "rendering it"
+        )
+    return ""
+
+
 def _renders_as_html(capture: Capture) -> bool:
-    """HTML, or no declared type at all (which a browser may sniff as HTML)."""
+    """HTML, or no declared type at all (which a browser may sniff as HTML), that is shown."""
     media_type = _media_type(capture)
-    return not media_type or media_type in _HTML_TYPES
+    return not _unrendered(capture) and (not media_type or media_type in _HTML_TYPES)
 
 
 def _header_report(capture: Capture) -> dict[str, Any]:
@@ -652,6 +740,11 @@ def _examine(run: _XssRun) -> ProbeResult:
         )
 
     # 2. Where is it reflected?
+    unrendered = _unrendered(baseline)
+    if unrendered:
+        return run.result(
+            False, f"not exploitable as reflected XSS: {parameter!r} is reflected in {unrendered}"
+        )
     media_type = _media_type(baseline)
     if _JSON_TYPE.search(media_type):
         reason = (
@@ -700,9 +793,9 @@ def _examine(run: _XssRun) -> ProbeResult:
             "probe": None,
             "vulnerable": None,
         }
-        if context in ("attribute_quoted", "script_string") and variant:
+        if context in ("attribute_quoted", "script_string", "attribute_script") and variant:
             entry["quote"] = variant
-        elif variant:
+        elif context == "html_text" and variant:
             entry["element"] = variant
         run.contexts.append(entry)
         testable = [reflection for reflection in group if not reflection.untestable]

@@ -187,6 +187,22 @@ def script_safe_string(value: str) -> str:
     return out
 
 
+def quote_backslashed(value: str) -> str:
+    """Puts a backslash in front of quotes and encodes < >, but leaves a backslash alone."""
+    out = value.replace("'", "\\'").replace('"', '\\"')
+    return out.replace("<", "\\x3c").replace(">", "\\x3e")
+
+
+def slashes_added(value: str) -> str:
+    """PHP's addslashes, plus < > encoded: the backslash is escaped first."""
+    return quote_backslashed(value.replace("\\", "\\\\"))
+
+
+def script_safe_attribute(value: str) -> str:
+    """Script-escaped, then HTML-encoded: right for a string in an event handler."""
+    return html.escape(script_safe_string(value))
+
+
 def identifier_only(value: str) -> str:
     return re.sub(r"\W", "", value)
 
@@ -239,6 +255,10 @@ UQ = "<form><input type=text name=q value={{v}}></form>"
 JS_SQ = "<script>var term = '{{v}}'; search(term);</script>"
 JS_DQ = '<script>var config = {"term": "{{v}}", "page": 1};</script>'
 JS_CODE = "<script>var page = {{v}}; load(page);</script>"
+JS_LINE_COMMENT = "<script>// last search: {{v}}\ninit();</script>"
+JS_BLOCK_COMMENT = "<script>/* last search: {{v}} */ init();</script>"
+HANDLER = """<a href="#" onclick="track('{{v}}'); return false">Track</a>"""
+JS_URL = """<a href="javascript:openTab('{{v}}')">Open</a>"""
 LINK = '<p>Signed out. <a href="{{v}}">Continue</a></p>'
 COMMENT = "<p>No results.</p><!-- debug: q={{v}} -->"
 TEXTAREA = '<textarea name="note" rows="3">{{v}}</textarea>'
@@ -290,8 +310,45 @@ CASES = [
         "<script> was closed",
     ),  # fmt: skip
     Case("script-double/script-safe", JS_DQ, script_safe_string, (("script_string", '"', False),)),
+    # A backslash in front of the quote does nothing while a backslash passes through.
+    Case(
+        "script-single/quote-backslashed",
+        JS_SQ,
+        quote_backslashed,
+        (("script_string", "'", True),),
+        "string literal was terminated",
+    ),  # fmt: skip
+    Case("script-single/slashes-added", JS_SQ, slashes_added, (("script_string", "'", False),)),
     Case("script-code/raw", JS_CODE, raw, (("script_code", "", True),), "statement syntax"),
     Case("script-code/identifier-only", JS_CODE, identifier_only, (("script_code", "", False),)),
+    # HTML-encoding is the wrong encoder for script source in an attribute: the
+    # browser decodes the entities before it runs the handler.
+    Case(
+        "handler/html-encoded",
+        HANDLER,
+        html.escape,
+        (("attribute_quoted", '"', False), ("attribute_script", "'", True)),
+        "string literal was terminated",
+    ),  # fmt: skip
+    Case(
+        "handler/script-safe",
+        HANDLER,
+        script_safe_attribute,
+        (("attribute_quoted", '"', False), ("attribute_script", "'", False)),
+    ),  # fmt: skip
+    Case(
+        "javascript-url/html-encoded",
+        JS_URL,
+        html.escape,
+        (("attribute_quoted", '"', False), ("attribute_script", "'", True)),
+        "string literal was terminated",
+    ),  # fmt: skip
+    Case(
+        "javascript-url/script-safe",
+        JS_URL,
+        script_safe_attribute,
+        (("attribute_quoted", '"', False), ("attribute_script", "'", False)),
+    ),  # fmt: skip
     # Attribute-encoding a link target does nothing about its scheme.
     Case(
         "url/attribute-encoded-only",
@@ -388,6 +445,57 @@ class TestNotVulnerable:
         assert result["vulnerable"] is True, result
         assert [c["context"] for c in result["details"]["contexts"]] == ["html_text"]
 
+    @staticmethod
+    def _link_page(call: Call, **reply) -> Reply:
+        """What Express' ``res.redirect`` and Go's ``http.Redirect`` write as the body."""
+        target = html.escape(call.query.get("q", ""))
+        return Reply(f'<p>Found. Redirecting to <a href="{target}">{target}</a></p>', **reply)
+
+    def test_the_body_of_a_redirect_is_not_rendered(self, env) -> None:
+        # A browser follows the Location header and never shows the link in the body.
+        env.origin.pages["/out"] = lambda call: self._link_page(
+            call, status=302, headers={"Location": call.query.get("q", "")}
+        )
+        result = probe(env, {"url": f"{BASE}/out?q=/home", "parameter": "q"})
+        assert result["status"] == "completed" and result["vulnerable"] is False, result
+        assert "body of a redirect (HTTP 302" in result["summary"]
+        assert result["details"]["contexts"] == [] and len(env.origin.seen) == 1
+        check_evidence(env, result)
+
+    def test_the_same_link_on_a_page_that_is_shown_is_exploitable(self, env) -> None:
+        # The control for the redirect rule: the same body with 200 and no Location.
+        env.origin.pages["/out"] = self._link_page
+        result = probe(env, {"url": f"{BASE}/out?q=/home", "parameter": "q"})
+        assert result["vulnerable"] is True, result
+        assert "javascript: scheme" in result["summary"]
+
+    def test_a_redirect_status_without_a_location_is_still_a_page(self, env) -> None:
+        env.origin.pages["/out"] = lambda call: self._link_page(call, status=302)
+        result = probe(env, {"url": f"{BASE}/out?q=/home", "parameter": "q"})
+        assert result["vulnerable"] is True, result
+
+    def test_a_download_is_not_rendered(self, env) -> None:
+        env.origin.pages["/export"] = page(
+            P, raw, headers={"Content-Disposition": 'attachment; filename="report.html"'}
+        )
+        result = probe(env, {"url": f"{BASE}/export?q=shoes", "parameter": "q"})
+        assert result["vulnerable"] is False, result
+        assert "a download" in result["summary"] and len(env.origin.seen) == 1
+
+    def test_an_answer_that_turns_into_a_redirect_proves_nothing(self, env) -> None:
+        # The page reflects a plain word, but sends anything with a colon away.
+        def handler(call: Call) -> Reply:
+            value = call.query.get("q", "")
+            if ":" in value:
+                return self._link_page(call, status=303, headers={"Location": "/"})
+            return self._link_page(call)
+
+        env.origin.pages["/out"] = handler
+        result = probe(env, {"url": f"{BASE}/out?q=/home", "parameter": "q"})
+        assert result["vulnerable"] is None, result
+        by_context = {c["context"]: c["vulnerable"] for c in result["details"]["contexts"]}
+        assert by_context == {"html_text": False, "attribute_quoted": False, "url_attribute": None}
+
     @pytest.mark.parametrize("media_type", ["application/problem+json", "text/json"])
     def test_other_json_media_types_count_as_json(self, env, media_type: str) -> None:
         env.origin.pages["/track"] = lambda call: Reply(
@@ -441,6 +549,36 @@ class TestNotVulnerable:
 
 
 # ── several contexts on one page ─────────────────────────────────────
+
+
+class TestScriptComments:
+    """A value echoed into a comment of a script block (a debug line, a build banner)."""
+
+    def test_a_block_comment_is_ended_by_its_own_terminator(self, env) -> None:
+        # HTML-encoding does nothing to "*/".
+        env.origin.pages["/search"] = page(JS_BLOCK_COMMENT, html.escape)
+        result = probe(env, {"url": f"{BASE}/search?q=shoes", "parameter": "q"})
+        assert result["vulnerable"] is True, result
+        (context,) = result["details"]["contexts"]
+        assert context["context"] == "script_code" and context["where"] == ["<script> comment"]
+        assert context["payload"] == payload_for("script_code", "comment", context["marker"])
+        assert "statement syntax" in context["reason"] and "element" not in context
+        check_evidence(env, result)
+
+    def test_a_line_comment_is_left_through_the_end_of_the_script_block(self, env) -> None:
+        env.origin.pages["/search"] = page(JS_LINE_COMMENT, raw)
+        result = probe(env, {"url": f"{BASE}/search?q=shoes", "parameter": "q"})
+        assert result["vulnerable"] is True, result
+        assert "<script> was closed" in result["summary"]
+
+    @pytest.mark.parametrize("template", [JS_BLOCK_COMMENT, JS_LINE_COMMENT])
+    def test_a_comment_whose_terminators_are_encoded_is_not_vulnerable(
+        self, env, template: str
+    ) -> None:
+        env.origin.pages["/search"] = page(template, every_entity)
+        result = probe(env, {"url": f"{BASE}/search?q=shoes", "parameter": "q"})
+        assert result["vulnerable"] is False, result
+        assert len(env.origin.seen) == 2
 
 
 class TestSeveralContexts:
@@ -641,13 +779,14 @@ class TestCannotTell:
         assert "HTML responses only" in result["summary"]
         assert len(env.origin.seen) == 1
 
-    def test_reflection_inside_a_script_comment_is_not_tested(self, env) -> None:
-        env.origin.pages["/search"] = page("<script>// last search: {{v}}\ninit();</script>", raw)
+    def test_reflection_inside_a_script_comment_of_a_handler_is_not_tested(self, env) -> None:
+        env.origin.pages["/search"] = page('<a onclick="go() // {{v}}">x</a>', html.escape)
         result = probe(env, {"url": f"{BASE}/search?q=shoes", "parameter": "q"})
         assert result["vulnerable"] is None, result
-        (context,) = result["details"]["contexts"]
-        assert context["context"] == "script_code" and context["probe"] is None
-        assert "JavaScript comment" in context["reason"] and len(env.origin.seen) == 1
+        quoted, script = result["details"]["contexts"]
+        assert quoted["context"] == "attribute_quoted" and quoted["vulnerable"] is False
+        assert script["context"] == "attribute_script" and script["probe"] is None
+        assert "JavaScript comment" in script["reason"] and len(env.origin.seen) == 2
 
     def test_failed_baseline(self, env) -> None:
         def handler(_call: Call) -> Reply:
@@ -868,7 +1007,22 @@ M = "bg0123456789ab"
         (f"<input value={M}>", [("attribute_unquoted", "")]),
         (f"<input value = \"a\" title='x{M}'>", [("attribute_quoted", "'")]),
         (f"<input {M}>", [("attribute_unquoted", "")]),
-        (f"<button onclick=\"go('{M}')\">", [("attribute_quoted", '"')]),
+        (
+            f"<button onclick=\"go('{M}')\">",
+            [("attribute_script", "'"), ("attribute_quoted", '"')],
+        ),  # fmt: skip
+        (
+            f"<button onclick='go(&quot;{M}&quot;)'>",
+            [("attribute_script", '"'), ("attribute_quoted", "'")],
+        ),  # fmt: skip
+        (f'<body onload="init({M})">', [("attribute_script", ""), ("attribute_quoted", '"')]),
+        (
+            f"<a href=\"JavaScript:go('{M}')\">x</a>",
+            [("attribute_script", "'"), ("attribute_quoted", '"')],
+        ),  # fmt: skip
+        # Not script: a link that is not a javascript: URL, an attribute that only starts with on.
+        (f"<a href=\"/go('{M}')\">x</a>", [("attribute_quoted", '"')]),
+        (f"<x-list once=\"go('{M}')\">", [("attribute_quoted", '"')]),
         (f"<script>var a = '{M}';</script>", [("script_string", "'")]),
         (f'<script>var a = "{M}";</script>', [("script_string", '"')]),
         (f"<script>var a = `{M}`;</script>", [("script_string", "`")]),
@@ -877,7 +1031,8 @@ M = "bg0123456789ab"
         (f"<script>var a = \"x\\\\\"; var b = '{M}';</script>", [("script_string", "'")]),
         (f'<script>var quote = /\'/; var b = "{M}";</script>', [("script_string", '"')]),
         (f"<script>var half = total / 2; var b = '{M}';</script>", [("script_string", "'")]),
-        (f"<script>/* '{M} */ var a = 1;</script>", [("script_code", "")]),
+        (f"<script>/* '{M} */ var a = 1;</script>", [("script_code", "comment")]),
+        (f"<script>// '{M}\nvar a = 1;</script>", [("script_code", "comment")]),
         (f"<script type=module>var a = '{M}';</script>", [("script_string", "'")]),
         (f'<script type="application/json">{{"a": "{M}"}}</script>', [("html_text", "script")]),
         (f'<script type="text/template"><b>{M}</b></script>', [("html_text", "script")]),
@@ -920,6 +1075,14 @@ def test_reflection_contexts(document: str, expected: list[tuple[str, str]]) -> 
         ("script_string", "'", f"<script>var a = '';{M}//</script><{M}x>';</script>"),
         ("script_string", '"', f'<script>var a = "\\";{M}//</script><{M}x>";</script>'),
         ("script_code", "", f"<script>var a = ;{M}//</script><{M}x>;</script>"),
+        # The quote got a backslash, but so did nothing in front of it: \\ then a bare quote.
+        ("script_string", "'", f"<script>var a = '\\';{M}//\\\\';{M}//';</script>"),
+        ("script_code", "comment", f"<script>/* a */;{M}//&lt;/script&gt; */ b();</script>"),
+        ("script_code", "comment", f"<script>// a */;{M}//</script><{M}x>\nb();</script>"),
+        ("attribute_script", "'", f"<a onclick=\"go('&#x27;;{M}//\\&#x27;;{M}//')\">x</a>"),
+        ("attribute_script", '"', f"<a onclick='go(&quot;&quot;;{M}//&quot;)'>x</a>"),
+        ("attribute_script", "", f'<body onload="init(;{M}//)">'),
+        ("attribute_script", "'", f"<a href=\"javascript:go('&#39;;{M}//')\">x</a>"),
     ],
 )
 def test_breakouts_are_recognised(context: str, variant: str, document: str) -> None:
@@ -951,6 +1114,15 @@ def test_breakouts_are_recognised(context: str, variant: str, document: str) -> 
         ("script_code", "", f"<script>var a = {M};</script>"),
         ("script_code", "", f"<script>var a = ';{M}//';</script>"),
         ("script_code", "", f'<script type="application/json">;{M}//</script>'),
+        # Every backslash and quote escaped: the literal never ends.
+        ("script_string", "'", f"<script>var a = '\\';{M}//\\\\\\';{M}//';</script>"),
+        ("script_code", "comment", f"<script>/* a ;{M}// */ b();</script>"),
+        ("script_code", "comment", f"<script>// a */;{M}//&lt;/script&gt;\nb();</script>"),
+        ("attribute_script", "'", f"<a onclick=\"go('\\&#x27;;{M}//')\">x</a>"),
+        ("attribute_script", "'", f"<a onclick=\"go('\\u0027;{M}//')\">x</a>"),
+        ("attribute_script", "'", f"<a title=\"go('&#x27;;{M}//')\">x</a>"),  # not script
+        ("attribute_script", "'", f"<a href=\"/go('&#x27;;{M}//')\">x</a>"),  # not script
+        ("attribute_script", "", f'<body onload="init({M})">'),
     ],
 )
 def test_neutralised_strings_prove_nothing(context: str, variant: str, document: str) -> None:
@@ -1033,21 +1205,24 @@ class TestContract:
     def test_payloads_are_fixed_and_run_nothing(self) -> None:
         assert set(PAYLOADS) == {
             "html_text", "html_text_in_element", "attribute_quoted", "attribute_unquoted",
-            "script_string", "script_code", "url_attribute", "comment",
+            "script_string", "script_code", "script_code_in_comment", "attribute_script",
+            "url_attribute", "comment",
         }  # fmt: skip
         built = [
             payload_for("html_text", "", M),
             payload_for("comment", "", M),
             payload_for("attribute_unquoted", "", M),
             payload_for("script_code", "", M),
+            payload_for("script_code", "comment", M),
             payload_for("url_attribute", "", M),
             *(payload_for("html_text", element, M) for element in xss.RAW_TEXT_ELEMENTS),
             *(payload_for("attribute_quoted", q, M) for q in "\"'"),
             *(payload_for("script_string", q, M) for q in "\"'`"),
+            *(payload_for("attribute_script", q, M) for q in ("", '"', "'")),
         ]
         assert len(set(built)) == len(built)
         for payload in built:
-            assert payload.count(M) >= 1 and len(payload) < 60
+            assert payload.count(M) >= 1 and len(payload) < 70
             # What is left once the marker is taken out can only be punctuation
             # and inert names: no call, no handler, no element that loads or runs.
             rest = payload.replace(M, "").lower()
@@ -1062,4 +1237,6 @@ class TestContract:
         assert payload_for("url_attribute", "", M) == f"javascript:{M}"
         assert payload_for("html_text", "", M) == f"<{M}x>"
         assert payload_for("attribute_quoted", '"', M) == f'"{M}=x'
-        assert payload_for("script_string", "'", M).startswith(f"';{M}//")
+        assert payload_for("script_string", "'", M).startswith(f"';{M}//\\';{M}//</script>")
+        assert payload_for("attribute_script", "'", M) == f"';{M}//\\';{M}//"
+        assert payload_for("script_code", "comment", M).startswith(f"*/;{M}//</script>")

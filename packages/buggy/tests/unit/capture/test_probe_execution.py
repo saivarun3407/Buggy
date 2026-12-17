@@ -243,7 +243,7 @@ def check_evidence(env, result: dict) -> None:
     """Every request is evidence, each has a named role, and the probe's bound holds."""
     ids = result["evidence_capture_ids"]
     details = result["details"]
-    bound = {"ssti": 8, "command_injection": 11}[result["probe"]]
+    bound = {"ssti": 8, "command_injection": 13}[result["probe"]]
     assert len(ids) == len(env.site.seen) == details["requests_sent"] <= bound
     assert details["max_requests"] == bound
     assert len(set(ids)) == len(ids)
@@ -613,9 +613,9 @@ class TestCommandOutput:
         assert {t["outcome"] for t in details["output"]} == {"not_evaluated"}
         assert [t["name"] for t in details["time"]["tried"]] == [n for n, _w, _z in TIME_PAYLOADS]
         assert all(t["delay_extra_ms"] < 2500 for t in details["time"]["tried"])
-        assert details["requests_sent"] == 10  # 2 + 5 + 3, and no control was needed
+        assert details["requests_sent"] == 12  # 2 + 5 + 5, and no control was needed
         # Only the lookup program ever ran, once per request, with the value as one argument.
-        assert len(shell.ran) == 10 and all(line.startswith("nslookup ") for line in shell.ran)
+        assert len(shell.ran) == 12 and all(line.startswith("nslookup ") for line in shell.ran)
         check_evidence(env, result)
 
     def test_payload_reflected_verbatim_is_not_flagged(self, env) -> None:
@@ -720,7 +720,65 @@ class TestCommandTime:
         assert details["payloads"]["time_control_windows_ampersand"].endswith(
             "& ping -n 1 -w 3 127.0.0.1"
         )
-        assert details["requests_sent"] == 11 == CMD_MAX_REQUESTS  # the longest possible run
+        assert details["requests_sent"] == 11
+        check_evidence(env, result)
+
+    @staticmethod
+    def _quoted(shell: Shell, quote: str) -> Handler:
+        """``test -f <quote>/var/media/<name><quote>``; the answer never shows any output.
+
+        What a POSIX shell does with a quoted word: inside double quotes a
+        separator is plain text and a substitution runs; inside single quotes
+        nothing runs until the value closes the quote itself.
+        """
+
+        def handler(_method, query, _headers, _body):
+            name = query.get("name", "")
+            outside = [name] if quote == '"' else name.split("'")[1::2]
+            for part in outside:
+                for inner in re.findall(r"\$\(([^()]*)\)", part):
+                    shell.run(inner)
+            shell.clock.advance(0.02)
+            return 200, {"status": "queued"}
+
+        return handler
+
+    MEDIA = {"url": f"{BASE}/thumbnail?name=cat.png", "parameter": "name"}
+
+    @pytest.mark.parametrize(
+        ("quote", "separator", "longest"),
+        [('"', "subshell", False), ("'", "quoted_subshell", True)],
+    )
+    def test_blind_shell_with_the_value_inside_quotes(
+        self, env, quote: str, separator: str, longest: bool
+    ) -> None:
+        # ``;sleep 3`` and ``|sleep 3`` are part of a quoted file name here: no wait.
+        shell = Shell(env.clock)
+        env.app.handlers["/thumbnail"] = self._quoted(shell, quote)
+        result = command(env, self.MEDIA)
+        assert result["vulnerable"] is True, result
+        details = result["details"]
+        assert details["technique"] == "time" and details["separator"] == separator
+        tried = {t["name"]: t for t in details["time"]["tried"]}
+        assert (
+            tried["semicolon"]["delay_extra_ms"] < 2500 and tried["pipe"]["delay_extra_ms"] < 2500
+        )
+        assert tried[separator]["delay_extra_ms"] >= 2500
+        assert tried[separator]["control_extra_ms"] <= 1000
+        assert shell.ran.count("sleep 3") == 1 and shell.ran.count("sleep 0") == 1
+        if longest:
+            assert details["requests_sent"] == 13 == CMD_MAX_REQUESTS  # the longest possible run
+        check_evidence(env, result)
+
+    def test_quoted_value_that_no_shell_reads_never_delays(self, env) -> None:
+        def handler(_method, _query, _headers, _body):
+            env.clock.advance(0.02)  # an argument list: the name is never a command line
+            return 200, {"status": "queued"}
+
+        env.app.handlers["/thumbnail"] = handler
+        result = command(env, self.MEDIA)
+        assert result["vulnerable"] is False, result
+        assert result["details"]["requests_sent"] == 12
         check_evidence(env, result)
 
     def test_delay_payloads_are_not_sent_when_switched_off(self, env) -> None:
@@ -742,7 +800,7 @@ class TestCommandTime:
         result = command(env, LOOKUP)
         assert result["vulnerable"] is False, result
         assert all("control_extra_ms" not in t for t in result["details"]["time"]["tried"])
-        assert result["details"]["requests_sent"] == 10
+        assert result["details"]["requests_sent"] == 12
         check_evidence(env, result)
 
     def test_slow_control_means_cannot_tell(self, env) -> None:
@@ -990,10 +1048,10 @@ class TestContract:
             assert headers["authorization"] == "Bearer t0ken"
 
     def test_bounds_cover_the_longest_run(self) -> None:
-        assert (len(SSTI_CANARIES), len(OUTPUT_PAYLOADS), len(TIME_PAYLOADS)) == (5, 5, 3)
+        assert (len(SSTI_CANARIES), len(OUTPUT_PAYLOADS), len(TIME_PAYLOADS)) == (5, 5, 5)
         assert SSTI_MAX_REQUESTS == 2 + len(SSTI_CANARIES) + 1 == 8
         # An output control ends the run, so only the delay control adds to the payloads.
-        assert CMD_MAX_REQUESTS == 2 + len(OUTPUT_PAYLOADS) + len(TIME_PAYLOADS) + 1 == 11
+        assert CMD_MAX_REQUESTS == 2 + len(OUTPUT_PAYLOADS) + len(TIME_PAYLOADS) + 1 == 13
 
     def test_template_canaries_are_one_multiplication_each(self) -> None:
         assert [payload for _name, payload in SSTI_CANARIES] == [
@@ -1010,7 +1068,7 @@ class TestContract:
         for payload in payloads:
             # What is left once the separators and substitution marks are gone is
             # one command, and it is one of four harmless ones.
-            words = re.sub(r"[;|&`]|\$\(\(|\)\)|\$\(|\)", " ", payload).split()
+            words = re.sub(r"[;|&`']|\$\(\(|\)\)|\$\(|\)", " ", payload).split()
             assert words[0] in {"echo", "sleep", "set", "ping"}, payload
             assert not re.search(r"[<>]|/etc|/dev|\.\.", payload), payload  # no files, no redirects
             if words[0] == "echo":

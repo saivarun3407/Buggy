@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 
@@ -132,7 +132,7 @@ def check_evidence(env, result: dict) -> None:
     """Every request is evidence, each has a named role, and the bound holds."""
     ids = result["evidence_capture_ids"]
     details = result["details"]
-    assert len(ids) == len(env.site.seen) == details["requests_sent"] <= MAX_REQUESTS == 9
+    assert len(ids) == len(env.site.seen) == details["requests_sent"] <= MAX_REQUESTS == 15
     assert len(set(ids)) == len(ids)
     assert list(details["captures"].values()) == ids
     assert set(details["payloads"]) == set(details["captures"])
@@ -276,31 +276,37 @@ class TestBoolean:
         assert result["class"] == "injection" and result["cwe"] == "CWE-89"
         details = result["details"]
         assert details["technique"] == "boolean"
+        # The pair is a signal, so it is sent a second time before it counts.
         assert list(details["captures"]) == [
             "baseline",
             "baseline_repeat",
             "boolean_true_string",
             "boolean_false_string",
+            "boolean_true_string_repeat",
+            "boolean_false_string_repeat",
         ]
         assert details["payloads"]["boolean_true_string"] == "Gifts' AND '1'='1"
         assert details["payloads"]["boolean_false_string"] == "Gifts' AND '1'='2"
         (pair,) = details["boolean"]
         assert pair["positive"] and pair["true_similarity"] >= 0.95
         assert pair["false_similarity"] < 0.80
+        assert pair["repeat"]["positive"] and pair["repeat"]["false_similarity"] < 0.80
         assert "parameterised" in result["remediation"]
         check_evidence(env, result)
         # The payloads reached the origin in the named parameter, URL-encoded.
         sent = [parse_qs(urlsplit(url).query)["category"][0] for _m, url, _h, _b in env.site.seen]
-        assert sent == ["Gifts", "Gifts", "Gifts' AND '1'='1", "Gifts' AND '1'='2"]
+        assert sent == ["Gifts", "Gifts", *["Gifts' AND '1'='1", "Gifts' AND '1'='2"] * 2]
 
     def test_same_endpoint_with_bound_parameters_is_not_flagged(self, env) -> None:
         env.app.handlers["/products"] = by_category_safe(env.app)
         result = probe(env, {"url": f"{BASE}/products?category=Gifts", "parameter": "category"})
         assert result["status"] == "completed" and result["vulnerable"] is False, result
         assert result["details"]["technique"] is None
-        assert [p["positive"] for p in result["details"]["boolean"]] == [False]
-        # baseline x2, TRUE, FALSE, quote; no control (no signature), no timing (not asked).
-        assert result["details"]["requests_sent"] == 5
+        boolean = result["details"]["boolean"]
+        assert [p["variant"] for p in boolean] == ["string", "like", "identifier"]
+        assert [p["positive"] for p in boolean] == [False, False, False]
+        # baseline x2, three TRUE/FALSE pairs, quote; no control (no signature), no timing.
+        assert result["details"]["requests_sent"] == 9
         check_evidence(env, result)
 
     def test_numeric_context_uses_the_numeric_pair(self, env) -> None:
@@ -319,8 +325,9 @@ class TestBoolean:
         env.app.handlers["/item"] = by_id_safe(env.app)
         result = probe(env, {"url": f"{BASE}/item?id=2", "parameter": "id"})
         assert result["vulnerable"] is False, result
-        assert [p["variant"] for p in result["details"]["boolean"]] == ["numeric", "string"]
-        assert result["details"]["requests_sent"] == 7
+        variants = [p["variant"] for p in result["details"]["boolean"]]
+        assert variants == ["numeric", "string", "like"]
+        assert result["details"]["requests_sent"] == 9
         check_evidence(env, result)
 
     def _login(self, app: App, *, safe: bool, form: bool = False) -> Handler:
@@ -394,20 +401,41 @@ class TestBoolean:
 
 class TestError:
     def test_error_leak_is_found_and_confirmed_by_the_two_quote_control(self, env) -> None:
-        env.app.handlers["/search"] = search_error_leaking(env.app)
+        # The page never shows a row, so no TRUE/FALSE pair can differ: the message decides.
+        def handler(_method, query, _headers, _body):
+            try:
+                env.app.rows(f"SELECT ref FROM visits WHERE ref = '{query.get('q', '')}'")
+            except sqlite3.Error as exc:
+                return 500, f"<h1>Error: SQLITE_ERROR: {exc}</h1>".encode()
+            return 200, {"status": "success"}
+
+        env.app.handlers["/search"] = handler
         result = probe(env, {"url": f"{BASE}/search?q=ruler", "parameter": "q"})
         assert result["vulnerable"] is True, result
         details = result["details"]
         assert details["technique"] == "error" and details["dbms_guess"] == "sqlite"
-        # The LIKE context swallows the boolean pair, so the error signal decides.
-        assert [p["positive"] for p in details["boolean"]] == [False]
+        assert [p["positive"] for p in details["boolean"]] == [False, False, False]
         assert list(details["captures"])[-2:] == ["error_quote", "error_control"]
         assert details["payloads"]["error_quote"] == "ruler'"
         assert details["payloads"]["error_control"] == "ruler''"
         assert details["error"]["quote_status"] == 500
         assert details["error"]["control_status"] == 200
         assert details["error"]["signatures"] and details["error"]["control_signatures"] == []
-        assert details["requests_sent"] == 6
+        assert details["requests_sent"] == 10
+        check_evidence(env, result)
+
+    def test_like_context_is_found_by_its_own_pair_before_any_error_is_needed(self, env) -> None:
+        env.app.handlers["/search"] = search_error_leaking(env.app)
+        result = probe(env, {"url": f"{BASE}/search?q=ruler", "parameter": "q"})
+        assert result["vulnerable"] is True, result
+        details = result["details"]
+        assert details["technique"] == "boolean"
+        assert [(p["variant"], p["positive"]) for p in details["boolean"]] == [
+            ("string", False),  # LIKE '%ruler' AND '1'='1%' is false: the old probe stopped here
+            ("like", True),
+        ]
+        assert details["payloads"]["boolean_true_like"] == "ruler%' AND '1' LIKE '1"
+        assert details["payloads"]["boolean_false_like"] == "ruler%' AND '1' LIKE '2"
         check_evidence(env, result)
 
     def test_parameterised_search_is_not_flagged(self, env) -> None:
@@ -452,15 +480,58 @@ class TestError:
         assert "one quote AND for two quotes" in result["summary"]
         check_evidence(env, result)
 
-    def test_status_change_without_a_dbms_message_is_not_a_finding(self, env) -> None:
+    def test_server_that_breaks_on_any_quote_is_not_a_finding(self, env) -> None:
+        # A strict validator that raises on every unusual character: one quote and two
+        # quotes both end in the generic error page, so the quote count explains nothing.
         def handler(_method, query, _headers, _body):
             q = query.get("q", "")
-            return (500, b"Internal Server Error") if q.count("'") % 2 else (200, {"data": [q]})
+            return (500, b"Internal Server Error") if "'" in q else (200, {"data": [q]})
 
         env.app.handlers["/quiet"] = handler
         result = probe(env, {"url": f"{BASE}/quiet?q=ruler", "parameter": "q"})
         assert result["vulnerable"] is False, result
+        assert result["details"]["error"]["parity_statuses"] == [500, 500]
         assert "without a DBMS error message" in result["details"]["error"]["note"]
+        check_evidence(env, result)
+
+    def _subscribe(self, app: App, *, safe: bool) -> Handler:
+        """A write behind a production error page: no row is ever shown, no message leaks."""
+
+        def handler(_method, query, _headers, _body):
+            ref = query.get("ref", "")
+            try:
+                if safe:
+                    app.db.execute("INSERT INTO visits VALUES (?)", (ref,))
+                else:
+                    app.db.execute(f"INSERT INTO visits VALUES ('{ref}')")
+            except sqlite3.Error:
+                return 500, b"Internal Server Error"
+            return 200, b"<p>Thanks.</p>"
+
+        return handler
+
+    def test_insert_behind_a_generic_error_page_is_found_by_quote_parity(self, env) -> None:
+        env.app.handlers["/subscribe"] = self._subscribe(env.app, safe=False)
+        result = probe(env, {"url": f"{BASE}/subscribe?ref=mail", "parameter": "ref"})
+        assert result["vulnerable"] is True, result
+        details = result["details"]
+        assert details["technique"] == "error_parity" and details["dbms_guess"] is None
+        assert details["error"]["signatures"] == []
+        assert details["error"]["parity_statuses"] == [500, 200, 500, 200]
+        assert list(details["captures"])[-4:] == [
+            "error_quote",
+            "error_control",
+            "error_quote_3",
+            "error_control_4",
+        ]
+        assert details["payloads"]["error_control_4"] == "mail''''"
+        check_evidence(env, result)
+
+    def test_bound_insert_behind_a_generic_error_page_is_not_flagged(self, env) -> None:
+        env.app.handlers["/subscribe"] = self._subscribe(env.app, safe=True)
+        result = probe(env, {"url": f"{BASE}/subscribe?ref=mail", "parameter": "ref"})
+        assert result["vulnerable"] is False, result
+        assert "error_control" not in result["details"]["captures"]
         check_evidence(env, result)
 
     def test_signature_list_covers_five_dbms_families(self) -> None:
@@ -525,13 +596,18 @@ class TestTime:
         assert result["vulnerable"] is True, result
         details = result["details"]
         assert details["technique"] == "time" and details["dbms_guess"] == "mysql"
-        assert list(details["captures"])[-2:] == ["time_delay_mysql", "time_control_mysql"]
+        assert list(details["captures"])[-3:] == [
+            "time_delay_mysql",
+            "time_control_mysql",
+            "time_delay_mysql_repeat",  # one slow answer is not proof: the delay must repeat
+        ]
         assert "SLEEP(3)" in details["payloads"]["time_delay_mysql"]
         assert "SLEEP(0)" in details["payloads"]["time_control_mysql"]
         (tried,) = details["time"]["tried"]
         assert tried["delay_extra_ms"] >= 2500 and tried["control_extra_ms"] <= 1000
+        assert tried["repeat_extra_ms"] >= 2500
         # Boolean and error really were negative first.
-        assert [p["positive"] for p in details["boolean"]] == [False]
+        assert [p["positive"] for p in details["boolean"]] == [False, False, False]
         assert details["error"]["signatures"] == []
         check_evidence(env, result)
         # The recorded captures carry the injected clock's timings.
@@ -544,7 +620,7 @@ class TestTime:
         assert result["vulnerable"] is False, result
         assert "time" not in result["details"]
         assert not any("SLEEP" in url or "pg_sleep" in url for _m, url, _h, _b in env.site.seen)
-        assert result["details"]["requests_sent"] == 5
+        assert result["details"]["requests_sent"] == 9
         check_evidence(env, result)
 
     def test_parameterised_endpoint_never_delays(self, env) -> None:
@@ -554,7 +630,7 @@ class TestTime:
         timing = result["details"]["time"]
         assert [t["dbms"] for t in timing["tried"]] == ["mysql", "postgresql", "oracle"]
         assert all(t["delay_extra_ms"] < 2500 for t in timing["tried"])
-        assert result["details"]["requests_sent"] == 8  # no delay seen, so no control sent
+        assert result["details"]["requests_sent"] == 12  # no delay seen, so no control sent
         check_evidence(env, result)
 
     def test_last_dbms_family_fits_in_the_request_bound(self, env) -> None:
@@ -570,7 +646,7 @@ class TestTime:
         result = probe(env, self.PARAMS)
         assert result["vulnerable"] is True, result
         assert result["details"]["dbms_guess"] == "oracle"
-        assert result["details"]["requests_sent"] == 9
+        assert result["details"]["requests_sent"] == 14
         check_evidence(env, result)
 
     def test_slow_control_means_cannot_tell(self, env) -> None:
@@ -597,8 +673,42 @@ class TestTime:
         assert result["vulnerable"] is False, result
         check_evidence(env, result)
 
-    def test_numeric_value_keeps_one_request_for_the_control(self, env) -> None:
-        # 2 baselines + 2 boolean pairs + quote = 7, so one delay family and its control fit.
+    def test_numeric_value_still_reaches_every_dbms_family(self, env) -> None:
+        # A numeric value has one more boolean pair to send. The bound used to end the
+        # timing after MySQL, so a blind numeric id on PostgreSQL or Oracle came back
+        # "not vulnerable". This handler stands in for PostgreSQL: it looks at the payload.
+        def handler(_method, query, _headers, _body):
+            if query.get("id", "") == "4 AND 3=(SELECT 3 FROM pg_sleep(3))":
+                env.clock.advance(3.0)
+            env.clock.advance(0.02)
+            return 200, {"ok": True}
+
+        env.app.handlers["/seen"] = handler
+        result = probe(env, {"url": f"{BASE}/seen?id=4", "parameter": "id", "allow_time": True})
+        assert result["vulnerable"] is True, result
+        details = result["details"]
+        assert details["technique"] == "time" and details["dbms_guess"] == "postgresql"
+        assert details["time"]["skipped_for_request_bound"] == []
+        check_evidence(env, result)
+
+    def test_a_delay_that_does_not_repeat_is_not_a_finding(self, env) -> None:
+        # The server stalls once, on the request that happens to carry the delay payload.
+        stalled: list[str] = []
+
+        def handler(_method, query, _headers, _body):
+            if "SLEEP(3)" in query.get("ref", "") and not stalled:
+                stalled.append("once")
+                env.clock.advance(3.5)
+            env.clock.advance(0.02)
+            return 200, {"ok": True}
+
+        env.app.handlers["/track"] = handler
+        result = probe(env, self.PARAMS)
+        assert result["status"] == "completed" and result["vulnerable"] is None, result
+        assert "not when sent again" in result["summary"]
+        check_evidence(env, result)
+
+    def test_numeric_value_keeps_requests_for_the_control_and_the_repeat(self, env) -> None:
         def handler(_method, query, _headers, _body):
             try:
                 env.app.rows(f"SELECT name FROM products WHERE id = {query.get('id', '0')}")
@@ -613,9 +723,206 @@ class TestTime:
         details = result["details"]
         assert details["technique"] == "time"
         assert details["payloads"]["time_delay_mysql"].startswith("4 AND 3=(SELECT")
-        assert details["time"]["skipped_for_request_bound"] == ["postgresql", "oracle"]
-        assert details["requests_sent"] == 9
+        assert details["time"]["skipped_for_request_bound"] == []
+        assert details["requests_sent"] == 12  # 2 + 3 pairs + quote + delay, control, delay
         check_evidence(env, result)
+
+
+# ── contexts and pages a production target has ──────────────────────
+
+
+class TestSortColumn:
+    """``ORDER BY <column>``: an identifier cannot be bound, so it is concatenated."""
+
+    def _listing(self, app: App, *, safe: bool) -> Handler:
+        def handler(_method, query, _headers, _body):
+            column = query.get("sort", "id")
+            if safe and column not in ("id", "name", "category"):
+                column = "id"
+            try:
+                rows = app.rows(f"SELECT name FROM products ORDER BY {column}")
+            except sqlite3.Error:
+                return 500, b"Internal Server Error"
+            return 200, {"products": names(rows)}
+
+        return handler
+
+    def test_sort_column_is_found_by_the_identifier_pair(self, env) -> None:
+        env.app.handlers["/products"] = self._listing(env.app, safe=False)
+        result = probe(env, {"url": f"{BASE}/products?sort=name", "parameter": "sort"})
+        assert result["vulnerable"] is True, result
+        details = result["details"]
+        assert details["technique"] == "boolean"
+        assert [p["variant"] for p in details["boolean"]][-1] == "identifier"
+        assert details["payloads"]["boolean_true_identifier"] == (
+            "(CASE WHEN 1=1 THEN name ELSE NULL END)"
+        )
+        assert details["payloads"]["boolean_false_identifier"] == (
+            "(CASE WHEN 1=2 THEN name ELSE NULL END)"
+        )
+        check_evidence(env, result)
+
+    def test_allow_listed_sort_column_is_not_flagged(self, env) -> None:
+        env.app.handlers["/products"] = self._listing(env.app, safe=True)
+        result = probe(env, {"url": f"{BASE}/products?sort=name", "parameter": "sort"})
+        assert result["vulnerable"] is False, result
+        check_evidence(env, result)
+
+
+class TestNoisyPage:
+    """Pages that differ between two identical requests: request ids, clocks, fresh tokens."""
+
+    def _api(self, app: App, *, safe: bool) -> Handler:
+        def handler(_method, query, _headers, _body):
+            try:
+                if safe:
+                    rows = app.rows("SELECT name FROM products WHERE id = ?", (query.get("id"),))
+                else:
+                    rows = app.rows(f"SELECT name FROM products WHERE id = {query.get('id', '0')}")
+            except sqlite3.Error:
+                rows = []
+            meta = {"request_id": f"req-{app.requests:08d}", "ts": 1700000000 + app.requests}
+            return 200, {"data": {"name": rows[0][0]} if rows else None, "meta": meta}
+
+        return handler
+
+    def _html(self, app: App, *, safe: bool) -> Handler:
+        def handler(_method, query, _headers, _body):
+            term = query.get("q", "")
+            try:
+                if safe:
+                    rows = app.rows("SELECT name FROM products WHERE name LIKE ?", (f"%{term}%",))
+                else:
+                    rows = app.rows(f"SELECT name FROM products WHERE name LIKE '%{term}%'")
+            except sqlite3.Error:
+                return 500, b"Internal Server Error"
+            token = f"{app.requests * 7919:040x}"
+            items = "\n".join(f"<li>{name}</li>" for name in names(rows))
+            page = (
+                f'<html><head><meta name="csrf-token" content="{token}">\n'
+                f'<script nonce="n{token[-12:]}">boot({app.requests});</script></head>\n'
+                f'<body><form><input type="hidden" name="_csrf" value="{token}"></form>\n'
+                f"<ul>\n{items}\n</ul><footer>request {app.requests}</footer></body></html>"
+            )
+            return 200, page.encode()
+
+        return handler
+
+    def test_json_api_with_a_request_id_is_compared_on_what_stays_the_same(self, env) -> None:
+        env.app.handlers["/api/item"] = self._api(env.app, safe=False)
+        result = probe(env, {"url": f"{BASE}/api/item?id=2", "parameter": "id"})
+        assert result["vulnerable"] is True, result
+        details = result["details"]
+        assert details["baseline"]["similarity"] < 0.98  # the old probe stopped here: "unstable"
+        assert details["baseline"]["compared"] == "what two identical requests share"
+        (pair,) = details["boolean"]
+        assert pair["variant"] == "numeric" and pair["true_similarity"] == 1.0
+        assert pair["false_similarity"] == 0.0 and pair["repeat"]["positive"]
+        check_evidence(env, result)
+
+    def test_json_api_with_a_request_id_and_bound_parameters_is_not_flagged(self, env) -> None:
+        env.app.handlers["/api/item"] = self._api(env.app, safe=True)
+        result = probe(env, {"url": f"{BASE}/api/item?id=2", "parameter": "id"})
+        assert result["vulnerable"] is False, result
+        assert result["details"]["baseline"]["compared"] == "what two identical requests share"
+        check_evidence(env, result)
+
+    def test_html_page_with_a_fresh_token_is_compared_on_what_stays_the_same(self, env) -> None:
+        env.app.handlers["/search"] = self._html(env.app, safe=False)
+        result = probe(env, {"url": f"{BASE}/search?q=ruler", "parameter": "q"})
+        assert result["vulnerable"] is True, result
+        details = result["details"]
+        assert details["baseline"]["similarity"] < 0.98
+        assert details["boolean"][-1]["variant"] == "like" and details["boolean"][-1]["positive"]
+        check_evidence(env, result)
+
+    def test_html_page_with_a_fresh_token_and_bound_parameters_is_not_flagged(self, env) -> None:
+        env.app.handlers["/search"] = self._html(env.app, safe=True)
+        result = probe(env, {"url": f"{BASE}/search?q=ruler", "parameter": "q"})
+        assert result["vulnerable"] is False, result
+        check_evidence(env, result)
+
+
+class TestRateLimiter:
+    """A clean page whose parameter changes nothing, behind a limiter that answers 429."""
+
+    PARAMS = {"url": f"{BASE}/news?ref=mail", "parameter": "ref"}
+
+    def test_limiter_that_runs_out_on_the_false_request_is_not_a_finding(self, env) -> None:
+        # A burst of three, then 429: baseline, baseline, TRUE are answered, FALSE is not.
+        # The old probe called this SQL injection (TRUE unchanged, FALSE "changed").
+        def handler(_method, _query, _headers, _body):
+            if env.app.requests > 3:
+                return 429, b"Too Many Requests"
+            return 200, {"news": ["Launch day", "Office move"]}
+
+        env.app.handlers["/news"] = handler
+        result = probe(env, self.PARAMS)
+        assert result["status"] == "completed" and result["vulnerable"] is None, result
+        assert "rate limited (HTTP 429)" in result["summary"]
+        check_evidence(env, result)
+
+    def test_limiter_that_answers_every_false_request_is_not_a_finding(self, env) -> None:
+        # Every fourth request is refused, which is each FALSE request of the first pair.
+        def handler(_method, _query, _headers, _body):
+            if env.app.requests % 2 == 0 and env.app.requests >= 4:
+                return 429, b"Too Many Requests"
+            return 200, {"news": ["Launch day", "Office move"]}
+
+        env.app.handlers["/news"] = handler
+        result = probe(env, self.PARAMS)
+        assert result["vulnerable"] is None, result
+        assert not any(p["positive"] for p in result["details"]["boolean"])
+        check_evidence(env, result)
+
+
+class TestPathSegment:
+    """``/authors/<name>/books``: the value is a path segment, not a query parameter."""
+
+    def _by_segment(self, app: App, *, safe: bool) -> Handler:
+        def handler(_method, _query, _headers, _body):
+            return 404, b"not found"
+
+        def route(method: str, url: str, headers: dict[str, str], body: bytes):
+            category = unquote(urlsplit(url).path.split("/")[2])
+            try:
+                if safe:
+                    rows = app.rows("SELECT name FROM products WHERE category = ?", (category,))
+                else:
+                    rows = app.rows(f"SELECT name FROM products WHERE category = '{category}'")
+            except sqlite3.Error:
+                rows = []
+            return 200, {"products": names(rows)}
+
+        app.handle = route  # this app routes by path prefix, not by exact path
+        return handler
+
+    PARAMS = {
+        "url": f"{BASE}/categories/{{category}}/products",
+        "parameter": "category",
+        "location": "path",
+        "value": "Gifts",
+    }
+
+    def test_path_segment_is_injected_and_found(self, env) -> None:
+        self._by_segment(env.app, safe=False)
+        result = probe(env, self.PARAMS)
+        assert result["status"] == "completed" and result["vulnerable"] is True, result
+        assert result["details"]["location"] == "path"
+        # The payload went into the segment, percent-encoded once.
+        assert env.site.seen[2][1] == f"{BASE}/categories/Gifts%27%20AND%20%271%27%3D%271/products"
+
+    def test_path_segment_with_bound_parameters_is_not_flagged(self, env) -> None:
+        self._by_segment(env.app, safe=True)
+        result = probe(env, self.PARAMS)
+        assert result["vulnerable"] is False, result
+
+    def test_path_location_needs_the_placeholder_and_a_value(self, env) -> None:
+        missing = probe(env, {**self.PARAMS, "url": f"{BASE}/categories/Gifts/products"})
+        assert missing["status"] == "error" and "placeholder" in missing["detail"]
+        no_value = probe(env, {k: v for k, v in self.PARAMS.items() if k != "value"})
+        assert no_value["status"] == "error" and "value is required" in no_value["detail"]
+        assert env.site.seen == []
 
 
 # ── (f) cannot tell ──────────────────────────────────────────────────
@@ -629,8 +936,11 @@ class TestCannotTell:
         env.app.handlers["/feed"] = handler
         result = probe(env, {"url": f"{BASE}/feed?tag=news", "parameter": "tag"})
         assert result["status"] == "completed" and result["vulnerable"] is None, result
-        assert "unstable" in result["summary"]
-        assert list(result["details"]["captures"]) == ["baseline", "baseline_repeat"]
+        # Nothing is the same between two requests, so no page comparison is made; the
+        # quote check does not compare pages and still runs.
+        assert "share nothing" in result["summary"]
+        assert result["details"]["boolean"] == []
+        assert list(result["details"]["captures"]) == ["baseline", "baseline_repeat", "error_quote"]
         check_evidence(env, result)
 
     def test_unstable_status(self, env) -> None:
@@ -766,7 +1076,7 @@ class TestContract:
                 "headers": {"Authorization": "Bearer t0ken"},
             },
         )
-        assert len(env.site.seen) == 5
+        assert len(env.site.seen) == 9
         for _method, url, headers, _body in env.site.seen:
             query = parse_qs(urlsplit(url).query)
             assert query["page"] == ["2"] and query["sort"] == ["name"]

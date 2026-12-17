@@ -12,6 +12,7 @@ from buggy.capture.probes.dom import xss_dom
 from buggy.capture.probes.execution import command_injection, ssti
 from buggy.capture.probes.injection import sqli
 from buggy.capture.probes.misc import cors, open_redirect, path_traversal
+from buggy.capture.probes.ssrf import ssrf
 from buggy.capture.probes.stored import xss_blind, xss_stored
 from buggy.capture.probes.web import clickjacking, csrf, rfi
 from buggy.capture.probes.xss import xss_reflected
@@ -95,14 +96,17 @@ REGISTRY: dict[str, ProbeSpec] = {
         ProbeSpec(
             "sqli", "injection", "CWE-89",
             "Is one named parameter injectable into SQL? Boolean, error and (opt-in) time "
-            "signals, each confirmed by a control. At most 9 requests, no data extraction.",
+            "signals, each confirmed by a control. At most 15 requests, no data extraction.",
             {
-                "url": "endpoint (the query string may already carry the parameter)",
+                "url": "endpoint (the query string may already carry the parameter; for "
+                "location path it carries a {parameter} placeholder)",
                 "parameter": "name of the parameter to test (dotted path for json)",
                 "method": "HTTP method (default GET); any other method counts as "
                 "state-changing and goes through the approval gate",
-                "location": "where the parameter lives: query | json | form (default query)",
-                "value": "a valid baseline value (default: the value already in the request)",
+                "location": "where the parameter lives: query | json | form | path | header "
+                "| cookie (default query)",
+                "value": "a valid baseline value (default: the value already in the request; "
+                "required for path, header and cookie)",
                 "body": "request body for json/form (object or string)",
                 "headers": "optional headers, e.g. auth",
                 "allow_time": "also try 3-second delay payloads (default false)",
@@ -149,7 +153,7 @@ REGISTRY: dict[str, ProbeSpec] = {
         ProbeSpec(
             "command_injection", "injection", "CWE-78",
             "Does one named parameter reach an OS shell? An arithmetic echo and a 3-second "
-            "wait behind each separator, each confirmed by a control. At most 11 requests; "
+            "wait behind each separator, each confirmed by a control. At most 13 requests; "
             "only echo, sleep and ping of localhost, nothing is read or written.",
             {
                 "url": "endpoint (the query string may already carry the parameter)",
@@ -215,6 +219,28 @@ REGISTRY: dict[str, ProbeSpec] = {
                 "headers": "optional headers, e.g. auth (any Origin given here is replaced)",
             },
             False, cors,
+        ),
+        ProbeSpec(
+            "ssrf", "ssrf", "CWE-918",
+            "Does one named parameter make the server fetch the URL it is given? Needs no "
+            "callback host: the target's own front page, a missing page of it and an "
+            "unresolvable .example host go into the parameter; proof is the front page's text "
+            "in the response, or the HTTP client's resolver error (or a callback when a "
+            "listener is configured). At most 9 requests; no internal address is sent.",
+            {
+                "url": "endpoint (the query string may already carry the parameter; for "
+                "location path it carries a {parameter} placeholder)",
+                "parameter": "name of the URL-like parameter (dotted path for json)",
+                "method": "HTTP method (default GET); any other method counts as "
+                "state-changing and goes through the approval gate",
+                "location": "where the parameter lives: query | json | form | path | header "
+                "(default query)",
+                "value": "a valid baseline value (default: the value already in the request)",
+                "body": "request body for json/form (object or string)",
+                "headers": "optional headers, e.g. auth",
+                "wait_seconds": "how long to wait for a callback (default 3, at most 10)",
+            },
+            False, ssrf,
         ),
         ProbeSpec(
             "xss_dom", "xss", "CWE-79",

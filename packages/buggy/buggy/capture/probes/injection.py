@@ -8,13 +8,19 @@ and none of them writes, deletes, reads a file or sleeps longer than
 
 Request sequence (never more than ``MAX_REQUESTS``):
 
-1. the valid value twice (baseline, and proof that the page is stable);
-2. a TRUE / FALSE condition pair, in a string context and, for a numeric
-   value, in a numeric context too;
-3. a single quote, and when that produces a DBMS error message, two quotes
-   (the control: a balanced literal must not produce the message);
+1. the valid value twice (baseline). A page that differs between the two (a
+   request id, a clock, a fresh token) is compared on the part they share;
+2. a TRUE / FALSE condition pair for each SQL context the value could sit in:
+   a quoted string, a ``LIKE '%value%'`` pattern, a number (numeric value) and
+   a column name (``ORDER BY value``). A pair that is a signal is sent a second
+   time: a rate limiter or a page that changes now and then does not repeat;
+3. a single quote. When that produces a DBMS error message, two quotes (the
+   control: a balanced literal must not produce the message). When it breaks
+   the server (5xx) without a message, two, three and four quotes: the server
+   must break for the odd counts only;
 4. only when asked (``allow_time``): one bounded delay payload per DBMS
-   family, and for a slow answer the same payload with a zero delay.
+   family, and for a slow answer the same payload with a zero delay and then
+   the delay once more.
 
 A positive verdict always rests on a control request that rules out
 coincidence; anything the probe could not attribute is reported as
@@ -23,18 +29,20 @@ coincidence; anything the probe could not attribute is reported as
 
 from __future__ import annotations
 
+import difflib
 import html
 import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from buggy.capture.gateway import GatewayRefusal
 from buggy.capture.probes.base import (
     Context,
     ProbeInputError,
     ProbeResult,
+    _leaves,
     headers_of,
     require,
     set_path,
@@ -54,8 +62,8 @@ REMEDIATION = (
     "generic error page instead of the database's message."
 )
 
-MAX_REQUESTS = 9
-LOCATIONS = ("query", "json", "form", "header", "cookie")
+MAX_REQUESTS = 15
+LOCATIONS = ("query", "json", "form", "path", "header", "cookie")
 
 # Two baselines less alike than this: the page changes by itself, nothing can be compared.
 STABLE_SIMILARITY = 0.98
@@ -63,9 +71,22 @@ STABLE_SIMILARITY = 0.98
 TRUE_SIMILARITY = 0.95
 # ... and the FALSE condition must change it clearly (or change the status).
 FALSE_SIMILARITY = 0.80
+# A page that differs between two identical requests is compared on this many units at most.
+COMPARED_UNITS = 4000
 
 BOOLEAN_STRING = ("' AND '1'='1", "' AND '1'='2")
 BOOLEAN_NUMERIC = (" AND 1=1", " AND 1=2")
+# Inside ``LIKE '%value%'`` (a search). The wildcard is put back first; the
+# statement's own ``%'`` then ends the second pattern: '1' LIKE '1%' holds,
+# '1' LIKE '2%' does not.
+BOOLEAN_LIKE = ("%' AND '1' LIKE '1", "%' AND '1' LIKE '2")
+# A column name (``ORDER BY value``: an identifier cannot be a bound parameter,
+# so it is the place concatenation survives). The value is wrapped, not
+# extended: TRUE sorts by the column as before, FALSE by nothing.
+BOOLEAN_IDENTIFIER = (
+    "(CASE WHEN 1=1 THEN {value} ELSE NULL END)",
+    "(CASE WHEN 1=2 THEN {value} ELSE NULL END)",
+)
 QUOTE = "'"
 QUOTE_PAIR = "''"
 
@@ -134,6 +155,8 @@ _COMPILED: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
     for pattern in patterns
 )
 _NUMERIC = re.compile(r"-?\d+(?:\.\d+)?")
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+_WORD = re.compile(r"[^\s<>]+")
 _MISSING = object()
 
 
@@ -208,10 +231,15 @@ class _Target:
         raw_body: str | None = None
         found: Any = _MISSING
 
-        if location in ("header", "cookie"):
-            # Nothing in the request reveals a baseline for a header or cookie,
-            # so the caller must give ``value``; url and body stay untouched.
+        if location in ("header", "cookie", "path"):
+            # Nothing in the request reveals a baseline for a header, a cookie or
+            # a path segment, so the caller must give ``value``; the body stays
+            # untouched.
             raw_body = None if body in (None, "") else _as_text(body)
+            if location == "path" and "{" + parameter + "}" not in url.partition("?")[0]:
+                raise ProbeInputError(
+                    f"location is path: the url path must contain the placeholder {{{parameter}}}"
+                )
         elif location == "query":
             raw_body = None if body in (None, "") else _as_text(body)
             for key, old in parse_qsl(urlsplit(url).query, keep_blank_values=True):
@@ -268,6 +296,9 @@ class _Target:
         """``(url, body)`` of the request that carries ``value`` in the parameter."""
         if self.location in ("header", "cookie"):
             return self.url, self.raw_body  # the value rides in the headers, not here
+        if self.location == "path":
+            segment = quote(str(value), safe="")
+            return self.url.replace("{" + self.parameter + "}", segment), self.raw_body
         if self.location == "query":
             parts = urlsplit(self.url)
             pairs = parse_qsl(parts.query, keep_blank_values=True)
@@ -340,6 +371,71 @@ class _Run:
         )
 
 
+def _units(capture: Capture) -> list[str]:
+    """A response as comparable units: the leaves of a JSON document, else its words."""
+    body = text(capture)
+    try:
+        document = json.loads(body)
+    except ValueError:
+        document = None
+    if isinstance(document, (dict, list)):
+        return [f"{path}={value}" for path, value in _leaves(document)][:COMPARED_UNITS]
+    return _WORD.findall(body)[:COMPARED_UNITS]
+
+
+def _shared(left: list[str], right: list[str]) -> list[str]:
+    """The units of ``left`` that ``right`` has too, in the same order."""
+    # autojunk stays on: without it a long page of repeated tags takes seconds to align.
+    blocks = difflib.SequenceMatcher(None, left, right).get_matching_blocks()
+    return [unit for block in blocks for unit in left[block.a : block.a + block.size]]
+
+
+@dataclass(frozen=True)
+class _Reference:
+    """The baseline that the answer to a payload is compared with.
+
+    Two identical requests rarely get identical pages: a request id, a clock
+    or a fresh CSRF token differs every time. When the two baselines differ,
+    only what they share (``stable``) is compared, and the rest counts as the
+    page's own noise.
+    """
+
+    baseline: Capture
+    stable: list[str] | None = None  # None: the baselines were alike, whole bodies are compared
+    noise: int = 0
+
+    @classmethod
+    def of(cls, first: Capture, second: Capture, stability: float) -> _Reference:
+        if stability >= STABLE_SIMILARITY:
+            return cls(first)
+        units = _units(first)
+        stable = _shared(units, _units(second))
+        return cls(first, stable, len(units) - len(stable))
+
+    @property
+    def comparable(self) -> bool:
+        return self.stable is None or bool(self.stable)
+
+    def similarity(self, other: Capture) -> float:
+        if self.stable is None:
+            return similarity(self.baseline, other)
+        units = _units(other)
+        kept = len(_shared(self.stable, units))
+        return round(kept / max(len(self.stable), len(units) - self.noise), 3)
+
+
+def _boolean_pairs(target: _Target) -> list[tuple[str, str, str]]:
+    """``(context, TRUE value, FALSE value)`` for each SQL context the value could sit in."""
+    pairs = [("string", BOOLEAN_STRING), ("like", BOOLEAN_LIKE)]
+    if target.numeric:
+        pairs.insert(0, ("numeric", BOOLEAN_NUMERIC))
+    out = [(name, target.inject(true), target.inject(false)) for name, (true, false) in pairs]
+    if _IDENTIFIER.fullmatch(str(target.value)):
+        true, false = (wrapped.format(value=target.value) for wrapped in BOOLEAN_IDENTIFIER)
+        out.append(("identifier", true, false))
+    return out
+
+
 def _failed(capture: Capture) -> bool:
     """No usable answer: a transport error, or the server itself broke."""
     return bool(capture.error) or capture.status is None or capture.status >= 500
@@ -388,51 +484,56 @@ def _examine(run: _Run, allow_time: bool) -> ProbeResult:
         "similarity": stability,
         "elapsed_ms": round(baseline_ms, 1),
     }
-    if _failed(second) or second.status != first.status or stability < STABLE_SIMILARITY:
+    if _failed(second) or second.status != first.status:
         return run.result(
             None,
             "the page is unstable: two identical requests answered differently "
             f"({_outcome(first)} / {_outcome(second)}, similarity {stability}); cannot compare",
         )
+    reference = _Reference.of(first, second, stability)
+    run.info["baseline"]["compared"] = (
+        "the whole response" if reference.stable is None else "what two identical requests share"
+    )
 
-    # 2. Boolean pair(s).
-    variants = [("string", BOOLEAN_STRING)]
-    if target.numeric:
-        variants.insert(0, ("numeric", BOOLEAN_NUMERIC))
+    # 2. Boolean pair(s). The error and time checks below do not compare pages,
+    # so they run whatever the page does between two identical requests.
     run.info["boolean"] = []
-    for name, (true_suffix, false_suffix) in variants:
-        true = run.send(
-            f"boolean_true_{name}", target.inject(true_suffix), f"TRUE condition ({name} context)"
+    pairs = _boolean_pairs(target)
+    if not reference.comparable:
+        pairs = []
+        run.unresolved.append(
+            "two identical requests share nothing, so the boolean checks have nothing to compare"
         )
-        false = run.send(
-            f"boolean_false_{name}",
-            target.inject(false_suffix),
-            f"FALSE condition ({name} context)",
-        )
-        entry: dict[str, Any] = {
-            "variant": name,
-            "true_status": true.status,
-            "false_status": false.status,
-            "true_similarity": similarity(first, true),
-            "false_similarity": similarity(first, false),
-            "positive": False,
-        }
+    for name, true_value, false_value in pairs:
+        entry = _pair(run, reference, name, true_value, false_value)
         run.info["boolean"].append(entry)
-        if true.error or false.error:
+        if not entry.pop("answered"):
             run.unresolved.append(f"a boolean ({name}) request got no answer")
             continue
-        true_holds = true.status == first.status and entry["true_similarity"] >= TRUE_SIMILARITY
-        false_differs = false.status != first.status or entry["false_similarity"] < FALSE_SIMILARITY
-        if true_holds and false_differs:
-            entry["positive"] = True
-            run.technique = "boolean"
-            return run.result(
-                True,
-                f"{target.parameter!r} is evaluated as SQL: a TRUE condition leaves the response "
-                f"unchanged (similarity {entry['true_similarity']}) and the matching FALSE "
-                f"condition changes it (HTTP {false.status}, similarity "
-                f"{entry['false_similarity']})",
+        if not entry["positive"]:
+            if 429 in (entry["true_status"], entry["false_status"]) and first.status != 429:
+                run.unresolved.append(f"a boolean ({name}) request was rate limited (HTTP 429)")
+            continue
+        # One different answer to FALSE is not proof: a rate limiter that runs out
+        # there, or a page that changes now and then, gives the same picture once.
+        repeat = _pair(run, reference, name, true_value, false_value, repeat=True)
+        entry["repeat"] = repeat
+        if not (repeat.pop("answered") and repeat["positive"]):
+            entry["positive"] = False
+            run.unresolved.append(
+                f"the boolean ({name}) difference did not repeat: sent again, TRUE answered HTTP "
+                f"{repeat['true_status']} (similarity {repeat['true_similarity']}) and FALSE HTTP "
+                f"{repeat['false_status']} (similarity {repeat['false_similarity']})"
             )
+            continue
+        run.technique = "boolean"
+        return run.result(
+            True,
+            f"{target.parameter!r} is evaluated as SQL ({name} context): twice, a TRUE "
+            f"condition leaves the response unchanged (similarity {entry['true_similarity']}) "
+            f"and the matching FALSE condition changes it (HTTP {entry['false_status']}, "
+            f"similarity {entry['false_similarity']})",
+        )
 
     # 3. Error signature, with the balanced-quote control.
     quote = run.send("error_quote", target.inject(QUOTE), "single quote (unbalanced)")
@@ -469,6 +570,34 @@ def _examine(run: _Run, allow_time: bool) -> ProbeResult:
                 "a DBMS error message appears for one quote AND for two quotes, so it cannot "
                 "be attributed to an unbalanced SQL literal"
             )
+    elif quote.status is not None and quote.status >= 500:
+        # A production error page: no message, but the server broke. An unbalanced
+        # literal breaks it for every odd number of quotes and for no even number.
+        statuses = [quote.status]
+        for count, role in ((2, "error_control"), (3, "error_quote_3"), (4, "error_control_4")):
+            capture = run.send(role, target.inject(QUOTE * count), f"{count} quotes")
+            statuses.append(capture.status)
+            broke = capture.status is None or capture.status >= 500
+            if capture.error or broke != bool(count % 2):
+                break
+        error["parity_statuses"] = statuses
+        if capture.error:
+            run.unresolved.append("a quote-parity request got no answer")
+        elif len(statuses) == 4 and not broke:
+            error["confirmed"] = True
+            run.technique = "error_parity"
+            return run.result(
+                True,
+                f"{target.parameter!r} reaches a quoted literal unescaped: the server breaks for "
+                f"one and for three quotes (HTTP {statuses[0]}, {statuses[2]}) and answers two "
+                f"and four quotes, which are balanced (HTTP {statuses[1]}, {statuses[3]}). The "
+                "error page names no DBMS",
+            )
+        else:
+            error["note"] = (
+                f"the single quote broke the server (HTTP {quote.status}) without a DBMS error "
+                "message, and not by its being unbalanced; not counted as a signal"
+            )
     elif quote.status != first.status:
         error["note"] = (
             f"the single quote changed the status ({first.status} -> {quote.status}) without a "
@@ -490,12 +619,42 @@ def _examine(run: _Run, allow_time: bool) -> ProbeResult:
     )
 
 
+def _pair(
+    run: _Run,
+    reference: _Reference,
+    name: str,
+    true_value: str,
+    false_value: str,
+    *,
+    repeat: bool = False,
+) -> dict[str, Any]:
+    """Send one TRUE / FALSE pair. ``positive``: TRUE kept the page and FALSE changed it."""
+    # The repeat's notes are worded apart: a capture is looked up by "TRUE condition".
+    role, what = ("_repeat", "again ") if repeat else ("", "condition ")
+    true = run.send(f"boolean_true_{name}{role}", true_value, f"TRUE {what}({name} context)")
+    false = run.send(f"boolean_false_{name}{role}", false_value, f"FALSE {what}({name} context)")
+    status = reference.baseline.status
+    seen: dict[str, Any] = {
+        "variant": name,
+        "true_status": true.status,
+        "false_status": false.status,
+        "true_similarity": reference.similarity(true),
+        "false_similarity": reference.similarity(false),
+        "answered": not (true.error or false.error),
+    }
+    true_holds = true.status == status and seen["true_similarity"] >= TRUE_SIMILARITY
+    false_differs = false.status != status or seen["false_similarity"] < FALSE_SIMILARITY
+    # 429 is a rate limiter's answer, whatever the request carried.
+    seen["positive"] = seen["answered"] and true_holds and false_differs and false.status != 429
+    return seen
+
+
 def _time_signal(run: _Run, baseline_ms: float, preferred: str | None) -> ProbeResult | None:
     """Try the bounded delay payloads; a result ends the probe, ``None`` means negative."""
     target = run.target
     conditions = sorted(TIME_CONDITIONS, key=lambda item: item[0] != preferred)
-    # Each family needs its own control, so one request is kept back for it.
-    affordable = max(0, min(len(conditions), run.left - 1))
+    # A slow answer needs its control and its repeat, so two requests are kept back.
+    affordable = max(0, min(len(conditions), run.left - 2))
     timing: dict[str, Any] = {
         "baseline_ms": round(baseline_ms, 1),
         "delay_seconds": DELAY_SECONDS,
@@ -528,12 +687,25 @@ def _time_signal(run: _Run, baseline_ms: float, preferred: str | None) -> ProbeR
         control_extra = control.elapsed_ms - baseline_ms
         entry["control_extra_ms"] = round(control_extra, 1)
         if not control.error and control_extra <= CONTROL_MAX_EXTRA_MS:
+            # One slow answer can be a stall of the server's own: the delay must repeat.
+            again = run.send(
+                f"time_delay_{family}_repeat",
+                payload(condition, DELAY_SECONDS),
+                f"{family} 3 s delay again",
+            )
+            entry["repeat_extra_ms"] = round(again.elapsed_ms - baseline_ms, 1)
+            if again.error or entry["repeat_extra_ms"] < DELAY_MIN_EXTRA_MS:
+                return run.result(
+                    None,
+                    f"the {family} delay payload was slow once (+{round(extra / 1000, 1)} s) and "
+                    "not when sent again: timing is unreliable; cannot tell",
+                )
             run.technique, run.dbms_guess = "time", family
             return run.result(
                 True,
                 f"a {DELAY_SECONDS} s {family} delay in {target.parameter!r} slows the response "
-                f"by {round(extra / 1000, 1)} s while the same payload with a zero delay does "
-                f"not ({round(control_extra / 1000, 1)} s)",
+                f"by {round(extra / 1000, 1)} s, twice, while the same payload with a zero delay "
+                f"does not ({round(control_extra / 1000, 1)} s)",
             )
         return run.result(
             None,
@@ -545,6 +717,8 @@ def _time_signal(run: _Run, baseline_ms: float, preferred: str | None) -> ProbeR
 
 
 __all__ = [
+    "BOOLEAN_IDENTIFIER",
+    "BOOLEAN_LIKE",
     "BOOLEAN_NUMERIC",
     "BOOLEAN_STRING",
     "DELAY_SECONDS",

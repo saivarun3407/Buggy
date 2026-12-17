@@ -93,6 +93,97 @@ def paths(env) -> list[tuple[str, str]]:
     return [(method, urlsplit(url).path) for method, url, _h, _b in env.web.seen]
 
 
+class Tickets:
+    """``POST /tickets/new`` stores a ticket and redirects to the page that shows it."""
+
+    def __init__(self, env, show, location: str = "/tickets/77") -> None:
+        self.show, self.location, self.subjects = show, location, []
+        env.web.route("POST", "/tickets/new", self.post)
+        env.web.route("GET", "/tickets/new", lambda *_: (200, [], "<form method=post></form>"))
+        env.web.route("GET", "/tickets/77", self.page)
+
+    def post(self, _method, _url, _headers, body):
+        self.subjects.append(dict(parse_qsl(body.decode())).get("subject", ""))
+        return 303, [("Location", self.location)], ""
+
+    def page(self, *_args):
+        return 200, [], f"<html>{''.join(self.show(s) for s in self.subjects)}</html>"
+
+
+def ticket(env) -> dict:
+    params = {"url": f"{BASE}/tickets/new", "parameter": "subject", "body": {"subject": "hi"}}
+    return run_probe(env.gateway, "acme", "xss_stored", params)
+
+
+def kept_formatting(value: str) -> str:
+    """An allow-list sanitizer: keeps <b> and its data-* attributes, drops every other attribute."""
+    return re.sub(r"<b\b[^>]*?( data-[\w-]+=\"[^\"<>]*\")?[^>]*>", r"<b\1>", value)
+
+
+class TestWhereAStoredValueIsShown:
+    def test_the_page_the_write_redirects_to_is_read(self, env) -> None:
+        Tickets(env, lambda s: f"<h2>{s}</h2>")
+        result = ticket(env)
+        assert result["vulnerable"] is True, result
+        assert paths(env)[-2:] == [("GET", "/tickets/new"), ("GET", "/tickets/77")]
+        form, shown = result["details"]["pages"]
+        assert form["outcome"] == "not_shown"
+        assert shown["outcome"] == "rendered" and "redirect" in shown["found_from"]
+        assert result["details"]["readback_urls"] == [f"{BASE}/tickets/new", f"{BASE}/tickets/77"]
+        assert len(result["evidence_capture_ids"]) == 4 <= STORED_MAX_REQUESTS
+
+    def test_an_escaped_value_on_the_redirect_page_is_not_flagged(self, env) -> None:
+        Tickets(env, lambda s: f"<h2>{html.escape(s)}</h2>")
+        result = ticket(env)
+        assert result["vulnerable"] is False and "inert" in result["summary"], result
+
+    def test_a_redirect_to_another_origin_is_not_followed(self, env) -> None:
+        Tickets(env, lambda s: f"<h2>{s}</h2>", location="https://sso.other.test/done")
+        result = ticket(env)
+        assert result["vulnerable"] is False and "did not come back" in result["summary"]
+        assert paths(env) == [("GET", "/tickets/new"), ("POST", "/tickets/new")] + [
+            ("GET", "/tickets/new")
+        ]
+
+    def test_the_redirect_page_is_left_out_when_three_pages_are_given(self, env) -> None:
+        Tickets(env, lambda s: f"<h2>{s}</h2>")
+        given = [f"{BASE}/tickets/new", f"{BASE}/a", f"{BASE}/b"]
+        params = {"url": given[0], "parameter": "subject", "body": {}, "readback_urls": given}
+        result = run_probe(env.gateway, "acme", "xss_stored", params)
+        assert result["details"]["readback_urls"] == given
+        assert len(result["evidence_capture_ids"]) == STORED_MAX_REQUESTS
+
+    @pytest.mark.parametrize(
+        "show",
+        [
+            # < and > encoded, the quote left: the value ends the attribute it is written into.
+            lambda s: f'<input name="subject" value="{html.escape(s, quote=False)}">',
+            # html.escape is the wrong encoder for an unquoted attribute: a space ends it.
+            lambda s: f"<input name=subject value={html.escape(s)}>",
+        ],
+        ids=["quoted", "unquoted"],
+    )
+    def test_a_value_that_ends_the_attribute_it_is_written_into_is_proven(self, env, show) -> None:
+        Tickets(env, show)
+        result = ticket(env)
+        assert result["vulnerable"] is True, result
+        assert "<input> tag with an attribute the value added" in result["summary"]
+
+    def test_an_attribute_encoded_value_is_not_flagged(self, env) -> None:
+        Tickets(env, lambda s: f'<input name="subject" value="{html.escape(s)}">')
+        result = ticket(env)
+        assert result["vulnerable"] is False and "inert" in result["summary"], result
+
+    def test_formatting_a_sanitizer_let_through_is_not_flagged(self, env) -> None:
+        # The <b> comes back, but stripped of the attribute no allow-list knows:
+        # a sanitizer that does that strips an event handler too.
+        Tickets(env, kept_formatting)
+        result = ticket(env)
+        marker = result["details"]["marker"]
+        assert f'<b data-buggy="{marker}">' in kept_formatting(result["details"]["payload"])
+        assert result["vulnerable"] is False and "inert" in result["summary"], result
+
+
 class TestStored:
     def test_markup_rendered_raw_is_proven(self, env) -> None:
         Site(env, "raw")
@@ -103,7 +194,9 @@ class TestStored:
         assert paths(env) == [("GET", "/comments"), ("POST", "/comments"), ("GET", "/comments")]
         assert details["pages"][0]["before_has_marker"] is False
         assert details["pages"][0]["outcome"] == "rendered"
-        assert details["payload"] == f'<b data-buggy="{details["marker"]}">{details["marker"]}</b>'
+        marker = details["marker"]
+        assert details["payload"] == f'<b data-buggy="{marker}" {marker}x>{marker}</b>'
+        assert "its attributes intact" in result["summary"]
         assert len(result["evidence_capture_ids"]) == 3 <= STORED_MAX_REQUESTS
         assert "<script" not in details["payload"]
 

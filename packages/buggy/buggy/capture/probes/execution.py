@@ -21,8 +21,9 @@ payload stands for the two integers of the run.
 1. the valid value twice;
 2. output: one separator per request with an arithmetic echo, judged like the
    template canaries and confirmed by the same plain-digits control;
-3. time (unless ``allow_time`` is false): one bounded wait per request; a
-   slow answer is confirmed by the same payload with a zero wait.
+3. time (unless ``allow_time`` is false): one bounded wait per request, behind
+   a separator and as a command substitution (which also runs inside quotes);
+   a slow answer is confirmed by the same payload with a zero wait.
 
 A positive verdict always rests on a control request that rules out
 coincidence; anything the probe could not attribute is reported as
@@ -69,7 +70,7 @@ SSTI_REMEDIATION = (
 
 CMD_PROBE = "command_injection"
 CMD_CWE = "CWE-78"
-CMD_MAX_REQUESTS = 11  # 2 baselines + 5 output + 3 time + 1 control
+CMD_MAX_REQUESTS = 13  # 2 baselines + 5 output + 5 time + 1 control
 CMD_REMEDIATION = (
     "Do not pass request data to a shell: call the program directly with an argument list (no "
     "system(), no shell=True, no backticks) or use a library instead of a command. Validate "
@@ -108,6 +109,10 @@ TIME_PAYLOADS: tuple[tuple[str, str, str], ...] = (
     ("semicolon", f";sleep {DELAY_SECONDS}", ";sleep 0"),
     ("pipe", f"|sleep {DELAY_SECONDS}", "|sleep 0"),
     ("windows_ampersand", "& ping -n 4 -w 3 127.0.0.1", "& ping -n 1 -w 3 127.0.0.1"),
+    # The value inside quotes (``convert "<value>" out.png``): a separator is plain
+    # text there, a substitution still runs. The second form closes a single quote first.
+    ("subshell", f"$(sleep {DELAY_SECONDS})", "$(sleep 0)"),
+    ("quoted_subshell", f"'$(sleep {DELAY_SECONDS})'", "'$(sleep 0)'"),
 )
 
 

@@ -6,13 +6,19 @@
    run's marker). The read-back pages are the ones given, else the write URL
    itself (a form's page, or the collection ``GET /x/Items`` of an API
    ``POST /x/Items``) and, for a PUT or PATCH of ``/x/Items/5``, the parent;
-2. one write that stores ``<b data-buggy="MARKER">MARKER</b>`` in the named
-   text field. The marker is random to the run; the markup does nothing;
-3. each read-back page again. Proven only when an HTML response, tokenized,
-   holds a new ``<b data-buggy="MARKER">`` element: the markup came back
-   unescaped where a browser renders it. The marker returned raw in a JSON
-   response is reported as not proven (a browser does not render JSON; a page
-   that puts it into the DOM would be stored XSS), with the reason.
+2. one write that stores ``<b data-buggy="MARKER" MARKERx>MARKER</b>`` in the
+   named text field. The marker is random to the run; the markup does nothing;
+3. each read-back page again, and the page the write redirects to (a form
+   that answers ``303 Location: /tickets/77`` shows the stored value there,
+   not on the form's own URL) when it is on the same origin. Proven only when
+   an HTML response, tokenized, holds a tag with the attribute ``MARKERx``:
+   the new ``<b>`` element with every attribute it was written with, or a
+   tag whose quoted or unquoted attribute the value ended. A ``<b>`` that
+   kept only ``data-buggy`` went through a sanitizer that allows formatting
+   and drops unknown attributes (so it drops event handlers too): inert. The
+   marker returned raw in a JSON response is reported as not proven (a
+   browser does not render JSON; a page that puts it into the DOM would be
+   stored XSS), with the reason.
 
 ``xss_blind`` (exactly one write): needs the callback listener. Each named
 text field gets a payload whose ``<script src>`` and ``<img src>`` load
@@ -31,7 +37,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from buggy.capture.canary import Canary
 from buggy.capture.gateway import CaptureGateway
@@ -45,9 +51,11 @@ from buggy.capture.probes.base import (
 )
 from buggy.capture.probes.injection import _outcome, _replace_pair, _Target
 from buggy.capture.probes.misc import _guarded
-from buggy.capture.probes.web import NO_LISTENER, _GetRun, _wait_seconds
+from buggy.capture.probes.web import NO_LISTENER, _GetRun, _origin, _wait_seconds
 from buggy.capture.probes.xss import (
     _JSON_TYPE,
+    _REDIRECTS,
+    _header,
     _media_type,
     _renders_as_html,
     new_marker,
@@ -69,10 +77,11 @@ REMEDIATION = (
 STORED_PROBE = "xss_stored"
 MAX_READBACKS = 3
 STORED_MAX_REQUESTS = 1 + 2 * MAX_READBACKS
-STORED_PAYLOAD = '<b data-buggy="{marker}">{marker}</b>'
+STORED_PAYLOAD = '<b data-buggy="{marker}" {marker}x>{marker}</b>'
 STORED_CONTROL = (
-    "each read-back page is read before the write and does not hold the run's marker; the "
-    "marker is random to the run, so markup named after it can only come from the write"
+    "each read-back page is read before the write and does not hold the run's marker (the page "
+    "the write redirects to is only known after it); the marker is random to the run, so "
+    "markup named after it can only come from the write"
 )
 
 
@@ -147,12 +156,32 @@ def xss_stored(ctx: Context, params: dict[str, Any]) -> ProbeResult:
     return _guarded(run, lambda r: _examine_stored(r, urls))
 
 
-def _proof(capture: Capture, marker: str) -> bool:
+def _proof(capture: Capture, marker: str) -> str:
+    """What in the page proves the stored markup is live, or ``""``."""
     for token in tokenize(text(capture)):
-        if token.kind == "start" and token.name == "b":
-            if any(name == "data-buggy" and value == marker for name, value in token.attrs):
-                return True
-    return False
+        if token.kind != "start":
+            continue
+        # An attribute named after the marker: only unescaped markup creates one, and
+        # a sanitizer that keeps <b> but drops unknown attributes (and so handlers) removes it.
+        if not any(name.startswith(marker) for name, _value in token.attrs):
+            continue
+        if token.name == "b" and ("data-buggy", marker) in token.attrs:
+            return f'a new <b data-buggy="{marker}" {marker}x> element, its attributes intact'
+        # Written into an attribute: a quote (or, unquoted, a space) of the value
+        # ended it, and what followed was parsed as an attribute of the same tag.
+        return f"a <{token.name}> tag with an attribute the value added by ending another"
+    return ""
+
+
+def _redirect_target(write: Capture, target: _Target, urls: list[str]) -> str:
+    """The same-origin page the write redirects to, when it is not read back already."""
+    location = _header(write, "location")
+    if write.status not in _REDIRECTS or not location or len(urls) >= MAX_READBACKS:
+        return ""
+    url = urljoin(target.url, location).split("#", 1)[0]
+    if _origin(url) != _origin(target.url) or url in urls:
+        return ""
+    return url
 
 
 def _examine_stored(run: _GetRun, urls: list[str]) -> ProbeResult:
@@ -186,7 +215,19 @@ def _examine_stored(run: _GetRun, urls: list[str]) -> ProbeResult:
             None, f"the write was not accepted ({_outcome(write)}); nothing was stored to read back"
         )
 
-    # 3. The read-back pages after it.
+    # 3. The read-back pages after it, and the page the write sends the browser to.
+    followed = _redirect_target(write, target, urls)
+    if followed:
+        urls = [*urls, followed]
+        run.info["readback_urls"] = urls
+        pages.append(
+            {
+                "url": followed,
+                "before_status": None,
+                "before_has_marker": False,
+                "found_from": "the write's redirect (not read before the write)",
+            }
+        )
     for index, (url, page) in enumerate(zip(urls, pages, strict=True)):
         after = run.fetch(f"after_{index}", "GET", url, headers=headers, note="read back (after)")
         page["after_status"] = after.status
@@ -205,6 +246,7 @@ def _examine_stored(run: _GetRun, urls: list[str]) -> ProbeResult:
             page["outcome"] = f"shown_in_{_media_type(after) or 'unknown'}"
         elif _proof(after, marker):
             page["outcome"] = "rendered"
+            page["proof"] = _proof(after, marker)
             page["capture"] = after.id
         else:
             page["outcome"] = "inert"  # encoded, or where markup is not parsed (a textarea)
@@ -216,8 +258,8 @@ def _examine_stored(run: _GetRun, urls: list[str]) -> ProbeResult:
         return run.result(
             True,
             f"markup written through {parameter!r} comes back unescaped on {where}: the HTML "
-            f'response holds a new <b data-buggy="{marker}"> element, and the page did not '
-            "hold the marker before the write",
+            f"response holds {rendered[0]['proof']}, and the marker is in no page before the "
+            "write",
         )
     raw_json = [p for p in pages if p["outcome"] == "json_raw"]
     if raw_json:
