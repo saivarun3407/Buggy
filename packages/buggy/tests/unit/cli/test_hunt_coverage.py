@@ -90,7 +90,10 @@ def test_an_untested_class_says_why() -> None:
     assert "2 checks wait for your approval (buggy-cli approvals list acme)" == held["reason"]
     assert row(rows, "access_control")["reason"] == "no test accounts are declared"
     assert "nothing behind the login was reached" in row(rows, "injection")["reason"]
-    assert row(rows, "ssrf")["reason"] == sweep.NO_AUTOMATIC_CHECK["ssrf"]
+    assert row(rows, "auth_session")["reason"] == sweep.NO_AUTOMATIC_CHECK["auth_session"]
+    # A field that takes a URL gets the callback check: SSRF is tested when there is one.
+    assert "ssrf" not in sweep.NO_AUTOMATIC_CHECK
+    assert "no input of this kind" in row(rows, "ssrf")["reason"]
     assert all(r["reason"] for r in rows if not r["tested"])
 
 

@@ -533,3 +533,148 @@ class TestInThePipeline:
         assert secret not in json.dumps([r.to_dict() for r in _parameters(env).values()])
         raw = env["root"] / f"raw/acme/{summary['run_id']}/apispec-params.jsonl"
         assert secret not in raw.read_text() and params.REDACTED in raw.read_text()
+
+
+# ── what a field is (kind), and the names that take a URL ────────────
+
+
+@pytest.mark.parametrize(
+    "name", ["redirect_uri", "returnTo", "callbackUrl", "sourceUrl", "avatar_url", "webhook"]
+)
+def test_a_name_that_says_url_or_redirect_is_url_like(name: str) -> None:
+    assert params.hints_for(name) == ["url-like"]
+
+
+@pytest.mark.parametrize("name", ["curl", "urlencoded", "name", "description"])
+def test_a_name_that_only_contains_the_letters_is_not_url_like(name: str) -> None:
+    assert "url-like" not in params.hints_for(name)
+
+
+@pytest.mark.parametrize(
+    ("name", "kind", "hints"),
+    [
+        ("ref", "uuid", ["id-like"]),
+        ("site", "uri", ["url-like"]),
+        ("count", "integer", ["numeric"]),
+        ("page", "integer", ["numeric"]),  # a page number, not a page file
+        ("page", "", ["file-like"]),
+        ("page", "string", ["file-like"]),
+        ("note", "string", []),
+    ],
+)
+def test_the_declared_type_decides_what_the_name_cannot(name, kind, hints) -> None:
+    assert params.hints_for(name, kind=kind) == hints
+
+
+SPEC = {
+    "openapi": "3.0.0",
+    "components": {
+        "parameters": {
+            "OrderId": {
+                "name": "orderId",
+                "in": "path",
+                "required": True,
+                "schema": {"type": "string", "format": "uuid"},
+            }
+        },
+        "schemas": {
+            "Hook": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "format": "uri",
+                        "example": "https://internal.example/hook",
+                        "default": "https://internal.example/default",
+                    },
+                    "active": {"type": "boolean"},
+                    "retries": {"type": "integer"},
+                    "events": {"type": "array", "items": {"type": "string"}},
+                    "mode": {"type": "string", "enum": ["live", "test"]},
+                    "note": {"type": "string"},
+                    "anything": {},
+                },
+            }
+        },
+    },
+    "paths": {
+        "/orders/{orderId}": {
+            "parameters": [{"$ref": "#/components/parameters/OrderId"}],
+            "get": {
+                "parameters": [
+                    {
+                        "name": "status",
+                        "in": "query",
+                        "schema": {"type": "string", "enum": ["pending", "shipped"]},
+                    },
+                    {"name": "page", "in": "query", "schema": {"type": "integer"}},
+                ]
+            },
+        },
+        "/webhooks": {
+            "post": {
+                "requestBody": {
+                    "content": {
+                        "application/json": {"schema": {"$ref": "#/components/schemas/Hook"}}
+                    }
+                }
+            }
+        },
+    },
+}
+
+
+def _spec_operations() -> dict[str, dict]:
+    found = apispec.openapi_operations(SPEC, base="https://a.test/v1", spec_ref="https://a.test/s")
+    return {record.value: record.attrs for record in found}
+
+
+def test_an_api_description_says_what_each_input_is() -> None:
+    operations = _spec_operations()
+    get = operations["GET https://a.test/v1/orders/{orderId}"]
+    # A parameter given by reference is a parameter too; an enum's first value is its example.
+    assert get["parameters"] == [
+        {"name": "orderId", "in": "path", "required": True, "kind": "uuid"},
+        {
+            "name": "status",
+            "in": "query",
+            "required": False,
+            "kind": "enum:pending",
+            "example": "pending",
+        },
+        {"name": "page", "in": "query", "required": False, "kind": "integer"},
+    ]
+    assert "request_body_kinds" not in get
+    post = operations["POST https://a.test/v1/webhooks"]
+    assert post["request_body_properties"] == [
+        "target", "active", "retries", "events", "mode", "note", "anything"
+    ]  # fmt: skip
+    assert post["request_body_kinds"] == {
+        "target": "uri",
+        "active": "boolean",
+        "retries": "integer",
+        "events": "array",
+        "mode": "enum:live",
+        "note": "string",
+    }
+    # A schema's example or default is somebody's data: only the type is kept.
+    assert "internal.example" not in json.dumps(operations)
+
+
+def test_the_kind_reaches_the_parameter_record_and_its_hints() -> None:
+    found = apispec.openapi_operations(SPEC, base="https://a.test/v1", spec_ref="https://a.test/s")
+    by_name = {r.attrs["name"]: r.attrs for r in params.extract(found)}
+    assert {name: (a.get("kind"), a["hints"]) for name, a in by_name.items()} == {
+        "orderId": ("uuid", ["id-like"]),
+        "status": ("enum:pending", []),
+        "page": ("integer", ["numeric"]),
+        "target": ("uri", ["url-like"]),
+        "active": ("boolean", []),
+        "retries": ("integer", ["numeric"]),
+        "events": ("array", []),
+        "mode": ("enum:live", []),
+        "note": ("string", []),
+        "anything": (None, []),
+    }
+    assert by_name["status"]["example"] == "pending"
+    assert "kind" not in by_name["anything"]  # stored only when known

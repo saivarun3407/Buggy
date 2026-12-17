@@ -70,6 +70,8 @@ class Server:
 
     def __call__(self, tool: str, engagement: str, **a) -> dict:
         assert engagement == "acme"
+        if tool == "http_send":  # the baseline before an input's probes: it answers
+            return {"status": 200}
         self.calls.append((tool, a))
         if tool == "identities_list":
             return {"ok": True, "identities": self.identities}
@@ -127,7 +129,11 @@ def test_each_account_is_crawled_and_only_new_inputs_are_probed_as_that_account(
     assert [c["identity"] for c in crawls] == ["alice", "bob"]
     assert json.loads(crawls[0]["seeds_json"]) == [APP]
     runs = server.probe_runs()
-    assert runs and all(params["identity"] == "alice" for _probe, params in runs)
+    # Bob's own order URL carries an object id: one new input, a path segment. The
+    # read-only probes for an id in the path are sqli and the reflection probe, sent as bob.
+    as_bob = [(probe, params["location"]) for probe, params in runs if params["identity"] == "bob"]
+    assert as_bob == [("sqli", "path"), ("xss_reflected", "path")]
+    assert len(runs) > 1 and {params["identity"] for _probe, params in runs} == {"alice", "bob"}
     probed = {
         (params["url"].partition("?")[0], params["parameter"])
         for _p, params in runs
@@ -138,7 +144,6 @@ def test_each_account_is_crawled_and_only_new_inputs_are_probed_as_that_account(
     assert {(f"{APP}/invoice", "id"), (f"{APP}/lookup", "host"), (f"{APP}/lookup", "go")} <= probed
     assert out["ran"] is True and out["urls_reached"] == 7
     assert [a["name"] for a in out["accounts"]] == ["alice", "bob"]
-    # Bob's own order URL carries an object id: one new input, a path segment, not probed.
     assert out["accounts"][1]["truncated"] is True and out["accounts"][1]["new_inputs"] == 1
 
 
@@ -262,6 +267,20 @@ def test_the_stage_prints_what_it_did_and_the_result_has_counts_only(monkeypatch
     assert hunt._signed_in_stage(argparse.Namespace(no_probes=True), "acme", RECORDS) is None  # noqa: SLF001
 
 
+def test_an_account_whose_session_the_walk_could_not_prove_is_named(monkeypatch, capsys) -> None:
+    monkeypatch.setitem(CRAWLS, "alice", {**CRAWLS["alice"], "session": "proven"})
+    monkeypatch.setitem(CRAWLS, "bob", {**CRAWLS["bob"], "session": "unproven"})
+    use(monkeypatch, Server())
+    args = argparse.Namespace(
+        no_probes=False, probe_budget=None, state_probe_budget=None, non_interactive=False
+    )
+    result = hunt._signed_in_stage(args, "acme", RECORDS)  # noqa: SLF001
+    err = capsys.readouterr().err
+    assert "bob: no page showed this account signed in" in err
+    assert "alice: no page showed" not in err
+    assert [a["session"] for a in result["accounts"]] == ["proven", "unproven"]
+
+
 def test_the_walk_gets_the_api_from_recon_and_owned_objects_need_no_marker(monkeypatch) -> None:
     """A single-page app: API endpoints and templates go to the walk; what an account
     reached with its own id is compared by content, even for an account without markers."""
@@ -282,6 +301,8 @@ def test_the_walk_gets_the_api_from_recon_and_owned_objects_need_no_marker(monke
     calls: list[tuple[str, dict]] = []
 
     def server(tool: str, _engagement: str, **a) -> dict:
+        if tool == "http_send":
+            return {"status": 200}
         calls.append((tool, a))
         if tool == "identities_list":
             return {"ok": True, "identities": [{"name": "alice"}, {"name": "bob"}]}
@@ -311,3 +332,18 @@ def test_the_walk_gets_the_api_from_recon_and_owned_objects_need_no_marker(monke
     assert json.loads(matrix["inferred_json"]) == []
     assert out["inferred"]["owned"] == 1 and out["inferred"]["broken_access"] == 1
     assert out["accounts"][1]["owned"] == 1 and out["accounts"][1]["filled_answered"] == 1
+
+
+def test_what_the_accounts_could_open_is_kept_for_the_plans_that_follow(monkeypatch) -> None:
+    opened = {
+        "template": f"{APP}/api/orders/{{id}}",
+        "url": f"{APP}/api/orders/1001",
+        "status": 200,
+    }
+    denied = {"template": f"{APP}/api/users/{{id}}", "url": f"{APP}/api/users/1", "status": 403}
+    monkeypatch.setitem(CRAWLS, "alice", {**CRAWLS["alice"], "filled": [opened, denied]})
+    use(monkeypatch, Server(identities=("alice",)))
+    out = hunt.run_signed_in("acme", RECORDS, defer=True)
+    walked = out["walked"]
+    assert walked["accounts"] == ["alice"] and walked["filled"] == [opened]
+    assert f"{APP}/orders/1001" in walked["reached"]

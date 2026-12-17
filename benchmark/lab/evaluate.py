@@ -103,6 +103,7 @@ PROBE_CLASSES = {
     "rfi": "file_handling",
     "sqli": "injection",
     "ssrf_canary": "ssrf",
+    "ssrf": "ssrf",
     "ssti": "injection",
     "xss_blind": "xss",
     "xss_dom": "xss",

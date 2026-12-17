@@ -979,21 +979,106 @@ def _mapping(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _run_steps(engagement: str, planned: dict[str, Any], known: str) -> dict[str, Any]:
+#: A baseline answer that says the endpoint is not there, and one that says "slow down".
+_NOT_THERE = frozenset({404, 405, 410})
+_THROTTLED = frozenset({429, 503})
+_STOPPED = "stopped"
+
+
+def _baseline(
+    engagement: str, step: dict[str, Any], accounts: tuple[str, ...], reach: dict[Any, Any]
+) -> str:
+    """Why the runs planned on this input would test nothing; ``""`` when they can run.
+
+    A probe compares answers. Sent without a session to an endpoint that asks
+    for one, every answer is the same 401 and the run reads as clean. So the
+    unchanged request is sent once per endpoint (``reach`` remembers it): on
+    401/403 it is tried as each declared account, and the first one that is
+    answered runs the probes (``identity`` is put on the step). An endpoint
+    that is not there (with and without its inputs), or one nobody may use, is
+    not probed and is counted as not tested. A rate limit stops every run that
+    follows rather than fill the sweep with noise. Only read-only runs on a
+    query, header or cookie input are checked this way; a run that writes is
+    never sent twice.
+    """
+    params = step["params"]
+    if reach.get(_STOPPED):
+        return str(reach[_STOPPED])
+    if (
+        str(params.get("method") or "GET").upper() != "GET"
+        or params.get("location") not in ("query", "header", "cookie")
+        or params.get("state_changing")
+    ):
+        return ""
+    place = str(params["url"]).split("?", 1)[0]
+    named = str(params.get("identity") or "")
+    for who in [named] if named else ["", *accounts]:
+        if (place, who) not in reach:
+            sent = _capture(
+                "http_send",
+                engagement,
+                method="GET",
+                url=params["url"],
+                identity=who,
+                note="baseline before the probes",
+            )
+            reach[(place, who)] = sent.get("status")
+        status = reach[(place, who)]
+        if isinstance(status, bool) or not isinstance(status, int):
+            return ""  # refused or unreachable: the probe run reports that itself
+        if status in _THROTTLED:
+            reach[_STOPPED] = f"the target answered HTTP {status} (rate limit); stopped there"
+            return str(reach[_STOPPED])
+        if status in _NOT_THERE:
+            # A 404 can be about the guessed value ("no such template"), so the
+            # endpoint counts as missing only when it is one without any input too.
+            if (place, who, "bare") not in reach:
+                bare = _capture("http_send", engagement, method="GET", url=place, identity=who)
+                reach[(place, who, "bare")] = bare.get("status")
+            if reach[(place, who, "bare")] in _NOT_THERE:
+                return f"the endpoint answered HTTP {status}"
+        if status not in (401, 403):
+            if who:
+                params["identity"] = who
+            return ""
+    return "it asks for a login" + (
+        " that no declared test account has"
+        if accounts or named
+        else " and no test account is declared"
+    )
+
+
+def _run_steps(
+    engagement: str,
+    planned: dict[str, Any],
+    known: str,
+    *,
+    accounts: tuple[str, ...] = (),
+    reach: dict[Any, Any] | None = None,
+) -> dict[str, Any]:
     """Send the planned probe runs one bug class after another; re-prove and grade positives.
 
-    Returns the counts, in total and per class (``by_class``).
+    Returns the counts, in total and per class (``by_class``). A run whose
+    endpoint does not answer the unchanged request (:func:`_baseline`) is not
+    sent: it is counted under ``blocked`` with the reason, never as clean.
     """
     from buggy.pipeline import sweep  # noqa: PLC0415
 
     out = _empty_counts()
     out["planned"] = len(planned["steps"])
     out["left_out"] = planned["left_out"]
-    failures = 0
+    failures = undelivered = 0
+    reach = {} if reach is None else reach
     for step in sweep.by_class(planned["steps"]):
         cls = out["by_class"].setdefault(
             sweep.class_of(step["probe"]) or "other", dict.fromkeys(_CLASS_COUNTS, 0)
         )
+        why = _baseline(engagement, step, accounts, reach)
+        if why:
+            out["blocked"] += 1
+            out["blocked_reasons"][why] = out["blocked_reasons"].get(why, 0) + 1
+            cls["blocked"] = cls.get("blocked", 0) + 1
+            continue
         result = _capture(
             "probe_run", engagement, probe=step["probe"], params_json=json.dumps(step["params"])
         )
@@ -1020,7 +1105,12 @@ def _run_steps(engagement: str, planned: dict[str, Any], known: str) -> dict[str
                 out["held_for_approval"] += 1
                 cls["held"] += 1
             continue
-        if result.get("vulnerable") is False:
+        # Requests that did not get through (a 429, a timeout) decided nothing.
+        delivered = ledger.get("reason") != "delivery_failed"
+        undelivered = 0 if delivered else undelivered + 1
+        if undelivered >= SWEEP_MAX_FAILURES:
+            reach[_STOPPED] = "the target stopped answering (rate limit or timeouts); stopped there"
+        if result.get("vulnerable") is False and delivered:
             out["not_vulnerable"] += 1
             continue
         if result.get("vulnerable") is not True:
@@ -1162,6 +1252,12 @@ def _add_counts(total: dict[str, Any], part: dict[str, Any]) -> None:
                 into = merged.setdefault(cls, dict.fromkeys(_CLASS_COUNTS, 0))
                 for key in _CLASS_COUNTS:
                     into[key] += int(counts.get(key) or 0)
+                if counts.get("blocked"):
+                    into["blocked"] = into.get("blocked", 0) + int(counts["blocked"])
+        elif name == "blocked_reasons" and isinstance(value, dict):
+            merged = total.setdefault("blocked_reasons", {})
+            for reason, count in value.items():
+                merged[reason] = merged.get(reason, 0) + int(count)
     total["error"] = total.get("error") or part.get("error")
 
 
@@ -1173,7 +1269,7 @@ def _empty_counts() -> dict[str, Any]:
     return {
         "planned": 0, "left_out": 0, "ran": 0, "vulnerable": 0, "not_vulnerable": 0,
         "undecided": 0, "refused": 0, "held_for_approval": 0, "verified": 0, "submit": 0,
-        "ruled_out": 0, "failed_attempts": 0,
+        "ruled_out": 0, "failed_attempts": 0, "blocked": 0, "blocked_reasons": {},
         "findings": [], "error": None, "by_class": {},
     }  # fmt: skip
 
@@ -1272,6 +1368,13 @@ def run_signed_in(
         reached[name] = [u for u in urls if isinstance(u, str)]
         owned[name] = [u for u in crawl.get("owned") or [] if isinstance(u, str)]
         filled = [f for f in crawl.get("filled") or [] if isinstance(f, dict)]
+        # What this account could open gives the identifiers the templated
+        # endpoints of the API description are filled with (sweep.plan).
+        answered = [f for f in filled if isinstance(f.get("status"), int) and f["status"] < 300]
+        walked = out.setdefault("walked", {"accounts": [], "reached": [], "filled": []})
+        walked["accounts"].append(name)
+        walked["reached"] += reached[name]
+        walked["filled"] += answered
         found, dropped = crawl_records(crawl)
         fresh = _new_parameters(found, known)
         out["accounts"].append(
@@ -1291,6 +1394,7 @@ def run_signed_in(
                 ),
                 "own_data": len(crawl.get("own_data") or []),
                 "owned": len(owned[name]),
+                "session": str(crawl.get("session") or ""),
             }
         )
         out["urls_reached"] += len(reached[name])
@@ -1298,10 +1402,13 @@ def run_signed_in(
         if control is not None:
             _browser_walk(engagement, name, seeds, control, out["browser"])
 
-        planned = sweep.plan({"parameter": fresh}, budget=probe_budget)
+        known_ids = {"reached": reached[name], "filled": answered}
+        planned = sweep.plan({"parameter": fresh}, budget=probe_budget, **known_ids)
         for step in planned["steps"]:
             step["params"]["identity"] = name
-        writes = sweep.plan_state_changing({"parameter": fresh}, budget=write_budget, identity=name)
+        writes = sweep.plan_state_changing(
+            {"parameter": fresh}, budget=write_budget, identity=name, **known_ids
+        )
         probe_budget = max(0, probe_budget - len(planned["steps"]))
         write_budget = max(0, write_budget - len(writes["steps"]))
         if defer:
@@ -2377,6 +2484,13 @@ def _signed_in_stage(
         for account in result["accounts"]:
             if "error" in account:
                 print(f"    {account['name']}: not usable ({account['error']})", file=sys.stderr)
+            elif account.get("session") == "unproven":
+                print(
+                    f"    {account['name']}: no page showed this account signed in, so a "
+                    "signed-out or expired session cannot be told apart; add `markers` or a "
+                    "`check` URL for it to identities.json",
+                    file=sys.stderr,
+                )
         if defer:
             waiting = sum(len(planned["steps"]) for _kind, planned in result.get("deferred", []))
             print(
@@ -2419,7 +2533,7 @@ def _signed_in_stage(
                 file=sys.stderr,
             )
     if args.non_interactive:
-        shown = {k: v for k, v in result.items() if k != "deferred"}
+        shown = {k: v for k, v in result.items() if k not in ("deferred", "walked")}
         print(json.dumps({"type": "signed_in", **shown}))
     return result
 
@@ -2430,6 +2544,7 @@ def run_by_class(
     known: str,
     *,
     report: Any = None,
+    accounts: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
     """Send every planned run one bug class at a time, in the order the owner set.
 
@@ -2439,13 +2554,16 @@ def run_by_class(
     from every group before the next class starts, so access control is done
     before SQL injection, SQL injection before XSS, and so on. ``report`` is
     called once per class with its row. Stops at the first class whose runs
-    could not reach the capture server.
+    could not reach the capture server. ``accounts`` are the usable test
+    accounts: an endpoint that asks for a login is probed as one of them
+    (:func:`_baseline`).
     """
     from buggy.pipeline import sweep  # noqa: PLC0415
 
     for _label, planned, counts in groups:
         counts["left_out"] = int(counts.get("left_out") or 0) + int(planned.get("left_out") or 0)
     rows: list[dict[str, Any]] = []
+    reach: dict[Any, Any] = {}
     for cls in [*sweep.CLASS_ORDER, "other"]:
         row = {"class": cls, **dict.fromkeys(_CLASS_COUNTS, 0)}
         stopped = None
@@ -2453,7 +2571,9 @@ def run_by_class(
             steps = [s for s in planned["steps"] if (sweep.class_of(s["probe"]) or "other") == cls]
             if not steps:
                 continue
-            done = _run_steps(engagement, {"steps": steps, "left_out": 0}, known)
+            done = _run_steps(
+                engagement, {"steps": steps, "left_out": 0}, known, accounts=accounts, reach=reach
+            )
             _add_counts(counts, done)
             for key in _CLASS_COUNTS:
                 row[key] += int((done["by_class"].get(cls) or {}).get(key) or 0)
@@ -2484,6 +2604,10 @@ def _class_stage(
     from buggy.pipeline import sweep  # noqa: PLC0415
 
     deferred = (signed_in or {}).pop("deferred", [])
+    walked = (signed_in or {}).pop("walked", {})
+    known_ids = {"reached": walked.get("reached") or [], "filled": walked.get("filled") or []}
+    usable = tuple(walked.get("accounts") or [])
+    unresolved: list[str] = []
     if getattr(args, "no_probes", False):
         print("  probe sweep      skipped (--no-probes)", file=sys.stderr)
         return None, None
@@ -2491,7 +2615,10 @@ def _class_stage(
     probes: dict[str, Any] | None = None
     budget = getattr(args, "probe_budget", None)
     if budget is None or budget > 0:
-        planned = sweep.plan(records, budget=sweep.DEFAULT_BUDGET if budget is None else budget)
+        planned = sweep.plan(
+            records, budget=sweep.DEFAULT_BUDGET if budget is None else budget, **known_ids
+        )
+        unresolved += planned["unresolved"]
         probes = _empty_counts()
         groups.append(("logged out", planned, probes))
     else:
@@ -2502,12 +2629,13 @@ def _class_stage(
     state: dict[str, Any] | None = None
     state_budget = getattr(args, "state_probe_budget", None)
     if state_budget is None or state_budget > 0:
-        usable = [a["name"] for a in (signed_in or {}).get("accounts") or [] if "error" not in a]
         planned = sweep.plan_state_changing(
             records,
             budget=sweep.DEFAULT_STATE_BUDGET if state_budget is None else state_budget,
             identity=usable[0] if usable else "",
+            **known_ids,
         )
+        unresolved += [url for url in planned["unresolved"] if url not in unresolved]
         state = _empty_counts()
         groups.append(("writes", planned, state))
     total = sum(len(planned["steps"]) for _l, planned, _c in groups)
@@ -2519,7 +2647,7 @@ def _class_stage(
             line += f", {row['held']} waiting for you"
         print(line, file=sys.stderr)
 
-    run_by_class(slug, groups, _known_issues(records), report=show)
+    run_by_class(slug, groups, _known_issues(records), report=show, accounts=usable)
     proven = [
         entry
         for _label, _planned, counts in groups
@@ -2548,6 +2676,25 @@ def _class_stage(
         if probes["error"]:
             line += f"; stopped: {probes['error']}"
         print(f"  logged out       {line}", file=sys.stderr)
+    blocked: dict[str, int] = {}
+    for _label, _planned, counts in groups:
+        for reason, count in (counts.get("blocked_reasons") or {}).items():
+            blocked[reason] = blocked.get(reason, 0) + int(count)
+    for reason, count in sorted(blocked.items()):
+        print(f"    NOT TESTED       {count} runs not sent: {reason}", file=sys.stderr)
+    if unresolved:
+        print(
+            f"    NOT TESTED       {len(unresolved)} templated endpoints have no known "
+            f"identifier (e.g. {unresolved[0]}): declare a test account that owns such an "
+            "object, or browse there through the proxy",
+            file=sys.stderr,
+        )
+    if state is not None and state["left_out"]:
+        print(
+            f"    NOT TESTED       {state['left_out']} more write-operation runs left out by "
+            "the budget; --state-probe-budget",
+            file=sys.stderr,
+        )
     if signed_in is not None and deferred:
         mine, writes = signed_in["probes"], signed_in["state"]
         print(
@@ -2597,6 +2744,7 @@ def class_coverage(outcome: dict[str, Any], slug: str) -> list[dict[str, Any]]:
         return value if isinstance(value, dict) else {}
 
     totals: dict[str, dict[str, int]] = {}
+    blocked: dict[str, int] = {}
     signed_in = section_of(outcome, "signed_in")
     sections = [outcome.get("probes"), outcome.get("state")]
     sections += [signed_in.get("probes"), signed_in.get("state")]
@@ -2606,6 +2754,7 @@ def class_coverage(outcome: dict[str, Any], slug: str) -> list[dict[str, Any]]:
             into = totals.setdefault(cls, dict.fromkeys(_CLASS_COUNTS, 0))
             for key in _CLASS_COUNTS:
                 into[key] += int(counts.get(key) or 0)
+            blocked[cls] = blocked.get(cls, 0) + int(counts.get("blocked") or 0)
 
     access = section_of(outcome, "access")
     inferred = section_of(signed_in, "inferred")
@@ -2624,7 +2773,12 @@ def class_coverage(outcome: dict[str, Any], slug: str) -> list[dict[str, Any]]:
         sent = counts["checks"] - counts["held"]
         reason = ""
         if sent <= 0:
-            if counts["held"]:
+            if blocked.get(cls):
+                reason = (
+                    f"{blocked[cls]} checks were not sent: the endpoint asked for a login no "
+                    "test account has, did not exist, or the target was rate limiting"
+                )
+            elif counts["held"]:
                 reason = (
                     f"{counts['held']} checks wait for your approval "
                     f"(buggy-cli approvals list {slug})"

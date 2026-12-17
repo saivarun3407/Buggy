@@ -8,6 +8,7 @@ import pytest
 
 from buggy.capture.probes import REGISTRY
 from buggy.pipeline import sweep
+from buggy.pipeline.tools.params import hints_for
 
 
 def parameter(url: str, name: str, *, hints=(), example="", location="query", method="GET"):
@@ -38,13 +39,14 @@ class TestWhichProbe:
         ("hints", "expected"),
         [
             ([], ("sqli", "xss_reflected", "ssti")),
-            (["id-like"], ("sqli",)),
-            (["numeric"], ("sqli",)),
-            (["file-like"], ("path_traversal", "rfi")),
-            (["url-like"], ("open_redirect", "rfi")),
+            # A typed parameter is echoed into pages too: each also gets xss_reflected.
+            (["id-like"], ("sqli", "xss_reflected")),
+            (["numeric"], ("sqli", "xss_reflected")),
+            (["file-like"], ("path_traversal", "rfi", "xss_reflected")),
+            (["url-like"], ("ssrf", "open_redirect", "rfi", "xss_reflected")),
             (
                 ["file-like", "url-like", "numeric"],
-                ("path_traversal", "open_redirect", "rfi", "sqli"),
+                ("path_traversal", "ssrf", "open_redirect", "rfi", "sqli", "xss_reflected"),
             ),
             (["auth-like"], ()),
             (["auth-like", "id-like"], ()),
@@ -59,6 +61,23 @@ class TestWhichProbe:
 
 
 class TestParameters:
+    @pytest.mark.parametrize(
+        ("name", "example"),
+        [("next", "/account"), ("page", "2"), ("id", "1042"), ("limit", "20")],
+    )
+    def test_a_typed_parameter_is_also_tested_for_reflection(self, name, example) -> None:
+        # A sign-in page writes ?next= into a hidden field, a list page writes
+        # ?page= into "page 2 of 9": the hint names more probes, it does not take XSS away.
+        hints = hints_for(name, [example])
+        assert hints and "auth-like" not in hints
+        record = parameter("https://a.test/list", name, example=example, hints=hints)
+        plan = steps({"parameter": [record]})
+        assert "xss_reflected" in probes_on(plan, name) and len(probes_on(plan, name)) >= 2
+
+    def test_a_credential_parameter_still_gets_no_reflection_probe(self) -> None:
+        record = parameter("https://a.test/list", "token", example="abc", hints=["auth-like"])
+        assert steps({"parameter": [record]}) == []
+
     def test_a_text_parameter_gets_the_three_text_probes(self) -> None:
         plan = steps({"parameter": [parameter("https://a.test/search", "q", example="shoes")]})
         assert probes_on(plan, "q") == ["sqli", "ssti", "xss_reflected"]
@@ -92,7 +111,7 @@ class TestParameters:
             ]
         }
         plan = steps(records)
-        assert sorted(s["probe"] for s in plan) == ["path_traversal", "rfi"]
+        assert sorted(s["probe"] for s in plan) == ["path_traversal", "rfi", "xss_reflected"]
         for step in plan:
             query = dict(parse_qsl(urlsplit(step["params"]["url"]).query))
             assert query == {"page": "home.html"}
@@ -105,9 +124,11 @@ class TestParameters:
                 parameter(url, "lang", example="en"),
             ]
         }
-        (step,) = [s for s in steps(records) if s["params"]["parameter"] == "id"]
-        assert step["probe"] == "sqli"
-        assert parse_qsl(urlsplit(step["params"]["url"]).query) == [("id", "7"), ("lang", "en")]
+        first, second = [s for s in steps(records) if s["params"]["parameter"] == "id"]
+        assert (first["probe"], second["probe"]) == ("sqli", "xss_reflected")
+        for step in (first, second):
+            query = parse_qsl(urlsplit(step["params"]["url"]).query)
+            assert query == [("id", "7"), ("lang", "en")]
 
     def test_a_parameter_seen_without_a_value_gets_a_baseline(self) -> None:
         records = {
@@ -124,6 +145,10 @@ class TestParameters:
             ("rfi", "https://a.test/a?file=index.html"),
             ("rfi", "https://a.test/b?next=index.html"),
             ("sqli", "https://a.test/c?id=1"),
+            ("ssrf", "https://a.test/b?next=https%3A%2F%2Fexample.com%2F"),
+            ("xss_reflected", "https://a.test/a?file=test"),
+            ("xss_reflected", "https://a.test/b?next=test"),
+            ("xss_reflected", "https://a.test/c?id=test"),
         ]
 
     def test_distinct_endpoints_sharing_a_name_are_each_probed(self) -> None:
@@ -174,14 +199,14 @@ class TestPathParameters:
             ]
         }
         plan = steps(records)
-        assert sorted(s["probe"] for s in plan) == ["path_traversal", "rfi"]
+        assert sorted(s["probe"] for s in plan) == ["path_traversal", "rfi", "xss_reflected"]
         for step in plan:
             assert step["params"] == {
                 "url": "https://a.test/download/{file}",
                 "parameter": "file",
                 "method": "GET",
                 "location": "path",
-                "value": "index.html",
+                "value": "test" if step["probe"] == "xss_reflected" else "index.html",
             }
 
     def test_a_concrete_id_segment_is_templated_into_a_placeholder(self) -> None:
@@ -201,15 +226,25 @@ class TestPathParameters:
         urls = {s["params"]["url"] for s in steps(records)}
         assert urls == {"https://a.test/files/{files_id}"}
 
-    def test_an_id_path_parameter_gets_no_injection_probe(self) -> None:
-        # sqli cannot inject a path segment; an id in the path is left to the
-        # access-control candidates, not the read-only injection sweep.
+    def test_an_id_path_parameter_gets_sqli_and_the_reflection_probe(self) -> None:
+        # A REST id (/users/{id}) reaches a query like any other id; sqli injects the
+        # segment. A "not found" page that echoes it is reflected XSS. Access control
+        # is left to the access-control candidates.
         records = {
             "parameter": [
                 parameter("https://a.test/users/{id}", "id", location="path", hints=["id-like"])
             ]
         }
-        assert steps(records) == []
+        by_probe = {s["probe"]: s for s in steps(records)}
+        assert set(by_probe) == {"sqli", "xss_reflected"}
+        assert by_probe["xss_reflected"]["params"]["location"] == "path"
+        assert by_probe["sqli"]["params"] == {
+            "url": "https://a.test/users/{id}",
+            "parameter": "id",
+            "method": "GET",
+            "location": "path",
+            "value": "1",
+        }
 
 
 class TestHeaderAndCookieParameters:
@@ -246,7 +281,11 @@ class TestHeaderAndCookieParameters:
                 parameter("https://a.test/r", "X-Template", location="header", hints=["file-like"])
             ]
         }
-        assert sorted(s["probe"] for s in steps(records)) == ["path_traversal", "rfi"]
+        assert sorted(s["probe"] for s in steps(records)) == [
+            "path_traversal",
+            "rfi",
+            "xss_reflected",
+        ]
 
     @pytest.mark.parametrize(
         ("name", "location", "hints"),
@@ -328,7 +367,8 @@ class TestBudget:
             ]
         }
         planned = sweep.plan(records)
-        assert len(planned["steps"]) == planned["considered"] == 60 and planned["left_out"] == 0
+        # sqli and xss_reflected on each.
+        assert len(planned["steps"]) == planned["considered"] == 120 and planned["left_out"] == 0
 
     def test_the_plan_is_deterministic(self) -> None:
         records = self.records()
@@ -405,7 +445,7 @@ class TestTestingOrder:
         assert sweep.PROBE_ORDER == (
             "idor", "sqli", "xss_reflected", "xss_stored", "xss_blind", "xss_dom",
             "command_injection", "ssti", "path_traversal", "rfi", "clickjacking", "csrf",
-            "ssrf_canary",
+            "ssrf_canary", "ssrf",
             "open_redirect", "numeric_boundary", "mass_assignment", "graphql_checks", "cors",
             "jwt_alg_none",
         )  # fmt: skip
@@ -414,7 +454,7 @@ class TestTestingOrder:
         shuffled.append({"probe": "sqli", "n": 99})
         ordered = sweep.by_class(shuffled)
         assert [s["probe"] for s in ordered][:3] == ["idor", "sqli", "sqli"]
-        assert [s["n"] for s in ordered if s["probe"] == "sqli"] == [17, 99]  # order kept
+        assert [s["n"] for s in ordered if s["probe"] == "sqli"] == [18, 99]  # order kept
         assert [s["probe"] for s in ordered][-1] == "jwt_alg_none"
 
     def test_classes_follow_the_probe_order_and_access_control_is_first(self) -> None:
@@ -425,3 +465,134 @@ class TestTestingOrder:
         assert "csrf" not in sweep.NO_AUTOMATIC_CHECK
         unknown = sweep.by_class([{"probe": "later"}, {"probe": "idor"}])
         assert [s["probe"] for s in unknown] == ["idor", "later"]
+
+
+INVOICE = "https://a.test/api/orders/{orderId}/invoice"
+
+
+class TestTemplatedUrls:
+    """An API description's /orders/{orderId}/... is requested at a real order, or not at all."""
+
+    def records(self, *more: dict) -> dict:
+        return {"parameter": [parameter(INVOICE, "template", hints=["file-like"]), *more]}
+
+    def test_a_placeholder_is_filled_with_an_identifier_recon_saw_there(self) -> None:
+        seen = {"type": "url", "value": "https://a.test/api/orders/4711"}
+        out = sweep.plan({**self.records(), "url": [seen]})
+        assert out["unresolved"] == [] and out["steps"]
+        for step in out["steps"]:
+            assert step["params"]["url"].startswith("https://a.test/api/orders/4711/invoice?")
+
+    @pytest.mark.parametrize(
+        "identifier", ["550e8400-e29b-41d4-a716-446655440000", "507f1f77bcf86cd799439011"]
+    )
+    def test_a_uuid_or_object_id_a_test_account_reached_fills_it(self, identifier: str) -> None:
+        reached = [f"https://a.test/api/orders/{identifier}"]
+        plan = steps(self.records(), reached=reached)
+        assert plan and all(f"/orders/{identifier}/invoice" in s["params"]["url"] for s in plan)
+
+    def test_the_value_the_walk_put_in_the_placeholder_is_used_whatever_it_looks_like(self) -> None:
+        filled = [
+            {
+                "template": "https://a.test/api/orders/{orderId}",
+                "url": "https://a.test/api/orders/ord_9f3",
+            }
+        ]
+        plan = steps(self.records(), filled=filled)
+        assert plan and all("/orders/ord_9f3/invoice" in s["params"]["url"] for s in plan)
+
+    def test_a_template_nobody_has_an_identifier_for_is_not_planned_and_is_named(self) -> None:
+        # A word is not an identifier: /orders/me or /orders/export fill nothing.
+        reached = ["https://a.test/api/orders/me", "https://a.test/api/users/12"]
+        out = sweep.plan(self.records(), reached=reached)
+        assert out["steps"] == [] and out["considered"] == 0
+        assert out["unresolved"] == [INVOICE]
+
+    def test_an_identifier_from_another_host_or_collection_is_not_used(self) -> None:
+        reached = ["https://b.test/api/orders/4711", "https://a.test/api/invoices/4711"]
+        assert sweep.plan(self.records(), reached=reached)["unresolved"] == [INVOICE]
+
+    def test_the_path_parameter_a_probe_injects_into_stays_a_placeholder(self) -> None:
+        records = {
+            "parameter": [
+                parameter(
+                    "https://a.test/api/orders/{orderId}/files/{name}",
+                    "name",
+                    location="path",
+                    hints=["file-like"],
+                    example="a.pdf",
+                )
+            ]
+        }
+        plan = steps(records, reached=["https://a.test/api/orders/4711"])
+        assert plan and {s["params"]["url"] for s in plan} == {
+            "https://a.test/api/orders/4711/files/{name}"
+        }
+
+    def test_a_url_without_placeholders_is_planned_as_before(self) -> None:
+        records = {"parameter": [parameter("https://a.test/search", "q", example="shoes")]}
+        out = sweep.plan(records)
+        assert out["unresolved"] == [] and len(out["steps"]) == 3
+
+
+class TestBudgetSpread:
+    def test_every_endpoint_gets_its_first_input_before_any_gets_its_second(self) -> None:
+        records = {
+            "parameter": [
+                parameter("https://a.test/admin/reports", name, hints=["id-like"], example="1")
+                for name in ("a", "b", "c", "d")
+            ]
+            + [parameter("https://a.test/orders", "status", hints=["id-like"], example="1")]
+        }
+        plan = steps(records, budget=6)  # each input costs two runs: sqli and xss_reflected
+        inputs = [(urlsplit(s["params"]["url"]).path, s["params"]["parameter"]) for s in plan]
+        assert list(dict.fromkeys(inputs)) == [
+            ("/admin/reports", "a"),
+            ("/orders", "status"),
+            ("/admin/reports", "b"),
+        ]
+
+    def test_the_same_endpoint_with_another_object_id_is_one_endpoint(self) -> None:
+        records = {
+            "parameter": [
+                parameter("https://a.test/orders/1", "view", hints=["id-like"], example="1"),
+                parameter("https://a.test/orders/2", "view", hints=["id-like"], example="1"),
+                parameter("https://a.test/users", "sort", hints=["id-like"], example="1"),
+            ]
+        }
+        plan = steps(records, budget=4)  # two runs per input
+        paths = [urlsplit(s["params"]["url"]).path for s in plan]
+        assert list(dict.fromkeys(paths)) == ["/orders/1", "/users"]
+
+
+class TestBaselineValue:
+    def typed(self, kind: str, **kwargs) -> dict:
+        record = parameter("https://a.test/items", "p", **kwargs)
+        record["attrs"]["kind"] = kind
+        return {"parameter": [record]}
+
+    @pytest.mark.parametrize(
+        ("kind", "value"),
+        [
+            ("integer", "1"),
+            ("boolean", "true"),
+            ("uuid", "00000000-0000-4000-8000-000000000000"),
+            ("", "test"),
+            ("string", "test"),
+        ],
+    )
+    def test_a_parameter_without_an_example_starts_from_a_value_of_its_kind(
+        self, kind: str, value: str
+    ) -> None:
+        (step,) = [s for s in steps(self.typed(kind)) if s["probe"] == "xss_reflected"]
+        assert dict(parse_qsl(urlsplit(step["params"]["url"]).query)) == {"p": value}
+
+    def test_an_example_wins_over_the_kind(self) -> None:
+        (step,) = [s for s in steps(self.typed("integer", example="42")) if s["probe"] == "sqli"]
+        assert step["params"]["url"].endswith("?p=42")
+
+    def test_a_file_probe_starts_from_a_file_name_whatever_the_type_says(self) -> None:
+        plan = steps(self.typed("uri", hints=["file-like"]))
+        (step,) = [s for s in plan if s["probe"] == "path_traversal"]
+        query = dict(parse_qsl(urlsplit(step["params"]["url"]).query))
+        assert query == {"p": sweep.DEFAULT_VALUE["path_traversal"]}

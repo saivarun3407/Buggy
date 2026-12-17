@@ -90,6 +90,52 @@ def _json_names(value: Any, prefix: str = "", depth: int = 0) -> Iterator[str]:
         yield from _json_names(value[0], f"{prefix}[]", depth + 1)
 
 
+_SHAPES = (
+    ("uuid", re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)),
+    ("email", re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")),
+    ("uri", re.compile(r"^https?://", re.I)),
+    ("date-time", re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")),
+    ("date", re.compile(r"^\d{4}-\d{2}-\d{2}$")),
+)
+
+
+def _value_kind(value: Any) -> str:
+    """What a JSON value is (``params`` kinds), without the value: its type, or a string's shape."""
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, str):
+        return next((kind for kind, shape in _SHAPES if shape.match(value)), "string")
+    return ""
+
+
+def json_kinds(content_type: str, body: bytes) -> dict[str, str]:
+    """``{JSON field name: kind}`` of a JSON request body: types and shapes, never a value."""
+    if not content_type.split(";")[0].strip().lower().endswith("json"):
+        return {}
+    try:
+        data = json.loads(body[: 256 * 1024].decode("utf-8", "replace"))
+    except ValueError:
+        return {}
+    kinds: dict[str, str] = {}
+    for name in list(dict.fromkeys(_json_names(data)))[:MAX_FIELDS]:
+        value: Any = data
+        for part in name.split("."):
+            listed = part.endswith("[]")
+            value = value.get(part.removesuffix("[]")) if isinstance(value, dict) else None
+            if listed:
+                value = value[0] if isinstance(value, list) and value else None
+        kind = "" if SENSITIVE.search(name) else _value_kind(value)
+        if kind:
+            kinds[name] = kind
+    return kinds
+
+
 def body_fields(content_type: str, body: bytes) -> tuple[str, list[dict[str, str]], list[str]]:
     """``(kind, form fields, JSON field names)`` of a request body.
 
@@ -149,6 +195,9 @@ def entry(
         line["fields"] = fields
     if json_fields:
         line["json_fields"] = json_fields
+        kinds = json_kinds(request_type, body)
+        if kinds:
+            line["json_kinds"] = kinds
     return line
 
 
@@ -241,6 +290,11 @@ def _record(item: dict[str, Any]) -> Record | None:
     names = [str(n) for n in item.get("json_fields") or [] if isinstance(n, str)]
     if names:
         attrs["request_body_properties"] = names[:MAX_FIELDS]
+        kinds = item.get("json_kinds")
+        if isinstance(kinds, dict):
+            attrs["request_body_kinds"] = {
+                str(k): str(v)[:20] for k, v in kinds.items() if str(k) in names[:MAX_FIELDS]
+            }
     return Record(RecordType.API_OPERATION, asset, f"{method} {normalize_url(bare)}", NAME, attrs)
 
 
@@ -262,6 +316,7 @@ __all__ = [
     "body_fields",
     "digests",
     "entry",
+    "json_kinds",
     "load",
     "path_for",
     "records",

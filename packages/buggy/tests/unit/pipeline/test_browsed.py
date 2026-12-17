@@ -134,3 +134,50 @@ def test_nothing_browsed_changes_nothing(env) -> None:
     _pipeline(env).run()
     again = _pipeline(env).run()
     assert again["stages"]["urls"]["processed"] == 0
+
+
+def test_a_browsed_json_body_keeps_what_each_field_is_never_its_value() -> None:
+    body = json.dumps(
+        {
+            "url": "https://hooks.partner.test/in",
+            "active": True,
+            "count": 3,
+            "ratio": 1.5,
+            "tags": ["a"],
+            "owner": {"id": "3f2504e0-4f89-11d3-9a0c-0305e82c3301", "email": "al@corp.test"},
+            "password": "hunter2",
+            "note": "call me",
+            "when": "2024-01-01",
+            "nothing": None,
+        }
+    ).encode()
+    kinds = browsed.json_kinds("application/json; charset=utf-8", body)
+    assert kinds == {
+        "url": "uri",
+        "active": "boolean",
+        "count": "integer",
+        "ratio": "number",
+        "tags": "array",
+        "owner.id": "uuid",
+        "owner.email": "email",
+        "note": "string",
+        "when": "date",
+    }
+    assert browsed.json_kinds("text/plain", body) == {}
+    assert browsed.json_kinds("application/json", b"{not json") == {}
+    line = browsed.entry(
+        method="POST",
+        url="https://a.test/api/webhooks",
+        status=201,
+        response_type="application/json",
+        request_type="application/json",
+        body=body,
+        capture_id="c",
+        ts=1.0,
+    )
+    assert line is not None and line["json_kinds"] == kinds
+    written = json.dumps(line)
+    for value in ("hooks.partner.test", "hunter2", "al@corp.test", "call me", "3f2504e0"):
+        assert value not in written
+    (record,) = browsed.records([line])
+    assert record.attrs["request_body_kinds"] == kinds

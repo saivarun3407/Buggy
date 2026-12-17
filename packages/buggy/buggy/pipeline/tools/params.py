@@ -18,6 +18,12 @@ One parameter is one record, however many records it was seen in; the tools
 that reported those records are its ``sources``. ``hints`` are fixed rules on
 the name and the example value, nothing more. The example of a parameter that
 carries a credential is never stored.
+
+``kind`` is what the source says the value is, when it says so (a typed
+schema in an API description, the shape of a value in a browsed request):
+``integer``, ``number``, ``boolean``, ``array``, ``string``, ``uuid``,
+``email``, ``uri``, ``date``, ``date-time`` or ``enum:<an allowed value>``.
+The probe sweep builds requests the target's validation accepts from it.
 """
 
 from __future__ import annotations
@@ -80,8 +86,15 @@ _URL_NAMES = frozenset(
         "image_url",
         "fetch",
         "proxy",
+        "returnto",
+        "return_to",
+        "continue",
+        "goto",
+        "destination",
     }
 )
+#: A name with one of these words takes a URL too: ``callback_url``, ``redirectUri``, ``avatarLink``.
+_URL_WORDS = frozenset({"url", "uri", "href", "link", "callback", "webhook", "redirect", "goto"})
 _FILE_NAMES = frozenset({"file", "path", "filename", "template", "page", "include"})
 _AUTH_NAMES = frozenset({"token", "jwt", "session", "api_key", "key"})
 _WORD_BREAK = re.compile(r"[_\-.\s\[\]]+|(?<=[a-z0-9])(?=[A-Z])")
@@ -115,6 +128,7 @@ class _Seen:
     name: str
     example: str = ""
     path_id: bool = False
+    kind: str = ""
 
 
 @dataclass(slots=True)
@@ -123,6 +137,7 @@ class _Merged:
     examples: set[str] = field(default_factory=set)
     sources: set[str] = field(default_factory=set)
     path_id: bool = False
+    kind: str = ""
 
 
 def _leaf(name: str) -> str:
@@ -135,18 +150,23 @@ def _words(name: str) -> set[str]:
     return {word.lower() for word in _WORD_BREAK.split(name) if word}
 
 
-def hints_for(name: str, examples: Iterable[str] = (), *, path_id: bool = False) -> list[str]:
+def hints_for(
+    name: str, examples: Iterable[str] = (), *, path_id: bool = False, kind: str = ""
+) -> list[str]:
     """The fixed-rule hints of a parameter, in :data:`HINTS` order."""
     leaf = _leaf(name)
     plain = leaf.lower().replace("-", "_")
     words = _words(leaf)
     values = [value for value in examples if value]
     found = {
-        "id-like": path_id or _ID_NAME.match(leaf) is not None,
+        "id-like": path_id or _ID_NAME.match(leaf) is not None or kind == "uuid",
         "url-like": plain in _URL_NAMES
+        or bool(words & _URL_WORDS)
+        or kind == "uri"
         or any(value.lower().startswith(("http://", "https://")) for value in values),
-        "file-like": plain in _FILE_NAMES,
-        "numeric": bool(values) and all(_NUMBER.match(value) for value in values),
+        "file-like": plain in _FILE_NAMES and kind not in ("integer", "number"),
+        "numeric": (bool(values) and all(_NUMBER.match(value) for value in values))
+        or (not values and kind in ("integer", "number")),
         "auth-like": plain in _AUTH_NAMES or bool(words & _AUTH_NAMES),
     }
     return [hint for hint in HINTS if found[hint]]
@@ -264,14 +284,20 @@ def _from_operation(value: str, attrs: dict[str, Any]) -> Iterator[_Seen]:
             location = _IN.get(str(item.get("in") or "").lower())
             if location is not None:  # ``in: body`` names the body, not a field of it
                 yield _Seen(
-                    method, url, location, str(item.get("name") or ""), _scalar(item.get("example"))
+                    method,
+                    url,
+                    location,
+                    str(item.get("name") or ""),
+                    _scalar(item.get("example")),
+                    kind=str(item.get("kind") or ""),
                 )
         else:
             yield _Seen(method, url, "query", str(item))
     body = list(_schema_properties(attrs.get("request_body_schema")))
     body += [(str(name), "") for name in as_list_of(attrs.get("request_body_properties"))]
+    kinds = as_dict(attrs.get("request_body_kinds"))
     for name, example in body[:MAX_BODY_PROPERTIES]:
-        yield _Seen(method, url, "body", name, example)
+        yield _Seen(method, url, "body", name, example, kind=str(kinds.get(name) or ""))
     yield from _form_parameters(method, url, attrs.get("form"))
 
 
@@ -315,13 +341,14 @@ def extract(records: Iterable[StoredRecord | Mapping[str, Any]]) -> Iterator[Rec
             )
             entry.sources.update(tools)
             entry.path_id = entry.path_id or seen.path_id
+            entry.kind = entry.kind or seen.kind[:MAX_EXAMPLE]
             if seen.example:
                 entry.examples.add(seen.example)
     for key in sorted(merged):
         entry = merged[key]
         seen = entry.seen
         examples = sorted(entry.examples)
-        hints = hints_for(seen.name, examples, path_id=entry.path_id)
+        hints = hints_for(seen.name, examples, path_id=entry.path_id, kind=entry.kind)
         # The stored example is one that the hints were computed from.
         links = [e for e in examples if e.lower().startswith(("http://", "https://"))]
         example = (links or examples or [""])[0][:MAX_EXAMPLE]
@@ -340,6 +367,7 @@ def extract(records: Iterable[StoredRecord | Mapping[str, Any]]) -> Iterator[Rec
                 "example": example,
                 "sources": sorted(entry.sources),
                 "hints": hints,
+                **({"kind": entry.kind} if entry.kind else {}),
             },
         )
 

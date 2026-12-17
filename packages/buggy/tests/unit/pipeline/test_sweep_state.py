@@ -220,3 +220,118 @@ def test_new_state_runs_are_held_and_ordered_by_value() -> None:
     for step in plan:
         assert needs_run_approval(REGISTRY[step["probe"]], step["params"])
     assert set(sweep.STATE_PRIORITY) >= {"xss_stored", "xss_blind", "csrf"}
+
+
+def typed(name: str, kind: str, **kwargs) -> dict:
+    record = field(name, **kwargs)
+    record["attrs"]["kind"] = kind
+    return record
+
+
+class TestUrlFields:
+    """A body field that takes a URL (a webhook, an avatar to import) gets the SSRF check."""
+
+    HOOKS = "https://shop.test/api/webhooks"
+
+    @pytest.mark.parametrize(
+        "record",
+        [field("url", url=HOOKS, hints=["url-like"]), typed("target", "uri", url=HOOKS)],
+    )
+    def test_the_url_field_is_probed_in_an_otherwise_valid_body(self, record) -> None:
+        name = record["attrs"]["name"]
+        plan = by_probe(steps(record, typed("active", "boolean", url=self.HOOKS), identity="alice"))
+        (run,) = plan["ssrf"]
+        assert run["params"] == {
+            "url": self.HOOKS,
+            "method": "POST",
+            "identity": "alice",
+            "body": {name: sweep.URL_VALUE, "active": True},
+            "parameter": name,
+            "location": "json",
+        }
+        assert needs_run_approval(REGISTRY["ssrf"], run["params"])
+        # The value has to stay a URL: no injection payload goes into this field.
+        assert all(
+            r["params"].get("parameter") != name
+            for p, runs in plan.items()
+            if p != "ssrf"
+            for r in runs
+        )
+
+    def test_it_runs_before_the_budget_is_spent_on_text_fields(self) -> None:
+        notes = [field(f"note{n}", url=self.HOOKS) for n in range(8)]
+        plan = steps(*notes, field("callbackUrl", url=self.HOOKS, hints=["url-like"]), budget=2)
+        assert "ssrf" in {s["probe"] for s in plan}
+
+    def test_a_field_that_is_not_a_url_gets_none(self) -> None:
+        plan = steps(field("note", url=self.HOOKS), typed("count", "integer", url=self.HOOKS))
+        assert "ssrf" not in {s["probe"] for s in plan}
+
+
+class TestBodiesThatPassValidation:
+    def body(self, *records, **kwargs) -> dict:
+        plan = by_probe(steps(*records, budget=sweep.MAX_BUDGET, **kwargs))
+        return plan["mass_assignment"][0]["params"]["body"]
+
+    def test_a_typed_field_gets_a_value_of_its_type(self) -> None:
+        body = self.body(
+            typed("gift", "boolean"),
+            typed("count", "integer"),
+            typed("tags", "array"),
+            typed("contact", "email"),
+            typed("ref", "uuid"),
+            typed("site", "uri"),
+            typed("shipping", "enum:express"),
+            typed("note", "string"),
+        )
+        assert body == {
+            "gift": True,
+            "count": 1,
+            "tags": [],
+            "contact": "buggy@example.com",
+            "ref": "00000000-0000-4000-8000-000000000000",
+            "site": "https://example.com/",
+            "shipping": "express",
+            "note": "test",
+        }
+
+    def test_an_example_wins_over_the_kind(self) -> None:
+        assert self.body(typed("count", "integer", example="12")) == {"count": 12}
+
+    def test_a_field_that_names_an_object_gets_one_recon_saw(self) -> None:
+        product = "9b2f6c1e-1c2d-4e5f-8a9b-0c1d2e3f4a5b"
+        reached = [f"https://shop.test/api/products/{product}", "https://shop.test/api/carts/31"]
+        body = self.body(
+            typed("productId", "uuid", hints=["id-like"]),
+            field("cart_id", hints=["id-like"]),
+            field("couponId", hints=["id-like"]),
+            reached=reached,
+        )
+        # No coupon was seen anywhere: the field falls back to the name's guess.
+        assert body == {"productId": product, "cart_id": 31, "couponId": 1}
+
+    @pytest.mark.parametrize("kind", ["boolean", "array", "enum:express"])
+    def test_a_field_no_payload_fits_is_sent_but_not_probed(self, kind: str) -> None:
+        plan = steps(typed("mode", kind), field("note"), budget=sweep.MAX_BUDGET)
+        assert all(step["params"].get("parameter") != "mode" for step in plan)
+        assert all("mode" in step["params"]["body"] for step in plan if "body" in step["params"])
+
+    @pytest.mark.parametrize("kind", ["integer", "uuid", "email"])
+    def test_a_typed_scalar_gets_sqli_only(self, kind: str) -> None:
+        plan = steps(typed("ref", kind), budget=sweep.MAX_BUDGET)
+        assert {s["probe"] for s in plan} - {"mass_assignment", "xss_blind"} == {"sqli"}
+
+
+def test_a_templated_write_is_sent_to_a_real_object_or_not_planned() -> None:
+    record = field("displayName", url="https://shop.test/api/users/{userId}", method="PATCH")
+    out = sweep.plan_state_changing({"parameter": [record]})
+    assert out["steps"] == [] and out["unresolved"] == ["https://shop.test/api/users/{userId}"]
+    filled = [
+        {
+            "template": "https://shop.test/api/users/{userId}",
+            "url": "https://shop.test/api/users/u-77",
+        }
+    ]
+    out = sweep.plan_state_changing({"parameter": [record]}, filled=filled)
+    assert out["unresolved"] == []
+    assert {s["params"]["url"] for s in out["steps"]} == {"https://shop.test/api/users/u-77"}

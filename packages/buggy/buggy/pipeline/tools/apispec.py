@@ -155,18 +155,49 @@ def _deref(
     return (node if isinstance(node, dict) else {}), trail
 
 
+_FORMAT_KINDS = {
+    "uuid": "uuid",
+    "email": "email",
+    "uri": "uri",
+    "url": "uri",
+    "date": "date",
+    "date-time": "date-time",
+}
+_TYPE_KINDS = ("integer", "number", "boolean", "array", "string")
+
+
+def schema_kind(node: Any) -> str:
+    """What a (dereferenced) schema says its value is, as ``params`` names it; ``""`` if unsaid.
+
+    The type and format, or ``enum:<first allowed value>`` for a list of
+    strings. An allowed value is part of the contract, not an example: no
+    ``example`` or ``default`` is ever read.
+    """
+    node = as_dict(node)
+    allowed = node.get("enum")
+    if isinstance(allowed, list) and allowed and isinstance(allowed[0], str):
+        return f"enum:{allowed[0]}"[:80]
+    kind = node.get("type")
+    if isinstance(kind, list):  # OpenAPI 3.1: ["string", "null"]
+        kind = next((k for k in kind if k != "null"), None)
+    if kind == "string":
+        return _FORMAT_KINDS.get(str(node.get("format") or "").lower(), "string")
+    return kind if kind in _TYPE_KINDS else ""
+
+
 def _schema_names(
     spec: dict[str, Any],
     schema: Any,
     prefix: str,
     trail: tuple[str, ...],
     depth: int,
-    names: dict[str, None],
+    names: dict[str, str],
 ) -> bool:
     """Add the dotted name of every leaf property of ``schema``; whether it had any.
 
     The names are the ones ``params`` gives a JSON Schema: ``profile.age`` for
-    a nested object, ``items[].id`` for an array of objects.
+    a nested object, ``items[].id`` for an array of objects. Each maps to its
+    :func:`schema_kind`.
     """
     node, trail = _deref(spec, schema, trail)
     if not node or depth > _MAX_SCHEMA_DEPTH or len(names) >= _MAX_LIST:
@@ -180,21 +211,21 @@ def _schema_names(
     for name, child in as_dict(node.get("properties")).items():
         dotted = f"{prefix}.{name}" if prefix else str(name)
         if not _schema_names(spec, child, dotted, trail, depth + 1, names):
-            names.setdefault(dotted)
+            names.setdefault(dotted, schema_kind(_deref(spec, child, trail)[0]))
         found = True
     return found
 
 
 def _body_properties(
     spec: dict[str, Any], operation: dict[str, Any], parameters: list[Any]
-) -> list[str]:
-    """Property names of the request body an operation declares, references resolved.
+) -> dict[str, str]:
+    """Property names of the request body an operation declares, each with its kind.
 
     OpenAPI 3 keeps the schema under ``requestBody.content.<media type>``;
-    Swagger 2 in the parameter that is ``in: body``. Names only: an example or
-    a default in the schema is never copied.
+    Swagger 2 in the parameter that is ``in: body``. Names and types only: an
+    example or a default in the schema is never copied.
     """
-    names: dict[str, None] = {}
+    names: dict[str, str] = {}
     body, trail = _deref(spec, operation.get("requestBody"), ())
     content = as_dict(body.get("content"))
     for media in sorted(content, key=str):
@@ -203,7 +234,7 @@ def _body_properties(
         declared, trail = _deref(spec, parameter, ())
         if declared.get("in") == "body":
             _schema_names(spec, declared.get("schema"), "", trail, 0, names)
-    return list(names)[:_MAX_LIST]
+    return dict(list(names.items())[:_MAX_LIST])
 
 
 def openapi_operations(
@@ -233,15 +264,22 @@ def openapi_operations(
             if not isinstance(operation, dict):
                 continue
             own = as_list_of(operation.get("parameters"))
-            parameters = [
-                {
-                    "name": str(p.get("name")),
-                    "in": str(p.get("in")),
-                    "required": bool(p.get("required", False)),
-                }
-                for p in [*shared, *own]
-                if isinstance(p, dict) and p.get("name")
-            ][:_MAX_LIST]
+            parameters = []
+            for p in [_deref(spec, p, ())[0] for p in [*shared, *own]][:_MAX_LIST]:
+                if not p.get("name"):
+                    continue
+                # OpenAPI 3 types a parameter in its schema, Swagger 2 on the parameter.
+                kind = schema_kind(_deref(spec, p.get("schema"), ())[0] or p)
+                parameters.append(
+                    {
+                        "name": str(p.get("name")),
+                        "in": str(p.get("in")),
+                        "required": bool(p.get("required", False)),
+                        **({"kind": kind} if kind else {}),
+                        # An allowed value is a baseline the operation accepts.
+                        **({"example": kind[5:]} if kind.startswith("enum:") else {}),
+                    }
+                )
             body = operation.get("requestBody")
             body_types = (
                 sorted(body["content"])
@@ -251,6 +289,8 @@ def openapi_operations(
             security = operation.get("security")
             auth_required = bool(security) if security is not None else global_security
             url = normalize_url(f"{base}{path}")
+            properties = _body_properties(spec, operation, [*shared, *own])
+            kinds = {name: kind for name, kind in properties.items() if kind}
             operations.append(
                 Record(
                     type=RecordType.API_OPERATION,
@@ -266,9 +306,8 @@ def openapi_operations(
                         "tags": [str(t) for t in operation.get("tags") or []][:20],
                         "parameters": parameters,
                         "request_body_types": body_types,
-                        "request_body_properties": _body_properties(
-                            spec, operation, [*shared, *own]
-                        ),
+                        "request_body_properties": list(properties),
+                        **({"request_body_kinds": kinds} if kinds else {}),
                         "auth_required": auth_required,
                         "spec_url": spec_ref,
                         **(extra or {}),

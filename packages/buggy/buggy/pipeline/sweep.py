@@ -15,21 +15,32 @@ Only what cannot change state is planned:
   example the pipeline redacted);
 * only probes whose requests are read-only: ``sqli`` (no time payloads),
   ``xss_reflected``, ``ssti``, ``open_redirect``, ``path_traversal``, ``rfi``,
-  ``clickjacking``, ``cors`` and ``graphql_checks``. Probes that write, or that
+  ``ssrf``, ``clickjacking``, ``cors`` and ``graphql_checks``. Probes that write, or that
   need test accounts, are left to a run the operator approves
   (:func:`plan_state_changing`).
 
 Which probe a parameter gets is decided by its hints:
 
-==============  =====================================
-``file-like``   ``path_traversal``, ``rfi``
-``url-like``    ``open_redirect``, ``rfi``
-``id-like``     ``sqli``
-``numeric``     ``sqli``
+==============  =========================================================
+``file-like``   ``path_traversal``, ``rfi``, ``xss_reflected``
+``url-like``    ``ssrf``, ``open_redirect``, ``rfi``, ``xss_reflected``
+``id-like``     ``sqli``, ``xss_reflected``
+``numeric``     ``sqli``, ``xss_reflected``
 (none of them)  ``sqli``, ``xss_reflected``, ``ssti``
-==============  =====================================
+==============  =========================================================
 
-Every live service gets one ``cors`` run and every GraphQL endpoint one
+A URL that still has a placeholder (``/orders/{orderId}/invoice``, from an API
+description) cannot be requested as it is. Its placeholders are filled with an
+identifier seen in the same place in a concrete URL (recon's, or one a test
+account reached); a run whose placeholder nobody has a value for is not
+planned and is counted under ``unresolved``, never sent and called clean.
+
+A parameter with a hint gets ``xss_reflected`` as well: a typed value is echoed
+into pages as often as free text (a hidden ``next`` field, "page 3 of 9",
+"order 1042 not found").
+
+Every live service gets one ``cors`` run, as do the first API ``GET``
+endpoints (``MAX_SERVICES``), and every GraphQL endpoint one
 ``graphql_checks`` run. Pages that hold a state-changing form, and account
 and admin pages (``auth_surface``), get one ``clickjacking`` run each.
 
@@ -40,8 +51,9 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Iterable
 from typing import Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from buggy.findings.model import normalize_endpoint
 
@@ -52,7 +64,7 @@ MAX_BUDGET = 500
 #: name (``/api/users?id`` and ``/api/orders?id``) are each probed.
 MAX_URLS_PER_NAME = 2
 #: Probes that can inject a path segment (the others take only query/body/form).
-PATH_PROBES = frozenset({"path_traversal", "rfi", "open_redirect", "xss_reflected"})
+PATH_PROBES = frozenset({"path_traversal", "rfi", "open_redirect", "xss_reflected", "sqli"})
 #: A header or cookie name whose value is a credential is never probed, so a
 #: live session or login is never sent an injection payload. This is on top of
 #: the recon ``auth-like`` hint and a redacted example, which catch most; it
@@ -74,6 +86,7 @@ REDACTED = "<redacted>"
 PRIORITY: dict[str, int] = {
     "graphql_checks": 0,
     "path_traversal": 1,
+    "ssrf": 1,
     "rfi": 2,
     "sqli": 3,
     "ssti": 4,
@@ -83,11 +96,14 @@ PRIORITY: dict[str, int] = {
     "cors": 8,
 }
 TEXT_PROBES = ("sqli", "xss_reflected", "ssti")
+#: A valid value for a parameter that takes a URL (a reserved documentation host).
+URL_VALUE = "https://example.com/"
 #: A baseline value when recon saw the parameter without one.
 DEFAULT_VALUE = {
     "path_traversal": "index.html",
     "rfi": "index.html",
     "open_redirect": "/",
+    "ssrf": URL_VALUE,
     "sqli": "1",
 }
 
@@ -106,6 +122,141 @@ def _http_url(value: Any) -> str:
     return text if parts.scheme in ("http", "https") and parts.hostname else ""
 
 
+#: A path segment that is a placeholder, and one that is an object identifier.
+_PLACEHOLDER_SEGMENT = re.compile(r"^\{[^{}/]+\}$")
+_IDENTIFIER_SEGMENT = re.compile(
+    r"^(?:[0-9]+|[0-9a-f]{24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+    re.IGNORECASE,
+)
+#: Templated URLs named in the plan's ``unresolved`` list, at most.
+MAX_UNRESOLVED_LISTED = 20
+
+
+def _known_urls(records: dict[str, list[dict[str, Any]]]) -> list[str]:
+    """Every URL recon holds, concrete or not: where identifiers for a template are looked up."""
+    urls: list[str] = []
+    for kind in ("api_operation", "api_profile", "parameter", "url", "endpoint"):
+        for record in records.get(kind, []):
+            url = _http_url(_attrs(record).get("url")) or _http_url(record.get("value"))
+            if url:
+                urls.append(url)
+    return urls
+
+
+def _prefix(parts: Any, segments: list[str]) -> str:
+    return f"{parts.scheme}://{parts.netloc.lower()}{'/'.join(segments)}"
+
+
+def _bindings(urls: Iterable[Any], filled: Iterable[Any] = ()) -> dict[str, str]:
+    """``{URL up to a path segment: the identifier seen there}``; the first one seen wins.
+
+    ``filled`` are ``{"template", "url"}`` pairs (a test account's walk): the
+    value that stood in for the placeholder is taken whatever it looks like. In
+    ``urls`` only a segment that is an identifier (digits, a UUID, 24 hex) is.
+    """
+    found: dict[str, str] = {}
+    for pair in filled:
+        if not isinstance(pair, dict):
+            continue
+        template, url = _http_url(pair.get("template")), _http_url(pair.get("url"))
+        shape, parts = urlsplit(template).path.split("/"), urlsplit(url)
+        segments = parts.path.split("/")
+        if not template or not url or len(shape) != len(segments):
+            continue
+        for index, segment in enumerate(shape):
+            if _PLACEHOLDER_SEGMENT.match(segment) and segments[index]:
+                found.setdefault(_prefix(parts, segments[:index]), segments[index])
+    for raw in urls:
+        url = _http_url(raw)
+        parts = urlsplit(url)
+        segments = parts.path.split("/")
+        for index, segment in enumerate(segments):
+            if index > 1 and _IDENTIFIER_SEGMENT.match(segment):
+                found.setdefault(_prefix(parts, segments[:index]), segment)
+    return found
+
+
+def _resolve(url: str, keep: str, bindings: dict[str, str]) -> str | None:
+    """``url`` with its path placeholders filled from ``bindings``; ``None`` when one is unknown.
+
+    ``{keep}`` is left alone: it is the path parameter a probe injects into.
+    """
+    parts = urlsplit(url)
+    segments = parts.path.split("/")
+    for index, segment in enumerate(segments):
+        if not _PLACEHOLDER_SEGMENT.match(segment) or segment == "{" + keep + "}":
+            continue
+        value = bindings.get(_prefix(parts, segments[:index]))
+        if value is None:
+            return None
+        segments[index] = value
+    return urlunsplit(parts._replace(path="/".join(segments)))
+
+
+def _resolved(
+    steps: list[dict[str, Any]], bindings: dict[str, str]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """``(steps with a requestable URL, the templated URLs nobody had an identifier for)``."""
+    kept: list[dict[str, Any]] = []
+    missing: dict[str, None] = {}
+    for step in steps:
+        params = step["params"]
+        keep = str(params.get("parameter") or "") if params.get("location") == "path" else ""
+        url = _resolve(params["url"], keep, bindings)
+        if url is None:
+            missing.setdefault(params["url"].split("?", 1)[0])
+            continue
+        kept.append(step if url == params["url"] else {**step, "params": {**params, "url": url}})
+    return kept, list(missing)
+
+
+def _chosen(
+    steps: list[dict[str, Any]], priority: dict[str, int], budget: int
+) -> list[dict[str, Any]]:
+    """The first ``budget`` steps in running order.
+
+    The first run of every probe on every host comes before anyone's second,
+    and within one probe every endpoint's first input comes before any
+    endpoint's second, so a small budget is spread over the endpoints instead
+    of spent on the parameters of the first few. A probe of priority 0 is rare
+    and aimed at an input that names itself (a GraphQL endpoint, a field that
+    takes a URL, a quantity): all of its runs come first.
+    """
+    nth: dict[tuple[str, str], int] = defaultdict(int)
+    spread: list[tuple[int, int, dict[str, Any]]] = []
+    for index, step in enumerate(steps):
+        endpoint = (step["probe"], normalize_endpoint(step["params"]["url"]))
+        spread.append((nth[endpoint], index, step))
+        nth[endpoint] += 1
+    spread.sort(key=lambda row: row[:2])
+    turn: dict[tuple[str, str], int] = defaultdict(int)
+    ordered: list[tuple[int, int, str, int, dict[str, Any]]] = []
+    for index, (_nth, _index, step) in enumerate(spread):
+        key = (step["host"], step["probe"])
+        rank = priority[step["probe"]]
+        ordered.append((turn[key] if rank else 0, rank, step["host"], index, step))
+        turn[key] += 1
+    ordered.sort(key=lambda row: row[:4])
+    return [row[4] for row in ordered[:budget]]
+
+
+def _planned(
+    steps: list[dict[str, Any]],
+    priority: dict[str, int],
+    budget: int,
+    bindings: dict[str, str],
+) -> dict[str, Any]:
+    """Fill the templated URLs, order the runs, and apply the budget."""
+    steps, unresolved = _resolved(steps, bindings)
+    chosen = _chosen(steps, priority, budget)
+    return {
+        "steps": chosen,
+        "considered": len(steps),
+        "left_out": len(steps) - len(chosen),
+        "unresolved": unresolved[:MAX_UNRESOLVED_LISTED],
+    }
+
+
 def probes_for(hints: list[str]) -> tuple[str, ...]:
     """The read-only probes a query parameter with these hints gets; ``()`` for a credential."""
     if "auth-like" in hints:
@@ -114,12 +265,12 @@ def probes_for(hints: list[str]) -> tuple[str, ...]:
     if "file-like" in hints:
         chosen.append("path_traversal")
     if "url-like" in hints:
-        chosen.append("open_redirect")
+        chosen += ["ssrf", "open_redirect"]
     if "file-like" in hints or "url-like" in hints:
         chosen.append("rfi")
     if "id-like" in hints or "numeric" in hints:
         chosen.append("sqli")
-    return tuple(chosen) or TEXT_PROBES
+    return (*chosen, "xss_reflected") if chosen else TEXT_PROBES
 
 
 def _query_parameters(records: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -136,7 +287,12 @@ def _query_parameters(records: list[dict[str, Any]]) -> dict[str, list[dict[str,
             continue  # a parameter record's URL carries no query; anything else is not ours
         hints = [str(h) for h in attrs.get("hints") or [] if isinstance(h, str)]
         by_url[url].append(
-            {"name": name, "example": str(attrs.get("example") or ""), "hints": hints}
+            {
+                "name": name,
+                "example": str(attrs.get("example") or ""),
+                "hints": hints,
+                "kind": str(attrs.get("kind") or ""),
+            }
         )
     return by_url
 
@@ -219,6 +375,17 @@ def _with_siblings(url: str, parameters: list[dict[str, Any]], target: str, valu
     return f"{url}?{urlencode(pairs)}"
 
 
+def _baseline(parameter: dict[str, Any], probe: str) -> str:
+    """The valid value a run starts from: recon's example, else one of the parameter's kind."""
+    if parameter["example"]:
+        return parameter["example"]
+    value = KIND_VALUES.get(parameter.get("kind") or "")
+    # A file or URL probe starts from a file name or a URL whatever the type says.
+    if value not in (None, []) and probe not in ("path_traversal", "rfi", "open_redirect"):
+        return str(value).lower() if isinstance(value, bool) else str(value)
+    return DEFAULT_VALUE.get(probe, "test")
+
+
 def _reason(kind: str, parameter: dict[str, Any]) -> str:
     hints = parameter["hints"]
     return f"{kind} parameter {parameter['name']!r}" + (f" ({', '.join(hints)})" if hints else "")
@@ -245,7 +412,7 @@ def _parameter_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             for probe in probes_for(parameter["hints"]):
                 if not within_cap(url, parameter["name"], probe):
                     continue
-                value = parameter["example"] or DEFAULT_VALUE.get(probe, "test")
+                value = _baseline(parameter, probe)
                 steps.append(
                     {
                         "probe": probe,
@@ -317,6 +484,20 @@ def _endpoint_steps(records: list[dict[str, Any]], probe: str, cap: int, why: st
     ]
 
 
+def _api_reads(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The ``GET`` operations of an API, without a path placeholder: where ``cors`` matters.
+
+    A site's front page is often static while its API, on another path or
+    host, is what answers with ``Access-Control-Allow-*`` headers.
+    """
+    return [
+        record
+        for record in records
+        if str(_attrs(record).get("method") or "").upper() == "GET"
+        and "{" not in str(_attrs(record).get("url") or "")
+    ]
+
+
 def _form_writes(form: Any) -> bool:
     return isinstance(form, dict) and str(form.get("method") or "GET").upper() != "GET"
 
@@ -363,13 +544,22 @@ def _frame_steps(records: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any
 
 
 def plan(
-    records: dict[str, list[dict[str, Any]]], *, budget: int = DEFAULT_BUDGET
+    records: dict[str, list[dict[str, Any]]],
+    *,
+    budget: int = DEFAULT_BUDGET,
+    reached: Iterable[Any] = (),
+    filled: Iterable[Any] = (),
 ) -> dict[str, Any]:
     """The probe runs to make, in order, and how many were left out by the budget.
 
     Returns ``{"steps": [{"probe", "params", "host", "why"}], "considered": n,
-    "left_out": n}``. The first run of every probe on every host comes before
-    anyone's second, so a small budget still touches every host.
+    "left_out": n, "unresolved": [templated URL]}``. The first run of every
+    probe on every host comes before anyone's second, so a small budget still
+    touches every host.
+
+    ``reached`` (concrete URLs a test account reached) and ``filled`` (the
+    walk's ``{"template", "url"}`` pairs) give the identifiers that templated
+    URLs are filled with, on top of the ones in ``records``.
     """
     budget = max(0, min(int(budget), MAX_BUDGET))
     steps = _endpoint_steps(
@@ -377,17 +567,12 @@ def plan(
     )
     steps += _parameter_steps(records.get("parameter", []))
     steps += _endpoint_steps(records.get("http_service", []), "cors", MAX_SERVICES, "live service")
+    steps += _endpoint_steps(
+        _api_reads(records.get("api_operation", [])), "cors", MAX_SERVICES, "API endpoint"
+    )
     steps += _frame_steps(records)
-
-    turn: dict[tuple[str, str], int] = defaultdict(int)
-    ordered: list[tuple[int, int, str, int, dict[str, Any]]] = []
-    for index, step in enumerate(steps):
-        key = (step["host"], step["probe"])
-        ordered.append((turn[key], PRIORITY[step["probe"]], step["host"], index, step))
-        turn[key] += 1
-    ordered.sort(key=lambda row: row[:4])
-    chosen = [row[4] for row in ordered[:budget]]
-    return {"steps": chosen, "considered": len(steps), "left_out": len(steps) - len(chosen)}
+    bindings = _bindings([*reached, *_known_urls(records)], filled)
+    return _planned(steps, PRIORITY, budget, bindings)
 
 
 # ── runs that can change state: planned here, sent only after approval ──
@@ -396,6 +581,7 @@ DEFAULT_STATE_BUDGET = 15
 STATE_METHODS = ("POST", "PUT", "PATCH")
 #: Lower runs first.
 STATE_PRIORITY: dict[str, int] = {
+    "ssrf": 0,
     "numeric_boundary": 0,
     "mass_assignment": 1,
     "sqli": 2,
@@ -420,6 +606,21 @@ COMMAND_WORDS = frozenset({"host", "hostname", "ip", "domain", "cmd", "command",
 #: Fields a client should not be able to set; each must be refused or ignored.
 PRIVILEGED_FIELDS: dict[str, Any] = {"role": "admin", "isAdmin": True, "admin": True}
 _WORDS = re.compile(r"[A-Za-z][a-z0-9]*|[A-Z]+(?![a-z])")
+#: A value the server's validation accepts, by what the API description or a
+#: browsed request says the field is (``kind``, see ``pipeline/tools/params.py``).
+KIND_VALUES: dict[str, Any] = {
+    "integer": 1,
+    "number": 1,
+    "boolean": True,
+    "array": [],
+    "uuid": "00000000-0000-4000-8000-000000000000",
+    "email": "buggy@example.com",
+    "uri": "https://example.com/",
+    "date": "2024-01-01",
+    "date-time": "2024-01-01T00:00:00Z",
+}
+ENUM_KIND = "enum:"
+_ID_SUFFIX = re.compile(r"(?:[_-]?(?:id|uuid))$", re.IGNORECASE)
 
 
 def _name_words(name: str) -> set[str]:
@@ -427,19 +628,46 @@ def _name_words(name: str) -> set[str]:
     return {word.lower() for word in _WORDS.findall(name.split(".")[-1])}
 
 
-def _body_value(parameter: dict[str, Any]) -> Any:
-    """A plausible valid value for a body field: its example, else by what its name says."""
+def _known_id(name: str, bindings: dict[str, str]) -> str | None:
+    """An identifier recon saw for the collection a field refers to (``productId`` -> /products/…)."""
+    leaf = name.split(".")[-1].removesuffix("[]")
+    stem = _ID_SUFFIX.sub("", leaf).lower()
+    if not stem or stem == leaf.lower():
+        return None
+    for prefix in sorted(bindings):
+        if prefix.rsplit("/", 1)[-1].lower() in (stem, f"{stem}s", f"{stem}es"):
+            return bindings[prefix]
+    return None
+
+
+def _body_value(parameter: dict[str, Any], bindings: dict[str, str] | None = None) -> Any:
+    """A plausible valid value for a body field: its example, else by its kind and name.
+
+    A body the server's validation refuses tests nothing, so a field that
+    refers to an object gets an identifier recon saw for that collection, and a
+    typed field gets a value of its type.
+    """
     example = parameter["example"]
     if example and example != REDACTED:
         try:
             return int(example)
         except ValueError:
             return example
+    kind = parameter.get("kind") or ""
+    if kind.startswith(ENUM_KIND):
+        return kind[len(ENUM_KIND) :]
     hints, words = parameter["hints"], _name_words(parameter["name"])
+    known = _known_id(parameter["name"], bindings or {}) if "id-like" in hints else None
+    if known is not None and kind in ("", "string", "uuid", "integer"):
+        return int(known) if known.isdigit() and kind != "string" else known
+    if kind in KIND_VALUES:
+        return KIND_VALUES[kind]
     if "numeric" in hints or "id-like" in hints or words & QUANTITY_WORDS:
         return 1
     if words & COMMAND_WORDS:
         return "localhost"  # a value the feature accepts, so the probe has a working baseline
+    if "url-like" in hints:
+        return URL_VALUE  # "test" is refused by a URL field, and the whole body with it
     return "test"
 
 
@@ -489,7 +717,12 @@ def _body_operations(
             continue
         hints = [str(h) for h in attrs.get("hints") or [] if isinstance(h, str)]
         operations[(method, url, kind)].append(
-            {"name": name, "example": str(attrs.get("example") or ""), "hints": hints}
+            {
+                "name": name,
+                "example": str(attrs.get("example") or ""),
+                "hints": hints,
+                "kind": str(attrs.get("kind") or ""),
+            }
         )
     return operations
 
@@ -497,13 +730,20 @@ def _body_operations(
 def _field_probes(parameter: dict[str, Any]) -> tuple[str, ...]:
     """The state-changing probes one body field gets. A credential field gets none."""
     hints, words = parameter["hints"], _name_words(parameter["name"])
+    kind = parameter.get("kind") or ""
     if "auth-like" in hints or parameter["example"] == REDACTED or "[]" in parameter["name"]:
         return ()
+    if kind in ("boolean", "array") or kind.startswith(ENUM_KIND):
+        return ()  # no payload passes validation; the field still goes in the body
     if words & QUANTITY_WORDS:
         return ("numeric_boundary",)
+    if "url-like" in hints or kind == "uri":
+        # Most server-side fetches take their URL from a request body (a webhook, an
+        # import). The value has to stay a URL, so no other payload goes into it.
+        return ("ssrf",)
     if words & COMMAND_WORDS:
         return ("command_injection", "sqli")
-    if "numeric" in hints or "id-like" in hints:
+    if "numeric" in hints or "id-like" in hints or kind in ("integer", "number", "uuid", "email"):
         return ("sqli",)
     return ("sqli", "ssti", "xss_reflected", "xss_stored")
 
@@ -513,6 +753,8 @@ def plan_state_changing(
     *,
     budget: int = DEFAULT_STATE_BUDGET,
     identity: str = "",
+    reached: Iterable[Any] = (),
+    filled: Iterable[Any] = (),
 ) -> dict[str, Any]:
     """Probe runs on request bodies of write operations. Each needs the operator's approval.
 
@@ -522,16 +764,19 @@ def plan_state_changing(
     their examples or a value their name implies. Planned per operation: one
     ``mass_assignment`` run (JSON), one ``xss_blind`` run over its text fields,
     one ``csrf`` run when an ``identity`` is given; and per field
-    ``numeric_boundary`` (a business quantity), ``command_injection`` (a field
-    that names a host or a command) or the injection probes and ``xss_stored``.
+    ``numeric_boundary`` (a business quantity), ``ssrf`` (a field that
+    takes a URL), ``command_injection`` (a field that names a host or a
+    command) or the injection probes and ``xss_stored``.
 
     Nothing here is sent by planning. The caller hands each step to
     ``probe_run``, where a run that can change state is held until the
     operator approves that run. ``identity`` (a declared test account) is put
     on every step when given, because write operations usually need a login.
+    ``reached`` and ``filled`` are as for :func:`plan`.
     """
     budget = max(0, min(int(budget), MAX_BUDGET))
     steps: list[dict[str, Any]] = []
+    bindings = _bindings([*reached, *_known_urls(records)], filled)
     operations = _body_operations(records.get("parameter", []))
     for (method, url, kind), fields in sorted(operations.items()):
         fields = sorted(fields, key=lambda f: f["name"])
@@ -544,7 +789,7 @@ def plan_state_changing(
                 # label, a hidden field), so the server sees the form it sent.
                 body[parameter["name"]] = parameter["example"] or str(_body_value(parameter))
             else:
-                _put(body, parameter["name"], _body_value(parameter))
+                _put(body, parameter["name"], _body_value(parameter, bindings))
         if not body:
             continue
         host = urlsplit(url).netloc.lower()
@@ -604,15 +849,7 @@ def plan_state_changing(
                         "why": f"body field {parameter['name']!r} of {method} {urlsplit(url).path}",
                     }
                 )
-    turn: dict[tuple[str, str], int] = defaultdict(int)
-    ordered: list[tuple[int, int, str, int, dict[str, Any]]] = []
-    for index, step in enumerate(steps):
-        key = (step["host"], step["probe"])
-        ordered.append((turn[key], STATE_PRIORITY[step["probe"]], step["host"], index, step))
-        turn[key] += 1
-    ordered.sort(key=lambda row: row[:4])
-    chosen = [row[4] for row in ordered[:budget]]
-    return {"steps": chosen, "considered": len(steps), "left_out": len(steps) - len(chosen)}
+    return _planned(steps, STATE_PRIORITY, budget, bindings)
 
 
 # ── bug classes: the order they are tested in, and what tests each ──────
@@ -632,6 +869,7 @@ PROBE_CLASS: dict[str, str] = {
     "clickjacking": "misconfiguration",
     "csrf": "csrf",
     "ssrf_canary": "ssrf",
+    "ssrf": "ssrf",
     "open_redirect": "open_redirect",
     "numeric_boundary": "business_logic",
     "mass_assignment": "api",
@@ -652,7 +890,6 @@ CLASS_ORDER: tuple[str, ...] = (
 #: Why a class has no automatic check at all (it is left to the scanner or the agent stage).
 NO_AUTOMATIC_CHECK: dict[str, str] = {
     "auth_session": "needs a session token to tamper with, which only the agent stage handles",
-    "ssrf": "needs an input that makes the server fetch a URL, chosen by the agent stage",
     "crypto": "no automatic check exists; scanner results and the agent stage cover it",
     "info_exposure": "covered by the scanner's known issues, not by a probe",
 }
