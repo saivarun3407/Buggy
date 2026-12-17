@@ -198,8 +198,12 @@ def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
-def for_lead(lead: Mapping[str, Any]) -> list[str]:
-    """The skills to read before working one lead, most specific first (at most four)."""
+def lead_skills(lead: Mapping[str, Any]) -> list[str]:
+    """Every skill that fits a lead or a claim, most specific first; may be empty.
+
+    ``for_lead`` shows the first four. The rule on ``finding_submit`` takes the whole
+    list: a skill the lead listed must count as read for the claim made from it.
+    """
     found: list[str] = []
     source = _text(lead.get("source"))
     probe = source.split(":", 1)[1] if source.startswith("probe:") else _text(lead.get("probe"))
@@ -210,8 +214,12 @@ def for_lead(lead: Mapping[str, Any]) -> list[str]:
     found += [skill for pattern, skill in _PATHS if pattern.search(where)]
     cls = _text(lead.get("vuln_class")) or _text(lead.get("class"))
     found += CLASS_SKILLS.get(cls, ())
-    unique = list(dict.fromkeys(found))[:MAX_SKILLS]
-    return unique or [INDEX]
+    return list(dict.fromkeys(found))
+
+
+def for_lead(lead: Mapping[str, Any]) -> list[str]:
+    """The skills to read before working one lead, most specific first (at most four)."""
+    return lead_skills(lead)[:MAX_SKILLS] or [INDEX]
 
 
 def for_class(vuln_class: str) -> list[str]:
@@ -249,5 +257,6 @@ __all__ = [
     "all_names",
     "for_class",
     "for_lead",
+    "lead_skills",
     "for_technologies",
 ]

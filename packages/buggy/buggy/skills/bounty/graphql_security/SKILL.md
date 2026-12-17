@@ -39,9 +39,10 @@ Evidence: every finding cites the capture ids returned by the probe or by
 in-scope target with the same result). State-changing probes are held for the
 operator's approval on real programs.
 
-Proven in the lab: `packages/buggy/tests/lab/test_probes_find_known_bugs.py::test_graphql_probe_finds_introspection_suggestions_and_private_data`
-finds all three on DVGA; `::test_graphql_probe_does_not_flag_a_rest_endpoint` is the negative
-control.
+On a real target: introspection is usually off; field suggestions and the
+queries in the JS bundle rebuild enough of the schema. Data "returned
+without credentials" counts only with `markers` that belong to a declared
+account: public catalogue data is not a finding.
 
 ## 1. Discover & fingerprint
 

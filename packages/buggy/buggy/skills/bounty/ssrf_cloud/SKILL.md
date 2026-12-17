@@ -39,9 +39,9 @@ Evidence: every finding cites the capture ids returned by the probe or by
 in-scope target with the same result). State-changing probes are held for the
 operator's approval on real programs.
 
-Proven in the lab: `packages/buggy/tests/lab/test_probes_find_known_bugs.py::test_ssrf_probe_finds_profile_image_ssrf` finds Juice
-Shop's profile-image SSRF by callback; `::test_ssrf_probe_does_not_flag_an_endpoint_that_stores_text`
-is the negative control.
+On a real target: only the callback proves the fetch; an error message or
+a slow answer does not. Fetches are often queued (webhook tests, importers,
+link previews), so give `wait_seconds` room before you read `false`.
 
 ## 1. Scope gate (read first)
 

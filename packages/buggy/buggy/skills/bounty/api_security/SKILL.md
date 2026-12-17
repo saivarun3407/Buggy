@@ -40,9 +40,12 @@ Evidence: every finding cites the capture ids returned by the probe or by
 in-scope target with the same result). State-changing probes are held for the
 operator's approval on real programs.
 
-Proven in the lab: `packages/buggy/tests/lab/test_probes_find_known_bugs.py::test_mass_assignment_probe_finds_admin_registration`
-finds Juice Shop's admin registration; `::test_mass_assignment_probe_does_not_flag_an_ignored_field`
-is the negative control.
+On a real target: `true` needs the privileged value read back from a
+separate request (`readback_url`), not echoed in the write's own response;
+many APIs echo unknown fields and store nothing. Use field names the API
+itself uses (from its own responses, spec or JS), on a test account of yours.
+The `idor` probe takes raw header values; with the engagement's declared
+accounts use `authz_matrix_run` and `http_send` with `identity=` instead.
 
 ## 1. Build the API surface
 

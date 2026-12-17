@@ -27,6 +27,14 @@ def test_every_check_a_skill_names_exists() -> None:
     assert unknown == []
 
 
+def test_the_bounty_playbooks_do_not_lean_on_a_lab_app() -> None:
+    # A playbook is read on real programs: it may not name a lab app, its tests or its answers.
+    crutch = ("juice", "dvwa", "dvga", "crapi", "webgoat", "tests/lab", "in the lab")
+    for path in sorted((skill_library.SKILLS_ROOT / "bounty").glob("*/SKILL.md")):
+        text = path.read_text(encoding="utf-8").lower()
+        assert [word for word in crutch if word in text] == [], path.parent.name
+
+
 def test_a_misspelled_check_would_be_caught() -> None:
     known = buggy_checks.known_names()
     for typo in ("sql_injection", "xss_mutation", "recipe_verify"):
@@ -95,6 +103,45 @@ class TestReadBeforeSubmit:
         assert refused.startswith("BLOCKED") and "web-sql-injection" in refused
         asyncio.run(bridge.call("skill_get", {"name": "web-command-injection", "section": "prove"}))
         assert json.loads(asyncio.run(bridge.call("finding_submit", claim)))["ok"] is True
+
+    def test_the_skill_a_lead_listed_counts_for_the_finding_made_from_it(
+        self, tmp_path: Path
+    ) -> None:
+        # A reset-flow lead lists web-reset-password first; it is not an auth_session class
+        # skill, and reading it used to leave the finding refused until a second skill was read.
+        lead = {
+            "class": "auth_session",
+            "title": "Reset token is not bound to its account",
+            "endpoint": "https://a.test/api/password/reset",
+        }
+        listed = skill_map.for_lead(lead)
+        assert listed[0] == "web-reset-password"
+        assert listed[0] not in skill_map.for_class("auth_session")
+        bridge = self._bridge(tmp_path)
+        claim = {"finding_json": json.dumps(lead)}
+        refused = asyncio.run(bridge.call("finding_submit", claim))
+        assert refused.startswith("BLOCKED") and "name='web-reset-password'" in refused
+        asyncio.run(bridge.call("skill_get", {"name": listed[0], "section": "prove"}))
+        assert json.loads(asyncio.run(bridge.call("finding_submit", claim)))["ok"] is True
+
+    def test_every_skill_a_lead_lists_is_accepted_for_its_claim(self) -> None:
+        leads = [
+            {"class": "access_control", "endpoint": "https://a.test/admin/users/7/export"},
+            {"class": "business_logic", "endpoint": "https://a.test/checkout", "title": "coupon"},
+            {"class": "api", "source": "probe:idor", "endpoint": "https://a.test/graphql"},
+            {"class": "auth_session", "title": "OAuth callback, 2FA, session token, sign-up"},
+        ]
+        for lead in leads:
+            for skill in skill_map.for_lead(lead):
+                claim = {"finding_json": json.dumps(lead)}
+                assert agent_bridge.skill_refusal("finding_submit", claim, {skill}) is None, skill
+
+    def test_an_unrelated_skill_still_does_not_count(self, tmp_path: Path) -> None:
+        bridge = self._bridge(tmp_path)
+        lead = {"class": "auth_session", "endpoint": "https://a.test/api/password/reset"}
+        asyncio.run(bridge.call("skill_get", {"name": "web-sql-injection", "section": "prove"}))
+        refused = asyncio.run(bridge.call("finding_submit", {"finding_json": json.dumps(lead)}))
+        assert refused.startswith("BLOCKED")
 
     def test_a_claim_without_a_known_class_is_left_to_the_verifier(self, tmp_path: Path) -> None:
         bridge = self._bridge(tmp_path)

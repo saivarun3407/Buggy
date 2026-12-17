@@ -10,14 +10,14 @@
   {
    "name": "access-control-idor",
    "path": "bounty/access_control/SKILL.md",
-   "sha256": "a0ea4f58cbea46838707dddcc8e2961ecef86c7c933373bbefe224ee7398bc96",
-   "verified": "a0ea4f58cbea46838707dddcc8e2961ecef86c7c933373bbefe224ee7398bc96"
+   "sha256": "fbee9e8a6f975089a911864fef6777b0deb90f27b0b161d6ae64db80bf6400f6",
+   "verified": "fbee9e8a6f975089a911864fef6777b0deb90f27b0b161d6ae64db80bf6400f6"
   },
   {
    "name": "api-security-top10",
    "path": "bounty/api_security/SKILL.md",
-   "sha256": "5e0a2ca7e4197c5fe6e286f5a88f43cfc934ffe9245e65fa5637332bf288f864",
-   "verified": "5e0a2ca7e4197c5fe6e286f5a88f43cfc934ffe9245e65fa5637332bf288f864"
+   "sha256": "a2e5e2580e9968af3b819ebfba08b0b516b05225771d85c9d3b56b105a1862f6",
+   "verified": "a2e5e2580e9968af3b819ebfba08b0b516b05225771d85c9d3b56b105a1862f6"
   },
   {
    "name": "asvs-audit",
@@ -28,14 +28,14 @@
   {
    "name": "authn-session-takeover",
    "path": "bounty/authn_session/SKILL.md",
-   "sha256": "cb1f622bd1310e1aa5d44c84c19237530d955b0e1aba45ed3507d7dfcf592a43",
-   "verified": "cb1f622bd1310e1aa5d44c84c19237530d955b0e1aba45ed3507d7dfcf592a43"
+   "sha256": "3c643c3e4e31176f5fac1ac3fdcc80f0b0a52ecbb58a4232d24128267c22a30b",
+   "verified": "3c643c3e4e31176f5fac1ac3fdcc80f0b0a52ecbb58a4232d24128267c22a30b"
   },
   {
    "name": "business-logic-race",
    "path": "bounty/business_logic/SKILL.md",
-   "sha256": "0963f89a2571dbc927aca06995909f222803d5096695d164d5c5cf1903538263",
-   "verified": "0963f89a2571dbc927aca06995909f222803d5096695d164d5c5cf1903538263"
+   "sha256": "fc5cdc63b18e21cb0a542d610062e5fb2520971b92e6434e3b66e1b0e463794c",
+   "verified": "fc5cdc63b18e21cb0a542d610062e5fb2520971b92e6434e3b66e1b0e463794c"
   },
   {
    "name": "client-side-injection",
@@ -46,8 +46,8 @@
   {
    "name": "graphql-security",
    "path": "bounty/graphql_security/SKILL.md",
-   "sha256": "e422c43ef064a33f7098604dbbe6c470fbddffa8253f9797a81391b46fad3ace",
-   "verified": "e422c43ef064a33f7098604dbbe6c470fbddffa8253f9797a81391b46fad3ace"
+   "sha256": "b9b2add275f817b7bc5616c4aa5de0279d701ec8f358833b9363ec50241054c0",
+   "verified": "b9b2add275f817b7bc5616c4aa5de0279d701ec8f358833b9363ec50241054c0"
   },
   {
    "name": "llm-app-security",
@@ -76,8 +76,8 @@
   {
    "name": "ssrf-cloud-metadata",
    "path": "bounty/ssrf_cloud/SKILL.md",
-   "sha256": "78a15bfb08413501f3ae8b16eb6487172e7de2a348253128cc6d382a9124f0e2",
-   "verified": "78a15bfb08413501f3ae8b16eb6487172e7de2a348253128cc6d382a9124f0e2"
+   "sha256": "2aebfc296b8614376e4cdbfd3f7d1b4829117add39c83aa3677749605073766f",
+   "verified": "2aebfc296b8614376e4cdbfd3f7d1b4829117add39c83aa3677749605073766f"
   },
   {
    "name": "defensive-authenticated-surface-review",

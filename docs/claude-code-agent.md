@@ -120,14 +120,20 @@ the call (fail closed).
 The agent stage is up to three short Claude Code sessions instead of one long
 one (`buggy agent --attempts N`, `buggy hunt --agent-attempts N`). Before each,
 the launcher asks the bridge for the state (`python -m buggy.agent_bridge
---engagement X --status`: halt, calls used, open leads, as JSON). Another
-attempt starts, in a fresh session, only when the last one finished cleanly,
-leads are still open in `candidates_next`, attempts remain and the budget left
-gives the attempt at least 15 calls. Each attempt gets an even share of what is
-left; the bridge also caps a run at what the session's earlier attempts left.
-A later attempt's brief lists the open leads and says that earlier "cannot be
-done" conclusions were not proven by anything. A Claude Code failure (not
-signed in, usage limit) is not retried.
+--engagement X --status`: halt, calls used, open leads, and what the session
+that just ended added, as JSON). Another attempt starts, in a fresh session,
+only when the last one finished cleanly, attempts remain, the budget left gives
+the attempt at least 15 calls, and there is work: leads are still open in
+`candidates_next`, or the queue is empty and the last attempt still made
+progress on the hunt beyond it (it sent a request that produced a new capture,
+or filed a finding). An empty queue alone does not end the stage; an attempt
+that sent nothing new and filed nothing does. Each attempt gets an even share
+of what is left; the bridge also caps a run at what the session's earlier
+attempts left. A later attempt's brief lists the open leads (or, on an empty
+queue, sends it to the hunt beyond the queue and to what earlier attempts
+already ruled out) and says that earlier "cannot be done" conclusions were not
+proven by anything. A Claude Code failure (not signed in, usage limit) is not
+retried.
 
 ## The disprover
 
@@ -216,6 +222,16 @@ no target, offered with or without `--no-web`):
 
 - `skill_list` finds skills by words (`sql injection`, `jwt`, `cache`);
 - `skill_get` returns one whole skill.
+
+A third, `specialist_playbook`, returns the method of Buggy's own bounty
+specialist for one bug class (`access_control`, `api`, `business_logic`,
+`auth_session`, `graphql`, `ssrf`, `xss`): its rules for what counts as proof,
+its hunting lanes and its gateway tools, cut from the specialist's prompt under
+`packages/buggy/buggy/agents/prompts/bounty/` (about 2 500 characters; the
+parts that need a shell are left out). The built-in runtime gives each
+specialist its own agent; a Claude Code or Codex run is one agent, and the
+brief tells it to read the playbook once per class. It does not count as the
+class's skill for `finding_submit`.
 
 89 of them, one per web bug, were written from HackTricks' `/pentesting-web`
 section and live under

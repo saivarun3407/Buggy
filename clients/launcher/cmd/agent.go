@@ -33,8 +33,9 @@ import (
 // internal addresses and URLs that carry the target's data.
 //
 // The stage is several short attempts, not one long one (agent_runs.go): when
-// an attempt ends with calls left and leads still open, a fresh session starts
-// with those leads. Then a disprover session argues each agent-made finding is
+// an attempt ends with calls left and leads still open, or with the queue empty
+// but the hunt beyond it still turning things up, a fresh session carries on.
+// Then a disprover session argues each agent-made finding is
 // false before the run is finalized.
 const (
 	agentAuto    = "auto"
@@ -80,12 +81,14 @@ const claudePrompt = "Call the engagement_brief tool of the buggy server, then c
 	"describes beyond the queue, until a tool tells you the call budget is used or to stop, " +
 	"then give your final summary."
 
-// claudeContinuePrompt starts a later attempt: the brief lists the open leads.
+// claudeContinuePrompt starts a later attempt: the brief lists the open leads,
+// or says the queue is empty and where the hunt beyond it carries on.
 const claudeContinuePrompt = "Call the engagement_brief tool of the buggy server. This is a " +
-	"later attempt in a fresh session: the brief lists the leads an earlier attempt left open " +
-	"and says that its 'cannot be done' conclusions are unproven. Carry on with those leads " +
-	"using only that server's tools, then with the hunt the brief describes beyond the queue, " +
-	"until a tool tells you the call budget is used or to stop, then give your final summary."
+	"later attempt in a fresh session: the brief lists the leads an earlier attempt left open, " +
+	"if any, and says that its 'cannot be done' conclusions are unproven. Carry on with those " +
+	"leads using only that server's tools, then with the hunt the brief describes beyond the " +
+	"queue (it is the whole job when the queue is empty), until a tool tells you the call " +
+	"budget is used or to stop, then give your final summary."
 
 // skepticPrompt starts the disprover; it has no web and no tool that sends a request.
 const skepticPrompt = "Call the engagement_brief tool of the buggy server: it lists agent-made " +

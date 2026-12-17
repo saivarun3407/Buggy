@@ -39,9 +39,14 @@ Evidence: every finding cites the capture ids returned by the probe or by
 in-scope target with the same result). State-changing probes are held for the
 operator's approval on real programs.
 
-Proven in the lab: `packages/buggy/tests/lab/test_probes_find_known_bugs.py::test_idor_probe_finds_basket_idor` finds Juice Shop's
-basket IDOR; `::test_idor_probe_does_not_flag_a_rejected_identity` is the negative control;
-DVGA's private pastes are found by `::test_graphql_probe_finds_introspection_suggestions_and_private_data`.
+On a real target: the `idor` probe takes raw header values, so it is for
+credentials you hold as text. With the engagement's declared accounts
+(`identities_list`) you never hold a session: use `authz_matrix_run` for the
+reads (every URL as every identity and as nobody) and `http_send` with
+`identity=` or a two-identity recipe for the rest. Take object ids from the
+owner's own responses (ids are usually UUIDs or opaque, not guessable), and
+count a response only when it carries the owner's marker: a 200 with an empty
+or generic body, or a soft 404, is not access.
 
 ## 1. Build the access matrix
 

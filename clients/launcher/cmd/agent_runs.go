@@ -19,9 +19,12 @@ import (
 //  1. Ask the bridge for the engagement's state (`--status`): halted or not,
 //     the tool-call budget, how many leads are still open.
 //  2. Run attempt 1 with its share of the budget. After each attempt ask again;
-//     start another attempt in a fresh session while leads are open, calls are
-//     left and attempts remain (nextAttempt). A later attempt's brief lists
-//     the open leads and says earlier "cannot be done" conclusions are unproven.
+//     start another attempt in a fresh session while calls are left, attempts
+//     remain, and either leads are open or the attempt that just ended still
+//     found something new (nextAttempt): the brief tells the agent to hunt
+//     beyond the queue, so an empty queue alone does not end the stage. A later
+//     attempt's brief lists the open leads and says earlier "cannot be done"
+//     conclusions are unproven.
 //  3. If agent-made findings were verified, run the disprover (--role skeptic),
 //     which can only read evidence and record a verdict per finding.
 //
@@ -55,7 +58,20 @@ type stageStatus struct {
 	// Recorded is the agent-runs line written for the record passed in.
 	Recorded    *runCounts `json:"recorded"`
 	RecordError string     `json:"record_error"`
+	// Progress is what the run of that record added. A bridge that does not
+	// report it reads as no progress: the stage then ends on an empty queue.
+	Progress runProgress `json:"progress"`
 }
+
+// runProgress is what one attempt added that no earlier run had: captures of
+// requests it sent, and claims it filed with finding_submit.
+type runProgress struct {
+	Run         string `json:"run"`
+	NewCaptures int    `json:"new_captures"`
+	Submitted   int    `json:"submitted"`
+}
+
+func (p runProgress) any() bool { return p.NewCaptures > 0 || p.Submitted > 0 }
 
 // runCounts are a run's calls; the recorded line uses the same names
 // (tool_calls there, calls in the status's run list).
@@ -153,14 +169,26 @@ func nextAttempt(st stageStatus, statusErr, runErr error, done, attempts int) (s
 		return 0, fmt.Sprintf("all %d attempts were used", attempts)
 	case st.OpenLeads == 0 && len(st.Errors) > 0:
 		return 0, "the open leads could not be listed"
-	case st.OpenLeads == 0:
-		return 0, "no lead is left open"
+	case st.OpenLeads == 0 && !st.Progress.any():
+		// The hunt beyond the queue goes on only while it turns something up.
+		return 0, "no lead is left open and the last attempt sent no new request and filed no finding"
 	}
 	share = attemptShare(st.CallsLeft, attempts-done)
 	if share < minAttemptCalls {
 		return 0, fmt.Sprintf("the tool-call budget is spent (%d left)", st.CallsLeft)
 	}
 	return share, ""
+}
+
+// attemptLine tells the operator why a later attempt starts.
+func attemptLine(attempt, attempts, share int, st stageStatus) string {
+	why := fmt.Sprintf("%d lead(s) still open", st.OpenLeads)
+	if st.OpenLeads == 0 {
+		why = fmt.Sprintf("the lead queue is empty, but the last attempt was still finding things beyond it (%d new capture(s), %d finding(s) filed)",
+			st.Progress.NewCaptures, st.Progress.Submitted)
+	}
+	return fmt.Sprintf("Attempt %d of %d: %s and %d tool calls left; a fresh session gets %d of them.",
+		attempt, attempts, why, st.CallsLeft, share)
 }
 
 // skepticShare is the disprover's call cap for n findings.
@@ -337,8 +365,7 @@ func runAgentSessions(c *compose.Compose, slug string, opts agentStageOptions) s
 		run := claudeRun{Role: roleAgent, RunID: runID, Session: session, Attempt: attempt,
 			Attempts: attempts, Share: share, Web: opts.Web, Driver: opts.Driver}
 		if attempt > 1 {
-			ui.Info(fmt.Sprintf("Attempt %d of %d: %d lead(s) still open and %d tool calls left; a fresh session gets %d of them.",
-				attempt, attempts, st.OpenLeads, st.CallsLeft, share))
+			ui.Info(attemptLine(attempt, attempts, share, st))
 		}
 		out := runSession(c, slug, run, records)
 		if out.runErr != nil {

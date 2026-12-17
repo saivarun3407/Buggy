@@ -37,9 +37,11 @@ Evidence: every finding cites the capture ids returned by the probe or by
 in-scope target with the same result). State-changing probes are held for the
 operator's approval on real programs.
 
-Proven in the lab: `packages/buggy/tests/lab/test_probes_find_known_bugs.py::test_boundary_probe_finds_negative_quantity` finds Juice
-Shop's negative-quantity basket item; `::test_boundary_probe_does_not_flag_a_validated_field`
-is the negative control.
+On a real target: `true` needs the bad value read back from the stored
+object (cart, order, balance), not only a 2xx on the write. Money and
+quantity checks are often enforced one step later (at checkout or
+settlement), so follow the value to the step where it is used before you
+call it accepted, and before you call it rejected.
 
 ## 1. Reconstruct intent
 

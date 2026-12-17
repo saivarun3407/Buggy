@@ -65,7 +65,14 @@ func TestNextAttempt(t *testing.T) {
 		{name: "leads open and calls left", st: open, done: 1, want: 100},
 		{name: "last attempt gets the rest", st: open, done: 2, want: 200},
 		{name: "all attempts used", st: open, done: 3, why: "all 3 attempts"},
-		{name: "nothing left open", st: stageStatus{CallsLeft: 200}, done: 1, why: "no lead is left open"},
+		{name: "nothing left open and nothing new", st: stageStatus{CallsLeft: 200}, done: 1, why: "no lead is left open"},
+		{name: "queue empty, new captures", st: stageStatus{CallsLeft: 200, Progress: runProgress{NewCaptures: 9}}, done: 1, want: 100},
+		{name: "queue empty, a finding filed", st: stageStatus{CallsLeft: 200, Progress: runProgress{Submitted: 1}}, done: 2, want: 200},
+		{name: "queue empty, progress, budget spent", st: stageStatus{CallsLeft: 20, Progress: runProgress{NewCaptures: 9}}, done: 1, why: "budget is spent"},
+		{name: "queue empty, progress, attempts used", st: stageStatus{CallsLeft: 200, Progress: runProgress{NewCaptures: 9}}, done: 3, why: "all 3 attempts"},
+		{name: "queue empty, progress, halted", st: stageStatus{Halted: true, CallsLeft: 200, Progress: runProgress{NewCaptures: 9}}, done: 1, why: "halted"},
+		{name: "queue empty, progress, claude failed", st: stageStatus{CallsLeft: 200, Progress: runProgress{NewCaptures: 9}}, runErr: errors.New("exit 1"), done: 1, why: "did not finish"},
+		{name: "queue empty, progress, leads unknown", st: stageStatus{CallsLeft: 200, Errors: []string{"capture down"}, Progress: runProgress{NewCaptures: 9}}, done: 1, why: "could not be listed"},
 		{name: "leads unknown", st: stageStatus{CallsLeft: 200, Errors: []string{"capture down"}}, done: 1, why: "could not be listed"},
 		{name: "budget spent", st: stageStatus{CallsLeft: 20, OpenLeads: 3}, done: 1, why: "budget is spent"},
 		{name: "halted", st: stageStatus{Halted: true, CallsLeft: 200, OpenLeads: 3}, done: 1, why: "halted"},
@@ -159,6 +166,84 @@ func TestAgentSessions_NoAgentFindingsNoDisprover(t *testing.T) {
 	}
 	if len(rec.runs) != 1 || rec.runs[0].Role != roleAgent {
 		t.Errorf("runs: %+v", rec.runs)
+	}
+}
+
+// A hardened target: recon queued nothing, so the whole stage is the hunt
+// beyond the queue. It goes on while each attempt turns something up and ends
+// at the first attempt that does not.
+func TestAgentSessions_AnEmptyQueueDoesNotEndTheStageWhileTheHuntMakesProgress(t *testing.T) {
+	stackHome(t)
+	rec := fakeStage(t, []stageStatus{
+		{BudgetTotal: 300, CallsLeft: 300}, // before: no lead
+		{BudgetTotal: 300, CallsUsed: 100, CallsLeft: 200, Progress: runProgress{NewCaptures: 40}},      // after 1
+		{BudgetTotal: 300, CallsUsed: 130, CallsLeft: 170, Progress: runProgress{}},                     // after 2: nothing new
+		{BudgetTotal: 300, CallsUsed: 130, CallsLeft: 170, Progress: runProgress{NewCaptures: 1 << 10}}, // never asked for
+	})
+	if got := runAgentSessions(huntCompose(false), "acme", agentStageOptions{Attempts: 3}); got != "nothing" {
+		t.Errorf("disprover = %q", got)
+	}
+	if len(rec.runs) != 2 || rec.runs[1].Attempt != 2 || rec.runs[1].Share != 100 {
+		t.Fatalf("want attempt 2 with 100 calls and no attempt 3, got %+v", rec.runs)
+	}
+}
+
+func TestAgentSessions_AnEmptyQueueHuntUsesTheWholeBudgetOverTheAttempts(t *testing.T) {
+	stackHome(t)
+	going := runProgress{NewCaptures: 30, Submitted: 1}
+	rec := fakeStage(t, []stageStatus{
+		{BudgetTotal: 300, CallsLeft: 300},
+		{BudgetTotal: 300, CallsUsed: 100, CallsLeft: 200, Progress: going},
+		{BudgetTotal: 300, CallsUsed: 200, CallsLeft: 100, Progress: going},
+		{BudgetTotal: 300, CallsUsed: 300, CallsLeft: 0, Progress: going},
+	})
+	runAgentSessions(huntCompose(false), "acme", agentStageOptions{Attempts: 3})
+	shares := []int{}
+	for _, run := range rec.runs {
+		shares = append(shares, run.Share)
+	}
+	if !slices.Equal(shares, []int{100, 100, 100}) {
+		t.Errorf("want three attempts of 100 calls, got %v", shares)
+	}
+}
+
+// Without the attempts cap the loop still ends: a progressing hunt stops when
+// what is left is too small for a session.
+func TestAgentSessions_AProgressingHuntEndsWhenTheBudgetIsSpent(t *testing.T) {
+	stackHome(t)
+	going := runProgress{NewCaptures: 5}
+	rec := fakeStage(t, []stageStatus{
+		{BudgetTotal: 60, CallsLeft: 60},
+		{BudgetTotal: 60, CallsUsed: 50, CallsLeft: 10, Progress: going},
+	})
+	runAgentSessions(huntCompose(false), "acme", agentStageOptions{Attempts: 50})
+	if len(rec.runs) != 1 {
+		t.Errorf("an attempt started on a spent budget: %+v", rec.runs)
+	}
+}
+
+func TestAttemptLine_SaysWhyALaterAttemptStarts(t *testing.T) {
+	open := attemptLine(2, 3, 100, stageStatus{OpenLeads: 4, CallsLeft: 200})
+	if !strings.Contains(open, "4 lead(s) still open") || !strings.Contains(open, "gets 100") {
+		t.Errorf("open leads: %q", open)
+	}
+	empty := attemptLine(2, 3, 100, stageStatus{CallsLeft: 200, Progress: runProgress{NewCaptures: 7, Submitted: 2}})
+	if !strings.Contains(empty, "queue is empty") || !strings.Contains(empty, "7 new capture(s), 2 finding(s) filed") {
+		t.Errorf("empty queue: %q", empty)
+	}
+}
+
+func TestParseStatus_ReadsTheRunsProgressAndAnOlderBridgeReadsAsNone(t *testing.T) {
+	st, err := parseStatus([]byte(`{"calls_left": 200, "open_leads": 0, "progress": {"run": "r1", "new_captures": 3, "submitted": 1}}`))
+	if err != nil || st.Progress.NewCaptures != 3 || st.Progress.Submitted != 1 || !st.Progress.any() {
+		t.Errorf("got %+v, %v", st.Progress, err)
+	}
+	old, err := parseStatus([]byte(`{"calls_left": 200, "open_leads": 0}`))
+	if err != nil || old.Progress.any() {
+		t.Errorf("a status without progress must read as none: %+v, %v", old.Progress, err)
+	}
+	if share, why := nextAttempt(old, nil, nil, 1, 3); share != 0 || !strings.Contains(why, "no lead is left open") {
+		t.Errorf("an older bridge keeps the old stop: (%d, %q)", share, why)
 	}
 }
 

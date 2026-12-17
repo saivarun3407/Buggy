@@ -81,6 +81,7 @@ CODEX_ACTOR = "codex"
 CODEX_SKEPTIC_ACTOR = "codex-skeptic"
 LLM_SKEPTIC_ACTOR = "litellm-skeptic"
 BRIEF_TOOL = "engagement_brief"
+PLAYBOOK_TOOL = "specialist_playbook"
 RESEARCH_TOOL = "research_fetch"
 CHALLENGE_TOOL = "finding_challenge"
 #: The same call this many times in a row is withheld (the built-in loop guard's rule).
@@ -107,6 +108,20 @@ ROLES = {"agent": ROLE, "skeptic": SKEPTIC}
 SKEPTIC_MAX_CALLS = 60
 #: Leads or findings listed in a brief or a status, at most.
 MAX_SHOWN = 12
+
+#: Bug class -> the built-in bounty specialist whose prompt holds its method. The
+#: built-in runtime gives each specialist its own agent; an agent on this bridge is
+#: one generalist, so it reads the method per class with ``specialist_playbook``.
+CLASS_SPECIALIST = {
+    "access_control": "api_security",
+    "api": "api_security",
+    "business_logic": "business_logic",
+    "auth_session": "authn_session",
+    "graphql": "graphql_security",
+    "ssrf": "ssrf_cloud",
+    "xss": "clientside_security",
+}
+SPECIALIST_PROMPTS = Path(__file__).resolve().parent / "agents" / "prompts" / "bounty"
 
 #: The launcher's per-run settings (all optional; a hand-started bridge has none).
 RUN_ID_ENV = "BUGGY_AGENT_RUN_ID"
@@ -137,8 +152,10 @@ _RULES = (
     "1. Orient: read recon_summary and the lead's own recon before you send anything (at most "
     "six calls); do not re-scan what recon already covered. candidates_next hands you the next "
     "lead to prove.\n"
-    "2. Test the lead's bug class: read its skill first (below), then plan the one check that "
-    "would show the bug.\n"
+    "2. Test the lead's bug class: read its skill first (below) and, once per class, "
+    "specialist_playbook (access_control, api, business_logic, auth_session, graphql, ssrf, "
+    "xss): what counts as proof for that class and its hunting lanes. Then plan the one check "
+    "that would show the bug.\n"
     "3. Prove it with a control: run a probe (probe_run), or describe the check as a recipe "
     "(recipe_check then recipe_run) with at least one baseline control condition, so the "
     "attack result is read against a request that should NOT trigger. Prefer these to raw "
@@ -153,7 +170,8 @@ _RULES = (
     "The queue is where you start, not where you stop: its leads come from scanners and recon "
     "ranking, and on a hardened target the bugs that pay are not in it. When candidates_next "
     "is empty, or only info leads on headers, banners or cookie flags are left, hunt from the "
-    "surface yourself, highest value first:\n"
+    "surface yourself, highest value first (specialist_playbook access_control before b and "
+    "c, business_logic before d, auth_session before e):\n"
     "a. Map who and what: identities_list (accounts, roles, what each owns), then recon_query "
     "for api_operation, endpoint, parameter and auth_surface records, narrowed with contains= "
     "(id, user, account, org, tenant, admin, role, invite, export, upload, webhook, payment, "
@@ -389,6 +407,14 @@ def continuation_note(attempt: int, attempts: int, leads: list[dict[str, Any]], 
         "(another parameter, another identity, another payload family from the skill). "
         "Findings already verified stay verified; do not redo them.",
     ]
+    if not total:
+        lines.append(
+            "The queue is empty, so this attempt is the hunt beyond it (steps a to f above). "
+            "First read what the earlier attempts left: facts_list and leads_ruled_out (checks "
+            "already made: do not repeat one against the same request and identity), "
+            "findings_list, recipe_list. Then take the steps and the parts of the surface "
+            "they did not reach, state-changing and multi-step flows first."
+        )
     if leads:
         lines.append("Open leads (claim them with candidates_next):")
         for lead in leads[:MAX_SHOWN]:
@@ -437,6 +463,59 @@ def _technology_note(control: Path, engagement: str) -> str:
     return note
 
 
+def _block(text: str, tag: str) -> str:
+    """The body of ``<TAG>...</TAG>`` in a specialist prompt ("" when it has none)."""
+    start, end = text.find(f"<{tag}>"), text.find(f"</{tag}>")
+    return text[start + len(tag) + 2 : end].strip() if 0 <= start < end else ""
+
+
+def playbook(bug_class: str) -> str:
+    """The built-in specialist's method for a bug class, cut to what a bridge agent can use.
+
+    Its rules (what counts as proof), its hunting lanes and its gateway tools. The
+    specialist's identity, its shell and scanner tools and its hand-back states are
+    left out: this agent has no shell and reports through the brief.
+    """
+    wanted = bug_class.strip().lower()
+    name = CLASS_SPECIALIST.get(wanted)
+    try:
+        text = (SPECIALIST_PROMPTS / f"{name}.md").read_text(encoding="utf-8") if name else ""
+    except OSError:
+        text = ""
+    rules, lanes = _block(text, "CRITICAL_RULES"), _block(text, "HUNTING_LANES")
+    if not rules or not lanes:
+        return json.dumps(
+            {
+                "error": f"no specialist playbook for class {wanted!r}; read its skill instead",
+                "classes": sorted(CLASS_SPECIALIST),
+            }
+        )
+    # The first part of the environment is the gateway tools; the rest needs a shell.
+    tools = _block(text, "ENVIRONMENT").split("\n## ")[0].removeprefix("## ")
+    return (
+        f"[Buggy specialist playbook for {wanted} ({name}): the method of Buggy's own "
+        "specialist for this class. Reference for this run, under the brief's rules: a step "
+        "that needs a tool this server does not list (a shell, a cracker, a scanner) or a "
+        "token you never hold is not available here; do the rest.]\n\n"
+        f"## Rules\n{rules}\n\n## Hunting lanes\n{lanes.replace('## ', '### ')}\n\n## {tools}\n"
+    )
+
+
+def playbook_tool() -> Any:
+    """``specialist_playbook`` as an agent tool (read-only: a file of this package)."""
+    from langchain_core.tools import tool  # noqa: PLC0415
+
+    @tool
+    async def specialist_playbook(bug_class: str) -> str:
+        """How Buggy's own specialist hunts one bug class: the rules for what counts as proof,
+        the hunting lanes, and the tools that give the evidence. Call it once before working a
+        lead or a hunt step of class access_control, api, business_logic, auth_session, graphql,
+        ssrf or xss. Read-only; it does not replace the class's skill for finding_submit."""
+        return playbook(bug_class)
+
+    return specialist_playbook
+
+
 #: The disprover's tools: read-only, plus its verdict. Nothing here sends a request.
 _SKEPTIC_CAPTURE_TOOLS = ("finding_get", "findings_list", "http_capture")
 _SKEPTIC_RECON_TOOLS = ("recon_summary", "recon_query", "recon_record", "recon_assets")
@@ -464,6 +543,8 @@ def tool_table(role: str = ROLE) -> dict[str, Any]:
                 table[name] = getattr(stack_mcp, name)
     else:
         table = {tool.name: tool for tool in stack_mcp.stack_mcp_tools()}
+        if table:  # the specialists' method, for an agent that has the tools to follow it
+            table[PLAYBOOK_TOOL] = playbook_tool()
         if web_enabled():
             table[research_fetch.name] = research_fetch
     # The skill files: read-only, no network, so they are offered with or without the web.
@@ -536,6 +617,45 @@ def session_calls(lines: list[dict[str, Any]], session: str) -> int:
     if not session:
         return 0
     return sum(1 for line in lines if line.get("session") == session and line.get("role") == ROLE)
+
+
+#: Tools whose answer names the captures of requests that call itself sent.
+SENDING_TOOLS = frozenset(
+    {
+        "http_send",
+        "http_replay",
+        "probe_run",
+        "recipe_run",
+        "browser_recipe_run",
+        "authz_matrix_run",
+        "surface_crawl",
+    }
+)
+
+
+def run_progress(lines: list[dict[str, Any]], run: str) -> dict[str, Any]:
+    """What a run added: captures of requests it sent that no earlier run had, claims it filed.
+
+    The launcher starts another attempt on an empty lead queue only while this is
+    not zero, so a session that sent nothing new and claimed nothing ends the stage.
+    """
+    seen: set[str] = set()
+    new: set[str] = set()
+    submitted = 0
+    started = False
+    for line in lines:
+        ids = [str(i) for i in line.get("captures") or []]
+        if line.get("run") != run:
+            if not started:
+                seen.update(ids)
+            continue
+        started = True
+        if line.get("status") != "ok":
+            continue
+        if line.get("tool") in SENDING_TOOLS:
+            new.update(i for i in ids if i not in seen)
+        submitted += line.get("tool") == "finding_submit"
+    return {"run": run, "new_captures": len(new), "submitted": submitted}
 
 
 def run_budget(total: int, share: int, used: int) -> int:
@@ -741,7 +861,12 @@ def skill_refusal(name: str, args: dict[str, Any], read: set[str]) -> str | None
         str(claim.get("class") or claim.get("vuln_class") or "") if isinstance(claim, dict) else ""
     )
     needed = skill_map.for_class(vuln_class)
-    if not needed or read & set(needed):
+    if not needed:
+        return None
+    # The skills candidates_next listed for the lead (its probe's, the ones its endpoint
+    # and description point to) count too: they are what the agent was told to read.
+    needed = list(dict.fromkeys([*skill_map.lead_skills(claim), *needed]))
+    if read & set(needed):
         return None
     return (
         f"BLOCKED: before submitting a {vuln_class} finding, read how this class is proven and "
@@ -787,6 +912,8 @@ def status(
     used = session_calls(lines, session)
     count, leads, lead_error = open_leads(fetch, engagement)
     findings, finding_error = to_challenge(fetch, engagement)
+    if record is not None:
+        out["progress"] = run_progress(lines, str(record.get("run") or ""))
     out.update(
         budget_total=total,
         session=session,

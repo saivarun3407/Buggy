@@ -39,9 +39,11 @@ Evidence: every finding cites the capture ids returned by the probe or by
 in-scope target with the same result). State-changing probes are held for the
 operator's approval on real programs.
 
-Proven in the lab: `packages/buggy/tests/lab/test_probes_find_known_bugs.py::test_jwt_probe_finds_unsigned_token_acceptance` finds
-Juice Shop's unsigned-JWT acceptance; `::test_jwt_probe_does_not_flag_a_route_that_binds_tokens_to_sessions`
-is the negative control.
+On a real target: the probe needs the token as text. Sessions of the
+engagement's declared accounts are held by the gateway and never shown, so
+run it only on a token the target itself returned to you in a response
+body. Expect one route family to verify and another not (API gateway vs.
+legacy service): a clean answer on one route says nothing about the others.
 
 ## 1. Map the auth surface
 

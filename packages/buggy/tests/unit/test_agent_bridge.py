@@ -217,6 +217,91 @@ class TestRealTools:
         assert set(agent_bridge.tool_table()) == {"skill_list", "skill_get"}
 
 
+def stack_env(monkeypatch) -> None:
+    for name in ("RECON", "CAPTURE", "SCOPE", "BROWSER"):
+        monkeypatch.setenv(f"BUGGY_MCP_{name}_URL", "http://unused.invalid/mcp")
+    monkeypatch.delenv("BUGGY_AGENT_WEB", raising=False)
+    monkeypatch.delenv("BUGGY_AGENT_PROFILE", raising=False)
+
+
+class TestSpecialistPlaybook:
+    """The built-in bounty specialists' method reaches an agent on the bridge, per class."""
+
+    def test_a_subscription_run_gets_the_playbook_of_the_lead_class_it_works(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        stack_env(monkeypatch)
+        b = Bridge("acme", scope(tmp_path), tools=agent_bridge.tool_table())
+        assert "specialist_playbook" in {row["name"] for row in b.listing()}
+        brief = call(b, BRIEF_TOOL)
+        assert "specialist_playbook (access_control, api, business_logic" in brief
+        assert "specialist_playbook access_control before b and c" in brief
+
+        logic = call(b, "specialist_playbook", bug_class={"class": "business_logic"}["class"])
+        assert "must state the invariant violated" in logic  # the specialist's proof rule
+        assert "Lane B — Race conditions" in logic and "Lane A — Workflow / state abuse" in logic
+        assert '"parallel": N' in logic and "recipe_run" in logic  # how to do it with these tools
+
+        access = call(b, "specialist_playbook", bug_class="access_control")
+        assert "always test with TWO accounts" in access
+        assert "Lane A — BOLA / IDOR" in access and "Lane B — Broken function-level authZ" in access
+        assert "Mass assignment" in access and "authz_matrix_run" in access
+        assert b.guard.calls == 2  # counted against the budget like any tool, the brief is not
+
+    def test_it_leaves_out_what_a_bridge_agent_cannot_use_and_stays_small(self) -> None:
+        from buggy.findings.model import CLASSES
+
+        assert set(agent_bridge.CLASS_SPECIALIST) <= set(CLASSES)
+        for bug_class in agent_bridge.CLASS_SPECIALIST:
+            text = agent_bridge.playbook(bug_class)
+            assert text.startswith(f"[Buggy specialist playbook for {bug_class} "), bug_class
+            for part in ("## Rules", "## Hunting lanes", "## Gateway tools"):
+                assert part in text, (bug_class, part)
+            for absent in ("Bash tools", "Metasploit", "dast_", "COMPLETION_CRITERIA", "<IDENTITY"):
+                assert absent not in text, (bug_class, absent)
+            assert len(text) < 3200, (bug_class, len(text))
+
+    def test_it_names_only_tools_and_probes_the_agent_has(self, monkeypatch) -> None:
+        import re
+
+        from buggy.capture.mcp_server import TOOL_NAMES as capture_names
+        from buggy.capture.probes.registry import describe
+        from buggy.pipeline.mcp_server import TOOL_NAMES as recon_names
+        from buggy.tools.stack_mcp import ALL_STACK_MCP_TOOLS
+
+        stack_env(monkeypatch)
+        offered = set(agent_bridge.tool_table())
+        probes = {row["probe"] for row in describe()}
+        known = {t.name for t in ALL_STACK_MCP_TOOLS} | set(capture_names) | set(recon_names)
+        known |= {"bounty_scope_check", "ingest_bounty_scope", "report_hackerone", "h1_search"}
+        for bug_class in agent_bridge.CLASS_SPECIALIST:
+            text = agent_bridge.playbook(bug_class)
+            named = set(re.findall(r"[a-z]+(?:_[a-z]+)+", text)) & (known | offered)
+            assert named and named <= offered, (bug_class, sorted(named - offered))
+            for bullet in text.split("## Gateway tools")[1].split("\n- "):
+                if "`probe_run` with" in bullet:
+                    named_probes = set(re.findall(r"`([a-z_]+)`", bullet)) - {"probe_run"}
+                    assert named_probes and named_probes <= probes, (bug_class, named_probes)
+
+    def test_a_class_without_a_specialist_is_sent_to_its_skill(self) -> None:
+        answer = json.loads(agent_bridge.playbook("injection"))
+        assert "read its skill" in answer["error"] and "business_logic" in answer["classes"]
+
+    def test_the_disprover_and_the_plain_baseline_do_not_get_it(self, monkeypatch) -> None:
+        stack_env(monkeypatch)
+        assert "specialist_playbook" not in agent_bridge.tool_table(agent_bridge.SKEPTIC)
+        monkeypatch.setenv("BUGGY_AGENT_PROFILE", "plain")
+        assert "specialist_playbook" not in agent_bridge.tool_table()
+
+    def test_the_brief_names_the_tool_and_does_not_carry_the_playbooks(
+        self, tmp_path: Path
+    ) -> None:
+        # Seven playbooks are about 17 000 characters: read per class, on demand.
+        text = agent_bridge.brief(scope(tmp_path), "acme")
+        assert text.count("specialist_playbook") == 2
+        assert "Lane A" not in text and "must state the invariant violated" not in text
+
+
 class TestPlainProfile:
     """The lab's plain-agent baseline: http_send and the finding tools, nothing else."""
 

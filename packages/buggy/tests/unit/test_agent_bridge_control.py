@@ -209,6 +209,18 @@ class TestContinuation:
         first, _ = make(tmp_path / "first")
         first_brief = call(first, BRIEF_TOOL)
         assert "This is attempt" not in first_brief and "NOT proven" not in first_brief
+        assert "The queue is empty" not in text
+
+    def test_a_later_attempt_on_an_empty_queue_is_sent_to_the_hunt_beyond_it(
+        self, tmp_path: Path
+    ) -> None:
+        b, _ = make(tmp_path, attempt=2, attempts=3)
+        b.fetch = lambda _engagement, _status: {"ok": True, "findings": [], "total": 0}
+        text = call(b, BRIEF_TOOL)
+        assert "attempt 2 of at most 3" in text and "Open leads" not in text
+        assert "The queue is empty, so this attempt is the hunt beyond it" in text
+        for tool in ("facts_list", "leads_ruled_out", "recipe_list", "findings_list"):
+            assert tool in text
 
 
 class TestSkeptic:
@@ -287,6 +299,50 @@ class TestStatus:
             agent_records.read_jsonl(agent_records.runs_file(tmp_path / "audit", "acme"))
         )
         assert summary is not None and summary["cost_usd"] == 0.1
+
+    def test_a_runs_progress_is_the_new_captures_it_sent_and_the_claims_it_filed(
+        self, tmp_path: Path
+    ) -> None:
+        audit = tmp_path / "audit"
+
+        def run(run_id: str) -> agent_records.RunRecords:
+            return agent_records.RunRecords(
+                audit, "acme", run_id=run_id, session="s1", role=agent_bridge.ROLE
+            )
+
+        first = run("run1")
+        first.call("http_send", {}, '{"capture_id": "cap-00000000000000a1"}', started=0.0)
+        first.call("recipe_run", {}, '{"steps": ["cap-00000000000000a2"]}', started=0.0)
+        first.call("finding_submit", {}, '{"ok": true, "id": "f-1"}', started=0.0)
+        first.call("finding_submit", {}, '{"ok": false, "code": "NO_EVIDENCE"}', started=0.0)
+        second = run("run2")  # reads what run1 made, is refused, sends nothing new
+        second.call("http_capture", {}, '{"capture_id": "cap-00000000000000a1"}', started=0.0)
+        second.call("findings_list", {}, '{"findings": ["cap-00000000000000ff"]}', started=0.0)
+        second.call("http_replay", {}, '{"capture_id": "cap-00000000000000a2"}', started=0.0)
+        second.call("http_send", {}, '{"status": "refused", "code": "RATE_LIMITED"}', started=0.0)
+        lines = agent_records.calls(audit, "acme")
+        assert agent_bridge.run_progress(lines, "run1") == {
+            "run": "run1",
+            "new_captures": 2,
+            "submitted": 1,
+        }
+        assert agent_bridge.run_progress(lines, "run2") == {
+            "run": "run2",
+            "new_captures": 0,
+            "submitted": 0,
+        }
+        assert agent_bridge.run_progress(lines, "never-ran")["new_captures"] == 0
+
+    def test_the_status_after_a_session_reports_that_runs_progress(self, tmp_path: Path) -> None:
+        b, _ = make(tmp_path, Tool("http_send", '{"capture_id": "cap-00000000000000c3"}'))
+        call(b, "http_send", url="x")
+        report = agent_bridge.status(
+            b.control, tmp_path / "audit", "acme", session="s1", fetch=fetch, record={"run": "run1"}
+        )
+        assert report["progress"] == {"run": "run1", "new_captures": 1, "submitted": 0}
+        assert "progress" not in agent_bridge.status(
+            b.control, tmp_path / "audit", "acme", session="s1", fetch=fetch
+        )
 
     def test_unreadable_control_counts_as_halted(self, tmp_path: Path) -> None:
         control = scope(tmp_path)
