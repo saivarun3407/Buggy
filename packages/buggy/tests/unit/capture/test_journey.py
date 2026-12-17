@@ -322,7 +322,11 @@ class TestWalk:
         walked = origin.seen[sent:]
         assert walked and {method for method, _u, _h, _b in walked} == {"GET"}
         assert all(url != LOGOUT for _m, url, _h, _b in walked)
-        assert all(h.get("authorization", "").startswith("Bearer ") for _m, _u, h, _b in walked)
+        # All as the account, but the one request that asks a page of its own signed out.
+        bare = [url for _m, url, h, _b in walked if "authorization" not in h]
+        assert bare == [WHOAMI]
+        # That page shows the account's email only signed in: the session can be checked.
+        assert out["session"] == "proven" and gateway.sessions.has_check("acme", "auto1")
 
         own_basket, own_user = f"{BASE}/rest/basket/120", f"{BASE}/api/Users/20"
         filled = {f["url"]: f["status"] for f in out["filled"]}
@@ -332,6 +336,15 @@ class TestWalk:
         assert WHOAMI in out["own_data"] and USERS in out["own_data"]
         assert out["requested"] <= journey.DEFAULT_MAX_REQUESTS
         assert len(app.users) == 1  # the walk changed nothing
+
+    def test_a_walk_that_never_sees_the_account_cannot_prove_its_session(self, shop) -> None:
+        gateway, origin, _roots, _app = shop
+        _provision(gateway, count=1)
+        sent = len(origin.seen)
+        # Public pages only: nothing tells this session from a signed-out one.
+        out = journey.walk(gateway, "acme", [SEED, PRODUCTS], identity="auto1")
+        assert out["session"] == "unproven" and not gateway.sessions.has_check("acme", "auto1")
+        assert all("authorization" in h for _m, _u, h, _b in origin.seen[sent:])
 
     def test_the_budget_holds(self, shop) -> None:
         gateway, origin, _roots, _app = shop

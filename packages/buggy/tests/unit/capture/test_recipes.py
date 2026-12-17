@@ -699,6 +699,50 @@ class TestApproval:
         record_capability(decisions, "recipe:", identity="bob")
         assert run(held, order_recipe())["code"] == "APPROVAL_REQUIRED" and held.shop.seen == []
 
+    def test_a_run_that_changes_state_as_two_accounts_needs_a_rule_for_each(self, held) -> None:
+        # The cross-account write shape: alice creates an object, bob writes as well.
+        recipe = order_recipe(name="order-two-writers")
+        recipe["steps"].insert(
+            1, {"id": "mine", "method": "POST", "url": ORDERS, "identity": "bob", "body": {}}
+        )
+        assert recipes.validate(recipe).actors() == {"alice", "bob"}
+        _requests, decisions = paths_for(held.roots.control, held.roots.audit, "acme")
+        for_alice = record_capability(decisions, "recipe:order-", identity="alice")["rule_id"]
+        # The control: one account's rule does not cover what the other account sends.
+        assert run(held, recipe)["code"] == "APPROVAL_REQUIRED" and held.shop.seen == []
+
+        for_bob = record_capability(decisions, "recipe:", identity="bob")["rule_id"]
+        done = run(held, recipe)
+        assert done["status"] == "completed" and done["vulnerable"] is True, done
+        captures = [held.gateway.store.get("acme", c) for c in done["evidence_capture_ids"]]
+        assert {c.approval_id for c in captures} == {f"{for_alice}+{for_bob}"}
+
+    def test_a_held_recipe_is_saved_so_the_approved_run_can_happen_later(self, held) -> None:
+        first = run(held, order_recipe())
+        assert first["code"] == "APPROVAL_REQUIRED" and first["saved_as"] == "order-read-by-other"
+        assert '{"use": "order-read-by-other"}' in first["run_again"]
+        (listed,) = held.bench.recipe_list("acme")["recipes"]
+        assert listed["name"] == first["saved_as"] and listed["last_outcome"] == "APPROVAL_REQUIRED"
+        # A later session knows only the name: before the approval it is still held ...
+        use = json.dumps({"use": first["saved_as"]})
+        again = held.bench.recipe_run("acme", use, "hunter:t2")
+        assert again["request_id"] == first["request_id"] and held.shop.seen == []
+        # ... and after it the saved recipe is the approved one, byte for byte.
+        decide(held, first["request_id"])
+        done = held.bench.recipe_run("acme", use, "hunter:t2")
+        assert done["status"] == "completed" and done["vulnerable"] is True, done
+        assert held.bench.recipe_list("acme")["recipes"][0]["last_outcome"] == "vulnerable"
+
+    def test_a_held_recipe_does_not_replace_a_different_one_saved_under_its_name(
+        self, held
+    ) -> None:
+        kept = read_only_recipe(name="order-read-by-other")
+        held.bench.recipe_save("acme", json.dumps(kept), "hunter:t1")
+        first = run(held, order_recipe())
+        assert first["code"] == "APPROVAL_REQUIRED" and "saved_as" not in first
+        stored = held.bench.recipe_get("acme", "order-read-by-other")["recipe"]
+        assert [s["id"] for s in stored["steps"]] == ["owner", "other", "nobody"]
+
 
 # ── secrets, queue and verification ──────────────────────────────────
 

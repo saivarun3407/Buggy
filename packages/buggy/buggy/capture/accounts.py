@@ -130,6 +130,7 @@ _LOGIN_WORDS = (
 _SIGNUP_PATH = (r"register", r"sign[-_ ]?up", r"signup", r"users?", r"accounts?", r"join")
 _LOGIN_PATH = (r"log[-_ ]?in", r"login", r"sign[-_ ]?in", r"signin", r"auth", r"session", r"token")
 _CAMEL = re.compile(r"([a-z0-9])([A-Z])")
+_PASSWORD_INPUT = re.compile(r"<input\b[^>]*\btype\s*=\s*[\"']?password", re.IGNORECASE)
 
 _CAPTCHA_MARKERS = (
     "g-recaptcha",
@@ -241,6 +242,31 @@ class Signup:
 
     def summary(self) -> dict[str, str]:
         return {"kind": self.kind, "url": self.url}
+
+    def stored(self) -> dict[str, Any]:
+        """As kept in the accounts file, to sign the account in again (:func:`resign`)."""
+        return {
+            "kind": self.kind,
+            "method": self.method,
+            "url": self.url,
+            "page": self.page,
+            "fields": [[f.name, f.role, f.value] for f in self.fields],
+            "hidden": dict(self.hidden),
+        }
+
+    @classmethod
+    def from_stored(cls, raw: Any) -> Signup | None:
+        try:
+            return cls(
+                kind=str(raw["kind"]),
+                method=str(raw["method"]),
+                url=str(raw["url"]),
+                page=str(raw["page"]),
+                fields=tuple(Field(str(n), str(r), str(v)) for n, r, v in raw["fields"]),
+                hidden={str(k): str(v) for k, v in raw["hidden"].items()},
+            )
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
 
 
 _GUESSED_SIGNUP_FIELDS: tuple[Field, ...] = (
@@ -705,6 +731,14 @@ class _Account:
     cookies: dict[str, str] = field(default_factory=dict)
     #: Identifiers the target handed to this account as its own (``crawl.json_ids``).
     own_ids: list[dict[str, Any]] = field(default_factory=list)
+    #: The login that signed the account in, kept to sign it in again.
+    login: Signup | None = None
+    #: Where that login redirected to (the first page a signed-in user sees).
+    landing: str = ""
+    #: The login handed out nothing new: the session is the cookie its page had set before.
+    weak: bool = False
+    #: Why the last sign-in was not one, when the answer named it.
+    blocker: tuple[str, str] | None = None
 
     @classmethod
     def stored(cls, name: str, entry: dict[str, Any]) -> _Account:
@@ -715,6 +749,7 @@ class _Account:
             username=str(entry.get("username") or ""),
             password=str(entry.get("password") or ""),
             own_ids=[i for i in ids if isinstance(i, dict)] if isinstance(ids, list) else [],
+            login=Signup.from_stored(entry.get("login")),
         )
 
     def learn_ids(self, capture: Capture, url: str) -> None:
@@ -752,6 +787,7 @@ class _Account:
             "password": self.password,
             "identity": self.identity_def(),
             "own_ids": list(self.own_ids),
+            "login": self.login.stored() if self.login is not None else None,
         }
 
     def has_session(self) -> bool:
@@ -1023,7 +1059,8 @@ def _login(
     grant: AccountGrant,
     login: Signup,
     account: _Account,
-) -> Capture:
+) -> tuple[Capture, dict[str, str]]:
+    """Send the login. Returns the capture and the cookies its form page had set."""
     hidden = dict(login.hidden)
     carry: dict[str, str] = {}
     if login.kind == "form":
@@ -1033,7 +1070,7 @@ def _login(
     body, headers = _build_body(login, account, hidden)
     if carry:
         headers["Cookie"] = _cookie_header(carry)
-    return gateway.send(
+    capture = gateway.send(
         engagement,
         login.method,
         login.url,
@@ -1042,19 +1079,67 @@ def _login(
         note=f"log in {account.name}",
         account_grant=grant,
     )
+    return capture, carry
 
 
 def _ok(capture: Capture) -> bool:
     return not capture.error and capture.status is not None and 200 <= capture.status < 400
 
 
-def _verify(gateway: CaptureGateway, engagement: str, seed: str, name: str) -> bool:
-    """One GET of a seed URL as the stored identity. True when it answers non-401/403."""
-    try:
-        capture = gateway.send(engagement, "GET", seed, identity=name, note=f"verify {name}")
-    except GatewayRefusal:
-        return False
-    return not capture.error and capture.status is not None and capture.status not in (401, 403)
+def _location(capture: Capture, base: str) -> str:
+    """Where a redirect leads, as an absolute URL on the host of ``base``; else ``""``."""
+    if capture.status is None or not 300 <= capture.status < 400:
+        return ""
+    raw = next((v for k, v in capture.response_headers.items() if k.lower() == "location"), "")
+    target = crawl.normalize(str(raw), base)
+    if not target or urlsplit(target).netloc != urlsplit(base).netloc:
+        return ""
+    return target
+
+
+def _login_again(login: Signup, capture: Capture) -> bool:
+    """A form login answered with a login form, or a redirect back to itself: it was refused."""
+    target = _location(capture, login.url)
+    if target:
+        path = urlsplit(target).path.rstrip("/")
+        return bool(path) and path in {
+            urlsplit(url).path.rstrip("/") for url in (login.url, login.page)
+        }
+    return bool(_PASSWORD_INPUT.search(_response_text(capture)))
+
+
+def _verify(gateway: CaptureGateway, engagement: str, seed: str, account: _Account) -> bool:
+    """Whether the stored identity is signed in, as far as a few GETs can tell.
+
+    The page the login led to, then the seed, are asked for as the account; a
+    401 or 403 there is a session that does not work. A page that answers 2xx
+    to the account, and without the session is refused or does not show the
+    account's email or user name, proves the session: it becomes the
+    identity's check (``SessionManager.learn_check``), which is how a session
+    that ends later is noticed. A session the login did not hand out itself
+    (``weak``) counts only when proven.
+    """
+    name = account.name
+    for url in dict.fromkeys(u for u in (account.landing, seed) if u):
+        try:
+            mine = gateway.send(engagement, "GET", url, identity=name, note=f"verify {name}")
+        except GatewayRefusal:
+            return False
+        if mine.error or mine.status is None or mine.status in (401, 403):
+            return False
+        if not 200 <= mine.status < 300 or crawl.never_request_reason(url):
+            continue
+        text = _response_text(mine)
+        marker = next((m for m in (account.email, account.username) if m and m in text), "")
+        try:
+            bare = gateway.send(engagement, "GET", url, note=f"verify {name}: signed out")
+        except GatewayRefusal:
+            continue
+        refused = bare.status in (401, 403) or _location(bare, url) != ""
+        if refused or (marker and _ok(bare) and marker not in _response_text(bare)):
+            gateway.sessions.learn_check(engagement, name, url, marker)
+            return True
+    return not account.weak
 
 
 def provision(
@@ -1203,7 +1288,7 @@ def provision(
                 if account.name in bucket:
                     bucket.remove(account.name)
             continue
-        if not _verify(gateway, engagement, verify_seed, account.name):
+        if not _verify(gateway, engagement, verify_seed, account):
             for bucket in (created, reused):
                 if account.name in bucket:
                     bucket.remove(account.name)
@@ -1212,9 +1297,15 @@ def provision(
                     {
                         "name": account.name,
                         "reason": LOGIN_FAILED,
-                        "detail": "the session could not be verified against a seed URL",
+                        "detail": "the login handed out no session and no page showed the "
+                        "account signed in"
+                        if account.weak
+                        else "the session could not be verified against a seed URL",
                     }
                 )
+            # Not an identity anyone may use: left on file it would be walked signed out.
+            account.headers, account.cookies = {}, {}
+            _store_accounts(gateway, engagement, [a.record() for a in accounts])
 
     result["created"] = created
     result["reused"] = reused
@@ -1263,7 +1354,7 @@ def _prepared_accounts(
             _signin(gateway, engagement, grant, logins, account)
     _store_accounts(gateway, engagement, [a.record() for a in accounts])
     for account in accounts:
-        if account.has_session() and _verify(gateway, engagement, seed, account.name):
+        if account.has_session() and _verify(gateway, engagement, seed, account):
             working.append(account.name)
     if logins.first is not None:
         result["login"] = logins.first.summary()
@@ -1302,23 +1393,63 @@ def _signin(
     The login endpoints are tried in order, one request each; the first that
     hands out a session is kept for the next accounts. A JSON login must
     answer 2xx with a token in the JSON (an ``Authorization: Bearer`` header
-    for the identity) or a session cookie, and not with an HTML page.
+    for the identity) or a session cookie, and not with an HTML page. A form
+    login that is answered with a login form again, or redirected back to its
+    own page, was refused, whatever its status and cookies. The session is
+    the answer's token or cookies on top of the cookies the form page had set:
+    an application that keeps its session id over a login sets none. When the
+    answer hands out nothing new the session is ``weak`` (:func:`_verify` must
+    prove it), and an answer that then asks for an emailed link is named on
+    ``account.blocker``.
     """
+    account.blocker = None
     for login in list(logins.candidates):
         try:
-            capture = _login(gateway, engagement, grant, login, account)
+            capture, carry = _login(gateway, engagement, grant, login, account)
         except GatewayRefusal:
             continue
         if not (_api_ok(capture) if login.kind == "json" else _ok(capture)):
             continue
+        if login.kind == "form" and _login_again(login, capture):
+            continue
         headers, cookies = _session_from(capture)
+        weak = not headers and all(carry.get(name) == value for name, value in cookies.items())
+        if weak and _email_verification(capture):
+            account.blocker = (EMAIL_VERIFICATION, "the login asks for email verification first")
+            continue
+        cookies = {**carry, **cookies}
         if not headers and not cookies:
             continue
-        account.headers, account.cookies = headers, cookies
+        account.headers, account.cookies, account.weak = headers, cookies, weak
+        account.login, account.landing = login, _location(capture, login.url)
         account.learn_ids(capture, login.url)
         logins.pin(login)
         return True
     return False
+
+
+def resign(gateway: CaptureGateway, engagement: str, name: str) -> bool:
+    """Sign a created account in again and store its new session. True when it worked.
+
+    For the session manager, when the account's session has ended (an access
+    token that expired, a server-side sign-out). One login, sent under the
+    account-creation exemption like the first; nothing is sent when the switch
+    is off or the account's login is not on file.
+    """
+    existing = _load_existing(gateway, engagement)
+    entry = existing.get(name)
+    account = _Account.stored(name, entry) if entry is not None else None
+    if account is None or account.login is None:
+        return False
+    try:
+        grant = gateway.account_creation_grant(engagement, [account.login.url])
+    except GatewayRefusal:
+        return False
+    if not _signin(gateway, engagement, grant, _Choice([account.login]), account):
+        return False
+    existing[name] = account.record()
+    _store_accounts(gateway, engagement, list(existing.values()))
+    return True
 
 
 def _refusal(capture: Capture, signup: Signup) -> tuple[str, str]:
@@ -1405,6 +1536,8 @@ def _create_one(
             return ""
         return LOGIN_FAILED, "no login form or API was found to obtain a session"
     if not _signin(gateway, engagement, grant, logins, account):
+        if account.blocker is not None and not account.has_session():
+            return account.blocker
         if _email_verification(register_capture):
             return (
                 EMAIL_VERIFICATION,
@@ -1443,5 +1576,6 @@ __all__ = [
     "find_login",
     "find_signup",
     "provision",
+    "resign",
     "stored_own_ids",
 ]

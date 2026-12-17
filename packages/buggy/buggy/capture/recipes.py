@@ -1000,6 +1000,7 @@ def _send_step(
     step: Step,
     request: tuple[str, dict[str, str], str | bytes | None],
     grant: ProbeGrant | None,
+    renew: bool = True,
 ) -> list[Capture]:
     """The step's request sent once, or ``step.parallel`` times released at the same moment.
 
@@ -1020,6 +1021,7 @@ def _send_step(
             note=f"recipe {recipe.name} step {step.id}",
             grant=grant,
             release=release,
+            renew=renew,
         )
 
     if step.parallel == 1:
@@ -1054,6 +1056,11 @@ def run(
     # Every step sent so far, with its captures: one, or one per copy of a parallel step.
     sent: dict[str, list[Capture]] = {}
     steps_out: list[dict[str, Any]] = []
+    # Identities whose session answered in this run, and whether the run has changed state
+    # since. After that a 401 for such an identity is the answer (the run may have ended its
+    # session: a logout, a password change), not a reason to log in again and ask once more.
+    answered: set[str] = set()
+    changed = False
 
     def evidence() -> list[str]:
         return [c.id for captures in sent.values() for c in captures]
@@ -1084,8 +1091,9 @@ def run(
         request = _request(step, variables, jar)
         if isinstance(request, str):
             return finish(PRECONDITION_FAILED, f"Step {step.id} was not sent: {request}.")
+        renew = not (changed and step.identity in answered)
         try:
-            captures = _send_step(gateway, engagement, recipe, step, request, grant)
+            captures = _send_step(gateway, engagement, recipe, step, request, grant, renew)
         except GatewayRefusal as refusal:
             return {
                 "recipe": recipe.name,
@@ -1094,6 +1102,9 @@ def run(
                 "evidence_capture_ids": evidence(),
             }
         sent[step.id] = captures
+        if step.identity and any(c.status not in (None, 401) for c in captures):
+            answered.add(step.identity)
+        changed = changed or step.method not in SAFE_METHODS
         if jar is not None and not step.identity:
             for capture in captures:
                 _keep_cookies(jar, capture)

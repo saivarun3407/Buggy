@@ -384,6 +384,19 @@ operator declares the accounts once, in
   password, token or cookie. Login bodies, and their hashes, are redacted in
   every agent view and in the ledger.
 - An approval covers one request **as one identity**.
+- Two identities must be two different accounts: the same static session or
+  the same login declared twice is refused, because one account asked twice
+  always "reads the other's" data.
+- `"check": {"url": "https://app.example.com/api/me", "contains": "alice@example.com"}`
+  (optional, `contains` optional) names a page only the signed-in account is
+  answered 2xx. The gateway asks it when the session is opened, every minute
+  of use, and when a request is answered 401 or redirected to a sign-in page.
+  A session that has ended is opened anew (the declared login again; an
+  account Buggy created is signed in again); a pasted `static` session that
+  has ended is refused with `LOGIN_FAILED` and the reason, instead of being
+  sent signed out. Without a declared check, the user walk learns one from a
+  page that showed one of the account's `markers` and does not show it signed
+  out; an account for which it found none is listed as unproven.
 
 `authz_matrix_run` requests each URL (GET/HEAD only) as every identity and as
 nobody, and reports per URL: `enforced`, `broken_access`, `public` or

@@ -44,6 +44,11 @@ if TYPE_CHECKING:
 IDENTITIES_FILE = "identities.json"
 log = logging.getLogger("buggy.capture.identities")
 LOGIN_PROBE = "login"
+CHECK_PROBE = "session_check"
+#: How long a session that passed its check is used before the check is asked again.
+CHECK_EVERY = 60.0
+#: A 401 within this many seconds of a passed check is the endpoint's answer, not a dead session.
+CHECK_FLOOR = 5.0
 LOGIN_METHODS = frozenset({"GET", "POST", "PUT", "PATCH"})
 EXTRACT_SOURCES = ("json", "cookie", "header", "regex")
 # What each ``extract`` source needs besides ``name`` and ``from``.
@@ -53,6 +58,11 @@ _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
 _COOKIE_NAME = re.compile(r"^[^\s;=,]+$")
+# A redirect to a sign-in page: what a cookie session gets once it has ended.
+_SIGN_IN_PATH = re.compile(
+    r"(?<![a-z0-9])(?:log[-_]?in|sign[-_]?in|sso|auth|authenticate|authorize)(?![a-z0-9])",
+    re.IGNORECASE,
+)
 # Strings unique to one account's private data. Shorter ones would match by accident.
 MAX_MARKERS = 20
 MARKER_MIN = 3
@@ -137,6 +147,14 @@ class Login:
 
 
 @dataclass(frozen=True, slots=True)
+class Check:
+    """A GET only a signed-in session is answered 2xx (with ``contains`` in the body)."""
+
+    url: str
+    contains: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class Identity:
     name: str
     role: str = ""
@@ -147,6 +165,7 @@ class Identity:
     static_headers: dict[str, str] = field(default_factory=dict)
     static_cookies: dict[str, str] = field(default_factory=dict)
     login: Login | None = None
+    check: Check | None = None
 
     @property
     def kind(self) -> str:
@@ -380,8 +399,29 @@ def _parse_markers(raw: Any, path: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _parse_check(raw: Any, path: str) -> Check | None:
+    """``check``: a URL only the signed-in account is answered 2xx, and a text it then shows."""
+    if raw is None:
+        return None
+    doc = _obj(raw, path, ("url", "contains"))
+    url = _str(doc.get("url"), f"{path}.url")
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise IdentityError(f"{path}.url", "must be an absolute http(s) URL")
+    if parts.username or parts.password:
+        raise IdentityError(f"{path}.url", "must not carry credentials")
+    return Check(url=url, contains=_str(doc.get("contains"), f"{path}.contains", required=False))
+
+
+def _same_session(one: Identity, other: Identity) -> bool:
+    """Whether two declarations are one account: the same static session, or the same login."""
+    if one.login is not None or other.login is not None:
+        return one.login == other.login
+    return (one.static_headers, one.static_cookies) == (other.static_headers, other.static_cookies)
+
+
 def _parse_identity(raw: Any, path: str) -> Identity:
-    doc = _obj(raw, path, ("name", "role", "owner_of", "markers", "static", "login"))
+    doc = _obj(raw, path, ("name", "role", "owner_of", "markers", "static", "login", "check"))
     name = _str(doc.get("name"), f"{path}.name")
     if not _NAME.match(name):
         raise IdentityError(f"{path}.name", "must be 1-64 characters of A-Z a-z 0-9 . _ -")
@@ -412,6 +452,7 @@ def _parse_identity(raw: Any, path: str) -> Identity:
         static_headers=static_headers,
         static_cookies=static_cookies,
         login=login,
+        check=_parse_check(doc.get("check"), f"{path}.check"),
     )
 
 
@@ -426,6 +467,14 @@ def parse_identities(document: Any) -> dict[str, Identity]:
         identity = _parse_identity(raw, f"identities[{index}]")
         if identity.name in out:
             raise IdentityError(f"identities[{index}].name", "is declared twice")
+        twin = next((o.name for o in out.values() if _same_session(o, identity)), "")
+        if twin:
+            # One account asked twice always "reads the other's" data: a false finding.
+            raise IdentityError(
+                f"identities[{index}]",
+                f"has the same session or login as identity {twin!r}; two identities must "
+                "be two different accounts",
+            )
         for position, marker in enumerate(identity.markers):
             holder = next((o.name for o in out.values() if marker in o.markers), "")
             if holder:
@@ -645,6 +694,17 @@ def extract_value(extract: Extract, capture: Capture) -> str:
     return match.group(1) if match.groups() else match.group(0)
 
 
+def _to_sign_in(capture: Capture) -> bool:
+    """Whether a response redirects to a sign-in page (``Location: /login?next=...``)."""
+    if capture.status is None or not 300 <= capture.status < 400:
+        return False
+    try:
+        path = urlsplit(_header(capture.response_headers, "location")).path
+    except ValueError:
+        return False
+    return bool(_SIGN_IN_PATH.search(path))
+
+
 @dataclass(frozen=True, slots=True)
 class Session:
     """What to attach to a request sent as ``identity``."""
@@ -657,7 +717,15 @@ class Session:
 
 
 class SessionManager:
-    """Sessions per engagement and identity, opened on first use and reused."""
+    """Sessions per engagement and identity, opened on first use and reused.
+
+    An identity may have a *check*: a page only its signed-in session is answered
+    2xx (declared as ``check`` in the file, or learned with :meth:`learn_check`).
+    A session with a check is asked that page when it is opened and again every
+    :data:`CHECK_EVERY` seconds of use, so a session that ended (an access token
+    that expired, a server-side sign-out) is opened anew instead of being sent
+    for hours, and a session that cannot be opened is a :class:`LoginError`.
+    """
 
     def __init__(
         self,
@@ -671,6 +739,10 @@ class SessionManager:
         self._clock = clock
         self._lock = threading.RLock()
         self._sessions: dict[tuple[str, str], Session] = {}
+        self._learned: dict[tuple[str, str], Check] = {}
+        self._checked: dict[tuple[str, str], float] = {}
+        # Sessions that cannot be opened: (the declaration, why, when), asked again later.
+        self._dead: dict[tuple[str, str], tuple[Identity, str, float]] = {}
 
     def auth_for(self, engagement: str, name: str) -> tuple[dict[str, str], dict[str, str]]:
         """The headers and cookies of ``name``'s session, logging in if there is none.
@@ -687,15 +759,18 @@ class SessionManager:
         with self._lock:
             cached = self._sessions.get(key)
             # A session opened for an older version of the declaration is not reused.
-            if cached is not None and cached.identity == identity:
-                return cached, False
+            current = cached is not None and cached.identity == identity
+            if cached is not None and current:
+                recent = self._clock() - self._checked.get(key, 0.0) < CHECK_EVERY
+                if recent or self._alive(engagement, cached)[0] is not False:
+                    return cached, False
             self._sessions.pop(key, None)
-            session = self._open(engagement, identity)
+            session = self._open(engagement, identity, ended=current)
             self._sessions[key] = session
             return session, identity.login is not None
 
     def renew(self, engagement: str, name: str, used: Session) -> Session:
-        """A new session after ``used`` was rejected (401). Logs in at most once.
+        """A new session after ``used`` was rejected (:meth:`rejected`). Logs in at most once.
 
         If another caller already replaced ``used``, that session is returned
         and no login is performed.
@@ -706,7 +781,46 @@ class SessionManager:
             if current is not None and current is not used:
                 return current
             self._sessions.pop(key, None)
-            return self.session_for(engagement, name)[0]
+            session = self._open(engagement, self._store.get(engagement, name), ended=True)
+            self._sessions[key] = session
+            return session
+
+    def learn_check(self, engagement: str, name: str, url: str, contains: str = "") -> None:
+        """Remember a page seen to answer 2xx (with ``contains``) only to ``name`` signed in.
+
+        Used as the identity's check when its declaration has none. A learned
+        check that stops holding for a newly opened session is forgotten: the
+        page changed, the session did not end.
+        """
+        with self._lock:
+            self._learned.setdefault((engagement, name), Check(url, contains))
+
+    def has_check(self, engagement: str, name: str) -> bool:
+        """Whether ``name``'s session can be told from a signed-out one (a declared or learned check)."""
+        with self._lock:
+            learned = (engagement, name) in self._learned
+        return learned or self._store.get(engagement, name).check is not None
+
+    def rejected(self, engagement: str, session: Session, capture: Capture) -> bool:
+        """Whether ``capture`` shows that ``session`` has ended and must be opened anew.
+
+        Without a check: a 401 to a session that has a login to repeat. With a
+        check, a 401 or a redirect to a sign-in page only asks the check (at
+        most once per :data:`CHECK_FLOOR` seconds), so an endpoint that answers
+        401 to everybody does not cost a login per request.
+        """
+        identity = session.identity
+        key = (engagement, identity.name)
+        if capture.status != 401 and not _to_sign_in(capture):
+            return False
+        with self._lock:
+            if identity.check is None and key not in self._learned:
+                return capture.status == 401 and identity.login is not None
+            if self._sessions.get(key) is not session:
+                return True  # already replaced by another caller
+            if self._clock() - self._checked.get(key, 0.0) < CHECK_FLOOR:
+                return False
+            return self._alive(engagement, session)[0] is False
 
     def invalidate(self, engagement: str = "", name: str = "") -> None:
         """Forget cached sessions: all of them, one engagement's, or one identity's."""
@@ -715,7 +829,103 @@ class SessionManager:
                 if (not engagement or key[0] == engagement) and (not name or key[1] == name):
                     del self._sessions[key]
 
-    def _open(self, engagement: str, identity: Identity) -> Session:
+    def _alive(self, engagement: str, session: Session) -> tuple[bool | None, str]:
+        """Ask the identity's check as ``session``: signed in, not, or ``None`` (cannot tell).
+
+        The second value says what the check URL answered. Sent through the
+        gateway like any GET of the identity, without the renewal of ``send``.
+        """
+        from buggy.capture.gateway import GatewayRefusal  # noqa: PLC0415 - gateway imports this
+
+        identity = session.identity
+        key = (engagement, identity.name)
+        check = identity.check or self._learned.get(key)
+        if check is None:
+            return None, ""
+        try:
+            capture, _session, _fresh = self._gateway._exchange(  # noqa: SLF001 - one exchange
+                engagement,
+                "GET",
+                check.url,
+                headers=None,
+                body=None,
+                note=f"session check for {identity.name}",
+                probe=CHECK_PROBE,
+                replay_of="",
+                identity=identity.name,
+                internal=False,
+                also_redact=(),
+                session=session,
+            )
+        except GatewayRefusal as refusal:
+            return None, f"was not asked ({refusal.code})"
+        self._checked[key] = self._clock()
+        status = capture.status
+        if capture.error or status is None or status == 429 or status >= 500:
+            return None, "gave no usable answer"
+        if 200 <= status < 300 and check.contains in capture.response_body.decode(
+            "utf-8", "replace"
+        ):
+            return True, f"answered {status}"
+        if status in (401, 403) or 300 <= status < 400:
+            return False, f"answered {status}"
+        if identity.check is None:
+            # A learned page that is gone or no longer shows the text says nothing.
+            self._learned.pop(key, None)
+            return None, f"answered {status}"
+        return False, f"answered {status} without the declared text"
+
+    def _resign(self, engagement: str, identity: Identity) -> Identity | None:
+        """The new declaration of an account Buggy created, signed in again; else ``None``."""
+        from buggy.capture import accounts  # noqa: PLC0415 - accounts imports the gateway
+
+        if identity.login is not None or not accounts.resign(
+            self._gateway, engagement, identity.name
+        ):
+            return None
+        renewed = self._store.get(engagement, identity.name)
+        return None if renewed == identity else renewed
+
+    def _open(self, engagement: str, identity: Identity, *, ended: bool = False) -> Session:
+        """A session for ``identity`` that passes its check, or :class:`LoginError`.
+
+        ``ended`` says the session on file was seen to have ended: a static one
+        is then not tried again as it is. A session without a login to repeat
+        is signed in again when it is an account Buggy created.
+        """
+        key = (engagement, identity.name)
+        dead = self._dead.get(key)
+        if dead is not None and dead[0] == identity and self._clock() - dead[2] < CHECK_EVERY:
+            raise LoginError(dead[1])
+        self._dead.pop(key, None)
+        who = f"identity {identity.name!r}"
+        said = "ended"
+        if identity.login is not None or not ended:
+            session = self._login(engagement, identity)
+            alive, said = self._alive(engagement, session)
+            if alive is not False:
+                return session
+        renewed = self._resign(engagement, identity)
+        if renewed is not None:
+            session = self._login(engagement, renewed)
+            alive, said = self._alive(engagement, session)
+            if alive is not False:
+                return session
+        if identity.check is None and (identity.login is not None or renewed is not None):
+            # A newly signed-in session fails a learned check: the page changed.
+            self._learned.pop(key, None)
+            return session
+        if identity.login is not None:
+            message = f"login for {who} gave a session that is not signed in (its check URL {said})"
+        else:
+            message = (
+                f"the session of {who} is not signed in (its check URL {said}); put a "
+                "current cookie or token in identities.json"
+            )
+        self._dead[key] = (identity, f"{message}; no session", self._clock())
+        raise LoginError(f"{message}; no session")
+
+    def _login(self, engagement: str, identity: Identity) -> Session:
         headers = dict(identity.static_headers)
         cookies = dict(identity.static_cookies)
         login = identity.login
@@ -769,10 +979,13 @@ class SessionManager:
 
 
 __all__ = [
+    "CHECK_EVERY",
+    "CHECK_PROBE",
     "EXTRACT_SOURCES",
     "IDENTITIES_FILE",
     "LOGIN_PROBE",
     "MAX_MARKERS",
+    "Check",
     "Extract",
     "Identity",
     "IdentityError",

@@ -76,15 +76,16 @@ const attemptsFlagHelp = "Claude Code agent stage: most short attempts, each in 
 // bridge's engagement_brief tool, built from the enforced scope.
 const claudePrompt = "Call the engagement_brief tool of the buggy server, then carry out the " +
 	"engagement it describes using only that server's tools (web search, when you have it, is " +
-	"for public documentation only). Work until candidates_next has nothing left for you or " +
-	"the tools tell you to stop, then give your final summary."
+	"for public documentation only). Work the lead queue first, then the hunt the brief " +
+	"describes beyond the queue, until a tool tells you the call budget is used or to stop, " +
+	"then give your final summary."
 
 // claudeContinuePrompt starts a later attempt: the brief lists the open leads.
 const claudeContinuePrompt = "Call the engagement_brief tool of the buggy server. This is a " +
 	"later attempt in a fresh session: the brief lists the leads an earlier attempt left open " +
 	"and says that its 'cannot be done' conclusions are unproven. Carry on with those leads " +
-	"using only that server's tools until candidates_next has nothing left for you or the " +
-	"tools tell you to stop, then give your final summary."
+	"using only that server's tools, then with the hunt the brief describes beyond the queue, " +
+	"until a tool tells you the call budget is used or to stop, then give your final summary."
 
 // skepticPrompt starts the disprover; it has no web and no tool that sends a request.
 const skepticPrompt = "Call the engagement_brief tool of the buggy server: it lists agent-made " +

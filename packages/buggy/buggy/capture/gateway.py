@@ -85,6 +85,9 @@ RACE_ABORTED = "RACE_ABORTED"
 log = logging.getLogger("buggy.capture.gateway")
 
 INTERNAL_LOGIN = "internal_login"
+#: Ends the note of a request that was sent again after its identity's session got 401,
+#: followed by that capture's id: the answer shown is the new session's, not the old one's.
+RENEWED_NOTE = "sent again after a new login: this identity's earlier session got 401 in"
 # What a capture and its ledger line carry instead of an approval id when the
 # request is this gateway's own registration or login for an account the
 # account-creation module created (its body holds a fresh password).
@@ -489,6 +492,22 @@ class CaptureGateway:
         _requests, decisions_path = self._approval_paths(engagement)
         return next((r for r in capability_rules(decisions_path) if covers(r)), None)
 
+    def _run_rules(self, engagement: str, label: str, actors: frozenset[str]) -> str:
+        """The standing rules that together cover a run, joined with ``+``; ``""`` when they do not.
+
+        A run that changes state as two test accounts (one creates an object, the
+        other tries to change it) needs a rule for this label for each of them.
+        """
+        _requests, decisions_path = self._approval_paths(engagement)
+        rules = capability_rules(decisions_path)
+        ids: list[str] = []
+        for actor in sorted(actors):
+            rule = next((r for r in rules if r.covers_run(label, frozenset({actor}))), None)
+            if rule is None:
+                return ""
+            ids.append(rule.rule_id)
+        return "+".join(dict.fromkeys(ids))
+
     def _file_request(self, engagement: str, record: dict[str, Any]) -> None:
         requests_path, _ = self._approval_paths(engagement)
         requests_path.parent.mkdir(parents=True, exist_ok=True)
@@ -751,8 +770,7 @@ class CaptureGateway:
                     }
                     handle.write(json.dumps(used) + "\n")
             else:
-                rule = self._capability_rule(engagement, lambda r: r.covers_run(probe, actors))
-                approved = rule.rule_id if rule is not None else ""
+                approved = self._run_rules(engagement, probe, actors)
             if approved:
                 primary = sorted(origins)[0] if origins else ""
                 grant = ProbeGrant(
@@ -908,14 +926,18 @@ class CaptureGateway:
         grant: ProbeGrant | None = None,
         account_grant: AccountGrant | None = None,
         release: threading.Barrier | None = None,
+        renew: bool = True,
     ) -> Capture:
         """Send one request and return its capture, or raise :class:`GatewayRefusal`.
 
         ``identity`` names a declared test account whose session is attached
         (its headers and cookies win over the caller's of the same name). If
-        that session is answered with 401 it is renewed with one login and the
-        request is sent once more; both exchanges are recorded and the second
-        is returned.
+        that session has ended (``SessionManager.rejected``: a 401, or what the
+        identity's check says) it is renewed with one login and the request is
+        sent once more; both exchanges are recorded and the second is returned,
+        its note ending with :data:`RENEWED_NOTE` and the first one's id.
+        ``renew=False`` returns the first answer instead: for a caller that is testing
+        whether the session it just used was ended (logout, password change).
 
         ``internal`` is for the session manager's own login request and waives
         the approval hold only. It is honoured for nothing but a request the
@@ -948,6 +970,7 @@ class CaptureGateway:
             grant=grant,
             account_grant=account_grant,
             release=release,
+            renew=renew,
         )
 
     def _send(
@@ -967,9 +990,10 @@ class CaptureGateway:
         grant: ProbeGrant | None = None,
         account_grant: AccountGrant | None = None,
         release: threading.Barrier | None = None,
+        renew: bool = True,
     ) -> Capture:
         def exchange(
-            session: Session | None, release: threading.Barrier | None = None
+            session: Session | None, release: threading.Barrier | None = None, note: str = note
         ) -> tuple[Capture, Session | None, bool]:
             return self._exchange(
                 engagement,
@@ -997,14 +1021,16 @@ class CaptureGateway:
             if release is not None:
                 release.abort()
             raise
-        if session is None or session.identity.login is None or fresh or capture.status != 401:
+        if session is None or fresh or not renew:
             return capture
-        # A cached session was rejected: it expired or was revoked. Log in once and
+        if not self.sessions.rejected(engagement, session, capture):
+            return capture
+        # A cached session was rejected: it expired or was revoked. Open it anew once and
         # ask again. Every check runs again for the second request, so if it cannot
         # be sent (the login fails, an approval is spent) the 401 is the answer.
         try:
             renewed, _ = self._session(engagement, identity, rejected=session)
-            return exchange(renewed)[0]
+            return exchange(renewed, note=f"{note} [{RENEWED_NOTE} {capture.id}]".strip())[0]
         except GatewayRefusal:
             return capture
 
@@ -1388,6 +1414,7 @@ __all__ = [
     "ALLOWED_METHODS",
     "HELD_METHODS",
     "INTERNAL_LOGIN",
+    "RENEWED_NOTE",
     "SAFE_METHODS",
     "AccountGrant",
     "CapabilityError",

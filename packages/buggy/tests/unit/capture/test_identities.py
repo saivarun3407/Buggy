@@ -656,6 +656,148 @@ class TestLoginFlow:
         assert origin.seen == []  # neither the login nor the request left
 
 
+DENIED_URL = "https://app.acme.test/api/admin"
+SIGN_IN_PAGE = "https://app.acme.test/login?next=/api/me"
+
+
+def _checked(document: dict, **check: str) -> dict:
+    """``document`` with a check on both identities: only a signed-in session gets ME_URL."""
+    for identity in document["identities"]:
+        identity["check"] = {"url": ME_URL, **check}
+    return document
+
+
+class TestSessionCheck:
+    """A session that is not, or no longer, signed in is noticed and never sent as if it were."""
+
+    def test_a_pasted_session_that_is_not_signed_in_is_refused_loudly(self, env) -> None:
+        gateway, origin, roots, _store, _sessions, _app = env
+        _write(roots, _checked(_document()))
+        with pytest.raises(GatewayRefusal) as refused:
+            gateway.send("acme", "GET", DENIED_URL, identity="bob")
+        detail = str(refused.value.to_dict())
+        assert refused.value.code == "LOGIN_FAILED" and "not signed in" in detail
+        assert "identities.json" in detail and "401" in detail
+        assert not any(secret in detail for secret in SECRETS)
+        # The request itself was never sent signed out, and the check is not hammered.
+        with pytest.raises(GatewayRefusal):
+            gateway.send("acme", "GET", DENIED_URL, identity="bob")
+        assert origin.count("GET", DENIED_URL) == 0 and origin.count("GET", ME_URL) == 1
+
+    def test_a_pasted_session_that_passes_its_check_is_used(self, env) -> None:
+        gateway, origin, roots, _store, _sessions, app = env
+        app.valid.add(STATIC_TOKEN)  # the control: bob's token is a live one
+        _write(roots, _checked(_document(), contains="alice"))
+        assert gateway.send("acme", "GET", ME_URL, identity="bob").status == 200
+        (check,) = gateway.store.list("acme", probe="session_check")
+        assert check.identity == "bob" and check.status == 200
+
+    def test_a_login_whose_session_fails_the_check_is_not_a_session(self, env) -> None:
+        gateway, origin, roots, _store, sessions, _app = env
+        # A 200 that carries a token the application does not honour (an unverified account).
+        origin.routes[("POST", LOGIN_URL)] = (200, {"authentication": {"token": "tok-unusable"}})
+        _write(roots, _checked(_document()))
+        with pytest.raises(LoginError) as failed:
+            sessions.auth_for("acme", "alice")
+        assert "not signed in" in str(failed.value) and "tok-unusable" not in str(failed.value)
+
+    def test_an_endpoint_that_answers_401_to_everybody_costs_no_login(self, env) -> None:
+        gateway, origin, roots, _store, _sessions, _app = env
+        clock = _clock_of(gateway)
+        origin.routes[("GET", DENIED_URL)] = (401, {"error": "admins only"})
+        _write(roots, _checked(_document()))
+        assert gateway.send("acme", "GET", ME_URL, identity="alice").status == 200
+        clock["now"] += 30
+        for _ in range(5):
+            assert gateway.send("acme", "GET", DENIED_URL, identity="alice").status == 401
+        # The check said the session is fine: one login in all, each request sent once.
+        assert origin.count("POST", LOGIN_URL) == 1 and origin.count("GET", DENIED_URL) == 5
+
+    def test_an_ended_session_is_noticed_without_a_401(self, env) -> None:
+        gateway, origin, roots, _store, _sessions, app = env
+        clock = _clock_of(gateway)
+        page = "https://app.acme.test/orders"
+
+        def orders(headers, _body):  # a cookie application: signed out means a redirect
+            token = headers.get("authorization", "").removeprefix("Bearer ")
+            return (200, "orders") if token in app.valid else (302, "", [("Location", "/login")])
+
+        origin.routes[("GET", page)] = orders
+        _write(roots, _checked(_document()))
+        assert gateway.send("acme", "GET", page, identity="alice").status == 200
+        app.valid.clear()
+        clock["now"] += 30
+        assert gateway.send("acme", "GET", page, identity="alice").status == 200
+        assert origin.count("POST", LOGIN_URL) == 2
+
+        # Nor does it need any signal at all: the check is asked again after a while.
+        app.valid.clear()
+        quiet = "https://app.acme.test/quiet"
+        origin.routes[("GET", quiet)] = (200, "the same page for everybody")
+        clock["now"] += 61
+        gateway.send("acme", "GET", quiet, identity="alice")
+        assert origin.count("POST", LOGIN_URL) == 3
+        assert origin.seen[-1][2]["authorization"] == f"Bearer {TOKEN}-3"
+
+    def test_a_live_session_is_not_renewed_by_the_periodic_check(self, env) -> None:
+        gateway, origin, roots, _store, _sessions, _app = env
+        clock = _clock_of(gateway)
+        _write(roots, _checked(_document()))
+        for _ in range(3):
+            clock["now"] += 61
+            assert gateway.send("acme", "GET", ME_URL, identity="alice").status == 200
+        assert origin.count("POST", LOGIN_URL) == 1
+
+    def test_a_learned_check_that_stops_holding_is_forgotten_not_a_dead_session(self, env) -> None:
+        gateway, origin, _roots, _store, sessions, _app = env
+        clock = _clock_of(gateway)
+        profile = "https://app.acme.test/profile"
+        origin.routes[("GET", profile)] = (200, "the account was renamed by a test")
+        sessions.learn_check("acme", "bob", profile, "Bob Fixture")
+        assert sessions.has_check("acme", "bob") and not sessions.has_check("acme", "alice")
+        gateway.send("acme", "GET", ME_URL, identity="bob")
+        clock["now"] += 61
+        capture = gateway.send("acme", "GET", ME_URL, identity="bob")
+        assert capture.status == 401 and not sessions.has_check("acme", "bob")
+
+    def test_one_account_declared_twice_is_refused(self, env) -> None:
+        _gateway, _origin, roots, store, _sessions, _app = env
+        document = _document()
+        document["identities"].append({**_bob(), "name": "carol"})
+        _write(roots, document)
+        with pytest.raises(IdentityError) as bad:
+            store.load("acme")
+        assert bad.value.field == "identities[2]" and "'bob'" in bad.value.problem
+        assert not any(secret in str(bad.value) for secret in SECRETS)
+        # Two accounts that differ only in their session are two accounts.
+        document["identities"][2]["static"]["cookies"]["sid"] = "carolcookie-0123456789ab"
+        _write(roots, document)
+        assert set(store.load("acme")) == {"alice", "bob", "carol"}
+
+    @pytest.mark.parametrize(
+        ("check", "field"),
+        [
+            ({"url": "/api/me"}, "identities[1].check.url"),
+            ({"url": "https://user:pw@app.acme.test/me"}, "identities[1].check.url"),
+            ({"url": ME_URL, "contains": 7}, "identities[1].check.contains"),
+            ({"url": ME_URL, "status": 200}, "identities[1].check.status"),
+        ],
+    )
+    def test_a_malformed_check_names_the_field(self, env, check, field) -> None:
+        _gateway, _origin, roots, store, _sessions, _app = env
+        document = _document()
+        document["identities"][1]["check"] = check
+        _write(roots, document)
+        with pytest.raises(IdentityError) as bad:
+            store.load("acme")
+        assert bad.value.field == field
+
+
+def _clock_of(gateway: CaptureGateway) -> dict:
+    """The mutable clock the ``env`` fixture gave the gateway's session manager."""
+    return gateway.sessions._clock.__closure__[0].cell_contents  # noqa: SLF001
+
+
 class TestExtract:
     """Each ``extract`` source, through a real login."""
 

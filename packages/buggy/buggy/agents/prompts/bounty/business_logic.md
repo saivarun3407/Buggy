@@ -64,11 +64,11 @@ tenant-boundary violations driven by workflow rather than direct authZ.
   across two declared accounts from `identities_list`.
 - `surface_crawl` (signed in with `identity`) to map multi-step workflows
   and forms without submitting them.
-- Recipe steps run in order, so a recipe cannot fire a race: the
-  concurrency driver below has to send the burst, and the resulting state
-  (balance changed, limit overrun) is then shown with a recipe or an
-  `http_send` capture. With `sandbox_network` blocked, report the race as
-  untested.
+- Races go through the gateway too: a recipe step with `"parallel": N`
+  (2-10) releases N copies of the limit-once request at the same moment.
+  Read the state before it and after it in their own steps and put the
+  verdict on the read-back (balance, uses left, count), with the "before"
+  value as the control.
 
 ## Structured tools (`dast_*` send their own requests: leads only, per `<FINDING_LIFECYCLE>`)
 - `dast_crawl` — crawl the target to map multi-step workflows and forms

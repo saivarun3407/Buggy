@@ -475,6 +475,8 @@ class Workbench:
             if not isinstance(loaded, recipes.Recipe):
                 return loaded
             result = recipes.execute(self.gateway, name, loaded)
+            if result.get("code") == "APPROVAL_REQUIRED":
+                result = self._keep_held(name, loaded, result, author)
             outcome = str(result.get("outcome") or result.get("code") or "")
             self.recipes.record_outcome(name, loaded, outcome)
             entry = self._record(
@@ -487,6 +489,30 @@ class Workbench:
             return self.after_recipe(name, loaded, result, author)
 
         return self._guard(run)
+
+    def _keep_held(
+        self, engagement: str, recipe: recipes.Recipe, result: dict[str, Any], author: str
+    ) -> dict[str, Any]:
+        """Save a recipe whose run waits for the operator, and say how to run it again.
+
+        The approval is for this exact recipe. An agent that moves on (or a later
+        attempt in a fresh session) could not rebuild it byte for byte, so the
+        approved run would never happen: ``recipe_list`` shows it with the outcome
+        ``APPROVAL_REQUIRED``. A different recipe already saved under the name is kept.
+        """
+        saved = self.recipes.get(engagement, recipe.name)
+        if saved is None:
+            self.recipes.save(engagement, recipe, author)
+        elif recipes.canonical_json(saved["recipe"]) != recipe.canonical:
+            return result
+        return {
+            **result,
+            "saved_as": recipe.name,
+            "run_again": (
+                "Saved. Go on with other work; once the operator allows it, recipe_run "
+                f'{{"use": "{recipe.name}"}} runs this exact recipe.'
+            ),
+        }
 
     def after_recipe(
         self, engagement: str, recipe: recipes.Recipe, result: dict[str, Any], author: str

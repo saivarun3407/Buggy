@@ -208,6 +208,8 @@ class _Walk(crawl._Crawl):  # noqa: SLF001 - same package, the crawler it extend
         self.filled: list[dict[str, Any]] = []
         self.tried: dict[str, set[str]] = {}
         self.own_data: list[str] = []
+        #: The marker each ``own_data`` URL showed.
+        self.shown: dict[str, str] = {}
         self.owned: list[str] = []
         self.stopped = False
 
@@ -258,8 +260,10 @@ class _Walk(crawl._Crawl):  # noqa: SLF001 - same package, the crawler it extend
         if not answered:
             return
         body = crawl._decode(capture)  # noqa: SLF001 - same package
-        if self.markers and any(marker in body for marker in self.markers):
+        marker = next((m for m in self.markers if m in body), "")
+        if marker:
             self.own_data.append(url)
+            self.shown.setdefault(url, marker)
         kind = crawl._header(capture, "content-type").split(";")[0].strip().lower()  # noqa: SLF001
         if kind != "application/json" and not kind.endswith("+json"):
             return
@@ -384,7 +388,43 @@ def walk(
     if not state.stopped:
         state.run()  # what the reserve did not use goes to the rest of the walk
     state.truncated = state.stopped or bool(state.queue)
-    return state.result()
+    proof = _session_proof(gateway, engagement, state)
+    out = state.result()
+    out["session"] = proof
+    return out
+
+
+#: Pages of a walk asked once more signed out, to find one that proves the session.
+PROOF_TRIES = 2
+
+
+def _session_proof(gateway: CaptureGateway, engagement: str, state: _Walk) -> str:
+    """``"proven"`` when the gateway can tell this account's session from a signed-out one.
+
+    A page of the walk that showed the account's own marker is asked for once
+    more without the session. When it is then refused, or no longer shows the
+    marker, it becomes the identity's check (``SessionManager.learn_check``):
+    the gateway asks it again while the account is used, and a session that
+    ended is opened anew or reported, instead of being sent signed out.
+    ``"unproven"`` when the walk found no such page, or had no request left to ask.
+    """
+    sessions, name = gateway.sessions, state.identity
+    if sessions.has_check(engagement, name):
+        return "proven"
+    for url in list(state.shown)[:PROOF_TRIES]:
+        if state.requested >= state.max_requests:
+            break  # the proof is part of the walk's budget
+        try:
+            bare = gateway.send(engagement, "GET", url, note=f"{NOTE}: signed out", probe=PROBE)
+        except GatewayRefusal:
+            continue
+        state.requested += 1
+        if bare.error or bare.status is None or bare.status == 429 or bare.status >= 500:
+            continue
+        if not 200 <= bare.status < 300 or state.shown[url] not in crawl._decode(bare):  # noqa: SLF001
+            sessions.learn_check(engagement, name, url, state.shown[url])
+            return "proven"
+    return "unproven"
 
 
 def _json_value(body: bytes) -> Any:

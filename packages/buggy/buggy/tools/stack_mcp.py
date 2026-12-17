@@ -302,10 +302,11 @@ async def http_send(
 ) -> str:
     """Send one HTTP request to an in-scope target through the capture gateway. The exchange
     is recorded outside your reach; the returned capture_id is what a finding cites as proof.
-    Redirects are returned, not followed. A state-changing method may return
-    APPROVAL_REQUIRED: tell the operator, then re-send the identical request. identity names a
-    test account from identities_list: the gateway logs in and attaches the session, so you
-    never handle a password or token."""
+    The first 6000 characters of the response body come back (response_body_chars is its whole
+    length): read on or search it with http_capture. Redirects are returned, not followed. A
+    state-changing method may return APPROVAL_REQUIRED: tell the operator, then re-send the
+    identical request. identity names a test account from identities_list: the gateway logs in
+    and attaches the session, so you never handle a password or token."""
     return await _engagement_call(
         "capture",
         "http_send",
@@ -326,10 +327,22 @@ async def http_replay(capture_id: str) -> str:
 
 
 @tool
-async def http_capture(capture_id: str, body_chars: int = 8000) -> str:
-    """One captured exchange in full (credentials in headers are redacted)."""
+async def http_capture(
+    capture_id: str, body_chars: int = 8000, offset: int = 0, find: str = ""
+) -> str:
+    """One captured exchange (credentials are redacted). http_send shows only the first 6000
+    characters of a response; this reads the rest. The body comes in windows of body_chars (at
+    most 40000) starting at offset: response_body_chars is its whole length, next_offset where
+    to read on. find="email" (a literal string, case ignored) returns instead every place it
+    occurs in the whole stored body with the text around it: use it to look for another
+    user's marker, a secret or a field name in a large list, page or script."""
     return await _engagement_call(
-        "capture", "http_capture", capture_id=capture_id, body_chars=body_chars
+        "capture",
+        "http_capture",
+        capture_id=capture_id,
+        body_chars=body_chars,
+        offset=offset,
+        find=find,
     )
 
 
@@ -397,7 +410,8 @@ async def recipe_run(recipe_json: str) -> str:
     not_sent), a summary and capture ids per step; extracted values are never returned. A
     failed expect stops the run as precondition_failed: that is not a finding. A recipe with
     any POST/PUT/PATCH/DELETE step may return APPROVAL_REQUIRED: one approval covers one run of
-    that exact recipe. A positive result is queued (finding_id); finding_verify re-runs it."""
+    that exact recipe, which is then saved (saved_as) so {"use": "<name>"} runs it once it is
+    allowed. A positive result is queued (finding_id); finding_verify re-runs it."""
     return await _actor_call("recipe_run", recipe_json=recipe_json)
 
 

@@ -44,6 +44,7 @@ from buggy.capture.gateway import (
     GatewayRefusal,
     Roots,
 )
+from buggy.capture.identities import SessionManager
 from buggy.capture.workbench import WORKBENCH_TOOL_NAMES
 from buggy.middleware._audit_sink import iter_records, verify_ledger
 
@@ -699,3 +700,196 @@ class TestOperatorFinishesTheSignUp:
         created.parent.mkdir(parents=True, exist_ok=True)
         created.write_text("{ not json")
         assert [row["name"] for row in gateway.identities.public("acme")] == ["carol"]
+
+
+# ── cookie sessions: what counts as signed in, and noticing when it ends ────
+
+SIGNUP_URL = f"{BASE}/signup"
+DASHBOARD_URL = f"{BASE}/dashboard"
+
+
+class CookieSite:
+    """A server-rendered application: every visitor has a ``sid`` cookie, re-sent on every
+    answer; a page behind the login redirects a signed-out visitor to ``/login``.
+
+    ``verify_email``: the login answers with a notice until an emailed link is clicked.
+    ``rotate``: whether a login issues a new ``sid`` (``False``: the visitor's one is kept
+    and the login sets no cookie). ``refuse``: every login shows the form again.
+    """
+
+    def __init__(self, origin: Origin, *, verify_email=False, rotate=True, refuse=False) -> None:
+        self.verify_email, self.rotate, self.refuse = verify_email, rotate, refuse
+        self.users: dict[str, str] = {}
+        self.sessions: dict[str, str] = {}  # sid -> email ("" for a visitor)
+        self.issued = 0
+        self.notice = "Please confirm your email before signing in."
+        origin.routes[("GET", SEED)] = self.page(
+            '<a href="/signup">Sign up</a> <a href="/login">Log in</a>'
+        )
+        origin.routes[("GET", SIGNUP_URL)] = self.page(self.form("/signup", "Sign up", True))
+        origin.routes[("GET", LOGIN_URL)] = self.page(self.form("/login", "Log in", False))
+        origin.routes[("POST", SIGNUP_URL)] = self.signup
+        origin.routes[("POST", LOGIN_URL)] = self.login
+        origin.routes[("GET", DASHBOARD_URL)] = self.dashboard
+
+    @staticmethod
+    def form(action: str, label: str, confirm: bool) -> str:
+        again = '<input type="password" name="password_confirmation">' if confirm else ""
+        return (
+            f'<form method="post" action="{action}"><input type="email" name="email">'
+            f'<input type="password" name="password">{again}<button>{label}</button></form>'
+        )
+
+    def sid(self, headers) -> str:
+        pairs = (p.strip().partition("=") for p in headers.get("cookie", "").split(";"))
+        found = next((value for name, _eq, value in pairs if name == "sid"), "")
+        if found not in self.sessions:
+            self.issued += 1
+            found = f"sid{self.issued}-" + "0123456789abcdef"
+            self.sessions[found] = ""
+        return found
+
+    def page(self, html: str, status: int = 200, location: str = ""):
+        def answer(headers, _body):
+            extra = [("Set-Cookie", f"sid={self.sid(headers)}; Path=/; HttpOnly")]
+            if location:
+                extra.append(("Location", location))
+            return status, "text/html", f"<html><body>{html}</body></html>", extra
+
+        return answer
+
+    def signup(self, headers, body):
+        data = {k: v[0] for k, v in parse_qs(body.decode()).items()}
+        self.users[data["email"]] = data["password"]
+        return self.page("", 302, "/login")(headers, body)
+
+    def login(self, headers, body):
+        data = {k: v[0] for k, v in parse_qs(body.decode()).items()}
+        sid = self.sid(headers)
+        if self.refuse or self.users.get(data.get("email", "")) != data.get("password"):
+            html = "<p>Invalid email or password.</p>" + self.form("/login", "Log in", False)
+            return self.page(html)(headers, body)
+        if self.verify_email:
+            return self.page(self.notice)(headers, body)
+        if not self.rotate:
+            self.sessions[sid] = data["email"]
+            return 302, "text/html", "", [("Location", "/dashboard")]
+        self.issued += 1
+        fresh = f"sid{self.issued}-" + "fedcba9876543210"
+        self.sessions[fresh] = data["email"]
+        return (
+            302,
+            "text/html",
+            "",
+            [("Set-Cookie", f"sid={fresh}; Path=/"), ("Location", "/dashboard")],
+        )
+
+    def dashboard(self, headers, body):
+        email = self.sessions.get(self.sid(headers), "")
+        if not email:
+            return self.page("", 302, "/login?next=/dashboard")(headers, body)
+        return self.page(f"Signed in as {email}")(headers, body)
+
+    def signed_in(self) -> int:
+        return sum(1 for email in self.sessions.values() if email)
+
+
+@pytest.fixture
+def site(tmp_path: Path):
+    roots = _roots(tmp_path)
+    _write_roe(roots, _roe())
+    origin = Origin()
+    gateway = CaptureGateway(roots, opener=origin, sleep=lambda _s: None)
+    clock = {"now": 1_700_000_000.0}
+    gateway.sessions = SessionManager(gateway, gateway.identities, clock=lambda: clock["now"])
+    yield gateway, origin, clock
+    gateway.store.close()
+
+
+class TestSignedInForReal:
+    def test_a_login_that_asks_for_email_verification_is_not_a_session(self, site) -> None:
+        gateway, origin, _clock = site
+        app = CookieSite(origin, verify_email=True)
+        result = provision(gateway, "acme", [SEED])
+        # The application answered 200 and re-sent the visitor's cookie: nobody is signed in.
+        assert app.signed_in() == 0
+        assert result["ok"] is False and result["created"] == []
+        assert {f["reason"] for f in result["failed"]} == {EMAIL_VERIFICATION}
+        assert gateway.identities.load("acme") == {}
+
+    def test_a_session_nothing_proves_is_not_left_on_file(self, site) -> None:
+        gateway, origin, _clock = site
+        app = CookieSite(origin, verify_email=True)
+        app.notice = "Your account is waiting for an administrator."  # no known wording
+        result = provision(gateway, "acme", [SEED])
+        # The login handed out nothing new and no page shows the account signed in.
+        assert app.signed_in() == 0 and result["ok"] is False
+        assert {f["reason"] for f in result["failed"]} == {LOGIN_FAILED}
+        assert gateway.identities.load("acme") == {}  # nothing to walk signed out
+
+    def test_a_login_answered_with_the_login_form_is_not_a_session(self, site) -> None:
+        gateway, origin, _clock = site
+        app = CookieSite(origin, refuse=True)
+        result = provision(gateway, "acme", [SEED])
+        assert app.signed_in() == 0 and result["ok"] is False
+        assert {f["reason"] for f in result["failed"]} == {LOGIN_FAILED}
+        assert gateway.identities.load("acme") == {}
+
+    def test_a_login_that_keeps_the_visitor_cookie_is_a_session(self, site) -> None:
+        gateway, origin, _clock = site
+        app = CookieSite(origin, rotate=False)  # the login itself sets no cookie
+        result = provision(gateway, "acme", [SEED])
+        assert result["created"] == ["auto1", "auto2"] and app.signed_in() == 2
+        page = gateway.send("acme", "GET", DASHBOARD_URL, identity="auto1")
+        assert page.status == 200 and b"Signed in as" in page.response_body
+
+    def test_a_session_is_proven_and_its_check_is_learned(self, site) -> None:
+        gateway, origin, _clock = site
+        app = CookieSite(origin)
+        result = provision(gateway, "acme", [SEED])
+        assert result["created"] == ["auto1", "auto2"] and app.signed_in() == 2
+        # The page the login led to answers the account and redirects a visitor.
+        assert gateway.sessions.has_check("acme", "auto1")
+        assert gateway.sessions.has_check("acme", "auto2")
+
+
+class TestSessionEnds:
+    def test_a_created_account_is_signed_in_again_when_its_session_ends(self, site) -> None:
+        gateway, origin, clock = site
+        app = CookieSite(origin)
+        provision(gateway, "acme", [SEED])
+        logins = origin.count("POST", LOGIN_URL)
+        app.sessions.clear()  # the application signs everybody out
+        clock["now"] += 900
+
+        page = gateway.send("acme", "GET", DASHBOARD_URL, identity="auto1")
+        assert page.status == 200 and b"Signed in as" in page.response_body
+        assert origin.count("POST", LOGIN_URL) == logins + 1
+        # The login was the account-creation exemption's, with its body redacted.
+        renewed = [
+            c for c in gateway.store.list("acme") if c.url == LOGIN_URL and c.method == "POST"
+        ]
+        assert all(c.approval_id == ACCOUNT_CREATION for c in renewed)
+
+    def test_a_live_session_is_checked_and_kept(self, site) -> None:
+        gateway, origin, clock = site
+        CookieSite(origin)
+        provision(gateway, "acme", [SEED])
+        logins = origin.count("POST", LOGIN_URL)
+        for _ in range(3):
+            clock["now"] += 900
+            assert gateway.send("acme", "GET", DASHBOARD_URL, identity="auto1").status == 200
+        assert origin.count("POST", LOGIN_URL) == logins
+
+    def test_nothing_is_signed_in_again_once_the_switch_is_off(self, site, tmp_path: Path) -> None:
+        gateway, origin, clock = site
+        app = CookieSite(origin)
+        provision(gateway, "acme", [SEED])
+        logins = origin.count("POST", LOGIN_URL)
+        _write_roe(_roots(tmp_path), _roe(enabled=False))
+        app.sessions.clear()
+        clock["now"] += 900
+        with pytest.raises(GatewayRefusal) as refused:
+            gateway.send("acme", "GET", DASHBOARD_URL, identity="auto1")
+        assert refused.value.code == "LOGIN_FAILED" and "not signed in" in refused.value.detail
+        assert origin.count("POST", LOGIN_URL) == logins

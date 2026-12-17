@@ -20,10 +20,17 @@ from buggy.capture.canary import Canary
 from buggy.capture.gateway import CaptureGateway, GatewayRefusal, Roots
 from buggy.capture.probes import describe, run_probe
 from buggy.capture.probes.registry import IDENTITY_NOTE
+from buggy.capture.store import MAX_STORED_BODY, Capture
 from buggy.capture.workbench import WORKBENCH_TOOL_NAMES, Workbench, register_workbench
 from buggy.notify import Notifier, approval_event, finding_event
 
 DEFAULT_PORT = 9461
+#: Response-body characters http_send returns; http_capture reads on from there.
+SEND_BODY_CHARS = 6000
+MAX_BODY_CHARS = 40000
+#: http_capture(find=...): matches listed, and the text shown either side of each.
+MAX_MATCHES = 20
+MATCH_CONTEXT = 160
 
 INSTRUCTIONS = (
     "Evidence-grade HTTP for the current engagement. Requests sent here are scope-checked, "
@@ -63,6 +70,47 @@ def _json_arg(raw: str, name: str) -> Any:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
         raise GatewayRefusal("BAD_ARGUMENT", f"{name} is not valid JSON: {exc}") from exc
+
+
+def body_window(capture: Capture, chars: int, offset: int = 0, find: str = "") -> dict[str, Any]:
+    """A capture as the agent reads it: one window of the response body, or where ``find`` is.
+
+    The stored body (up to ``MAX_STORED_BODY``) is redacted first, exactly as
+    ``Capture.detail`` does it, so an offset or a match never shows what the
+    plain view hides. ``response_body_chars`` is the whole length and
+    ``next_offset`` the place to read on from. With ``find`` (a literal string,
+    case ignored) the body is replaced by ``matches``: each offset with the text
+    around it, so a field deep in a large response is found in one call.
+    """
+    detail = capture.detail(body_chars=MAX_STORED_BODY)
+    body = str(detail["response_body"])
+    total = len(body)
+    start = max(0, min(int(offset), total))
+    end = start + chars
+    out = {
+        **detail,
+        "request_body": str(detail["request_body"])[:chars],
+        "response_body": body[start:end],
+        "response_body_chars": total,
+        "response_truncated": end < total or capture.response_bytes > len(capture.response_body),
+    }
+    if start:
+        out["response_body_offset"] = start
+    if end < total:
+        out["next_offset"] = end
+    needle = str(find or "").lower()
+    if needle:
+        lowered = body.lower()
+        found: list[dict[str, Any]] = []
+        at = lowered.find(needle)
+        while at != -1 and len(found) < MAX_MATCHES:
+            context = body[max(0, at - MATCH_CONTEXT) : at + len(needle) + MATCH_CONTEXT]
+            found.append({"offset": at, "context": context})
+            at = lowered.find(needle, at + len(needle))
+        del out["response_body"]
+        out.pop("next_offset", None)
+        out.update(matches=found, match_count=lowered.count(needle))
+    return out
 
 
 class CaptureTools:
@@ -116,7 +164,7 @@ class CaptureTools:
                 note=note,
                 identity=str(identity or ""),
             )
-            return {"status": "sent", **capture.detail(body_chars=6000)}
+            return {"status": "sent", **body_window(capture, SEND_BODY_CHARS)}
 
         return self._guard(run)
 
@@ -129,7 +177,12 @@ class CaptureTools:
         )
 
     def http_capture(
-        self, engagement: str, capture_id: str, body_chars: int = 8000
+        self,
+        engagement: str,
+        capture_id: str,
+        body_chars: int = 8000,
+        offset: int = 0,
+        find: str = "",
     ) -> dict[str, Any]:
         def run() -> dict[str, Any]:
             capture = self.gateway.store.get(self._engagement(engagement), capture_id)
@@ -137,7 +190,8 @@ class CaptureTools:
                 raise GatewayRefusal(
                     "UNKNOWN_CAPTURE", f"no capture {capture_id!r} in this engagement"
                 )
-            return capture.detail(body_chars=max(200, min(int(body_chars), 40000)))
+            chars = max(200, min(int(body_chars), MAX_BODY_CHARS))
+            return body_window(capture, chars, offset, find)
 
         return self._guard(run)
 
@@ -199,9 +253,11 @@ def register_tools(mcp: Any, tools: CaptureTools) -> None:
         identity: str = "",
     ) -> dict[str, Any]:
         """Send one HTTP request to an in-scope target and record it. Returns capture_id,
-        status, headers and body. Redirects are returned, not followed. State-changing
-        methods may return APPROVAL_REQUIRED. headers_json is a JSON object. identity names
-        a declared test account (identities_list) whose session the gateway attaches."""
+        status, headers and the first 6000 characters of the body (response_body_chars is
+        its whole length; http_capture reads on or searches it). Redirects are returned,
+        not followed. State-changing methods may return APPROVAL_REQUIRED. headers_json is
+        a JSON object. identity names a declared test account (identities_list) whose
+        session the gateway attaches."""
         return tools.http_send(engagement, method, url, headers_json, body, note, identity)
 
     @mcp.tool()
@@ -211,9 +267,14 @@ def register_tools(mcp: Any, tools: CaptureTools) -> None:
         return tools.http_replay(engagement, capture_id)
 
     @mcp.tool()
-    def http_capture(engagement: str, capture_id: str, body_chars: int = 8000) -> dict[str, Any]:
-        """One captured exchange in full (credentials in headers are redacted)."""
-        return tools.http_capture(engagement, capture_id, body_chars)
+    def http_capture(
+        engagement: str, capture_id: str, body_chars: int = 8000, offset: int = 0, find: str = ""
+    ) -> dict[str, Any]:
+        """One captured exchange (credentials are redacted). The response body comes in
+        windows of body_chars (at most 40000) starting at offset; response_body_chars is its
+        whole length and next_offset where to read on. find (a literal string, case ignored)
+        returns instead where it occurs in the whole stored body, each with its context."""
+        return tools.http_capture(engagement, capture_id, body_chars, offset, find)
 
     @mcp.tool()
     def http_captures(

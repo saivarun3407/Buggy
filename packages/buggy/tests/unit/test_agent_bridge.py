@@ -143,6 +143,42 @@ class TestBrief:
         assert "cannot be verified" not in text
         assert "finding_verify also re-sends the http_send captures a finding cites" in text
 
+    def test_it_names_only_tools_the_agent_has(self, tmp_path: Path, monkeypatch) -> None:
+        # A brief that names a tool the bridge does not offer costs the run a wasted call.
+        import re
+
+        from buggy.capture.mcp_server import TOOL_NAMES as capture_names
+        from buggy.pipeline.mcp_server import TOOL_NAMES as recon_names
+        from buggy.tools.stack_mcp import ALL_STACK_MCP_TOOLS
+
+        for name in ("RECON", "CAPTURE", "SCOPE", "BROWSER"):
+            monkeypatch.setenv(f"BUGGY_MCP_{name}_URL", "http://unused.invalid/mcp")
+        monkeypatch.delenv("BUGGY_AGENT_WEB", raising=False)
+        offered = set(agent_bridge.tool_table())
+        known = {t.name for t in ALL_STACK_MCP_TOOLS} | set(capture_names) | set(recon_names)
+        known |= {"report_record_finding", "bounty_scope_check", "ingest_bounty_scope"}
+        text = agent_bridge.brief(scope(tmp_path), "acme")
+        named = set(re.findall(r"[a-z]+(?:_[a-z]+)+", text)) & (known | offered)
+        assert {"http_capture", "recipe_list", "authz_matrix_run", "program_info"} <= named
+        assert named <= offered, sorted(named - offered)
+        assert "roe.json" not in text  # this agent has no workspace to read a file from
+
+    def test_it_does_not_stop_at_an_empty_queue_and_says_what_does_not_pay(
+        self, tmp_path: Path
+    ) -> None:
+        text = agent_bridge.brief(scope(tmp_path), "acme")
+        assert "The queue is where you start, not where you stop" in text
+        for step in ("Object access (IDOR/BOLA)", "Workflow and money", "Account flows"):
+            assert step in text, step
+        assert "what programs do not pay for" in text and "missing security headers" in text
+        assert "ruled out: <class> at <METHOD path>" in text  # a negative is recorded
+
+    def test_a_held_state_changing_check_is_queued_not_dropped(self, tmp_path: Path) -> None:
+        text = agent_bridge.brief(scope(tmp_path), "acme")
+        assert "continue with read-only work" not in text
+        assert "Do not wait for it and do not drop the test" in text
+        assert "last_outcome is APPROVAL_REQUIRED" in text and '{"use": name}' in text
+
     def test_targets_fall_back_to_the_enforced_scope(self, tmp_path: Path) -> None:
         control = scope(tmp_path)
         path = control / "acme" / "roe.json"
