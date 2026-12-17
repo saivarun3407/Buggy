@@ -1010,7 +1010,15 @@ class _OrderApp(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         order_id = self.path.rsplit("/", 1)[-1]
         owner = self.server.orders.get(order_id)
-        if owner is None:
+        if self.server.blips:
+            # An answer of the infrastructure in front of the app, not of the app.
+            self.send_response(self.server.blips.pop(0))
+            self.send_header("Retry-After", "0")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self._who() in self.server.revoked:
+            self._reply(401, {"error": "session expired"})
+        elif owner is None:
             self._reply(404, {"error": "no such order"})
         elif self.server.enforce_ownership and owner != self._who():
             self._reply(403, {"error": "not your order"})
@@ -1027,6 +1035,8 @@ def order_api():
     server = ThreadingHTTPServer(("127.0.0.1", 0), _OrderApp)
     server.orders = {}
     server.enforce_ownership = False
+    server.blips = []
+    server.revoked = set()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield server, f"http://127.0.0.1:{server.server_address[1]}"
@@ -1104,6 +1114,15 @@ def _run_poc(
     )
 
 
+_IDOR_FINDING = {
+    "id": "F-idor-0002",
+    "title": "Another user can read an order",
+    "class": "access_control",
+    "severity": "high",
+    "method": "GET",
+}
+
+
 class TestPoc:
     def test_generated_poc_calls_a_live_target_vulnerable_then_fixed(
         self, order_api, tmp_path: Path
@@ -1129,6 +1148,79 @@ class TestPoc:
         fixed = _run_poc(source, tmp_path)
         assert fixed.returncode == 1, fixed.stdout + fixed.stderr
         assert "[FIXED]" in fixed.stdout
+
+    def test_a_missing_session_is_never_reported_as_fixed(self, order_api, tmp_path: Path) -> None:
+        # A triager who runs the script without the test accounts' sessions must not be
+        # told the bug is fixed: the target is still vulnerable here.
+        _server, base = order_api
+        source = to_poc_script(_IDOR_FINDING, [], _idor_recipe(base))
+        result = _run_poc(source, tmp_path, auth={"BUGGY_AUTH_ALICE": "Authorization: alice"})
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert "[INCONCLUSIVE]" in result.stdout and "BUGGY_AUTH_BOB" in result.stdout
+        assert "[FIXED]" not in result.stdout and "BUGGY_AUTH_ALICE" not in result.stdout
+
+    @pytest.mark.parametrize("status", [408, 429, 502, 503, 504])
+    def test_one_rate_limit_or_gateway_error_is_retried(
+        self, order_api, tmp_path: Path, status: int
+    ) -> None:
+        server, base = order_api
+        source = to_poc_script(_IDOR_FINDING, [], _idor_recipe(base))
+        server.blips = [status]
+        result = _run_poc(source, tmp_path)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "[VULNERABLE]" in result.stdout
+
+    def test_a_target_that_keeps_rate_limiting_is_inconclusive_not_fixed(
+        self, order_api, tmp_path: Path
+    ) -> None:
+        server, base = order_api
+        source = to_poc_script(_IDOR_FINDING, [], _idor_recipe(base))
+        server.blips = [429] * 20
+        result = _run_poc(source, tmp_path)
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert "[INCONCLUSIVE]" in result.stdout and "429" in result.stdout
+        assert "[FIXED]" not in result.stdout
+
+    def test_an_expired_session_is_inconclusive_not_fixed(self, order_api, tmp_path: Path) -> None:
+        server, base = order_api
+        source = to_poc_script(_IDOR_FINDING, [], _idor_recipe(base))
+        server.revoked = {"bob"}
+        result = _run_poc(source, tmp_path)
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert "[INCONCLUSIVE]" in result.stdout and "BUGGY_AUTH_BOB" in result.stdout
+        assert "[FIXED]" not in result.stdout
+
+    def test_a_refusal_is_still_reported_as_fixed(self, order_api, tmp_path: Path) -> None:
+        # The other direction: 403 to a valid session is the application's answer.
+        server, base = order_api
+        source = to_poc_script(_IDOR_FINDING, [], _idor_recipe(base))
+        server.enforce_ownership = True
+        result = _run_poc(source, tmp_path)
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "[FIXED]" in result.stdout
+
+    def test_captures_sent_with_their_own_credentials_name_an_account(self, env) -> None:
+        # An IDOR proven by pasting each account's token into the request has no declared
+        # identity. The token is stripped from the script, so each distinct credential
+        # needs a variable the triager can fill, or every step is replayed signed out.
+        gateway, _site, _roots = env
+        first = gateway.send("acme", "GET", ORDER_URL, headers={"Authorization": "Bearer one-1111"})
+        second = gateway.send(
+            "acme", "GET", ORDER_URL, headers={"Authorization": "Bearer two-2222"}
+        )
+        again = gateway.send("acme", "GET", ORDER_URL, headers={"Authorization": "Bearer one-1111"})
+        anonymous = gateway.send("acme", "GET", ORDER_URL)
+        finding = {
+            "id": "F-raw-0001",
+            "engagement": "acme",
+            "title": "replayed from captures",
+            "class": "access_control",
+            "assertions": [{"capture_id": second.id, "expect": {"status": [200]}}],
+        }
+        source = to_poc_script(finding, [first, second, again, anonymous], None)
+        assert "one-1111" not in source and "two-2222" not in source
+        identities = [step["identity"] for step in _poc_data(source)["steps"]]
+        assert identities == ["account-1", "account-2", "account-1", ""]
 
     def test_captures_path_drops_the_identity_session(self, env) -> None:
         gateway, _site, _roots = env
@@ -1414,9 +1506,11 @@ class TestPocFeatures:
         assert vulnerable.returncode == 0, vulnerable.stdout + vulnerable.stderr
         assert "[VULNERABLE]" in vulnerable.stdout
 
-        # Without that exact variable name the authenticated step gets no session.
+        # Without that exact variable name the authenticated step has no session, and a
+        # signed-out replay says nothing about the fix: the script names the variable.
         unset = _run_poc(source, tmp_path, auth={})
-        assert unset.returncode == 1 and "[FIXED]" in unset.stdout
+        assert unset.returncode == 2 and "[FIXED]" not in unset.stdout
+        assert "BUGGY_AUTH_USER_A_X_IO" in unset.stdout
 
     def test_a_multipart_upload_poc_builds_the_file_the_target_stores(
         self, feature_api, tmp_path: Path

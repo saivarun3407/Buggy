@@ -458,8 +458,23 @@ def _poc_from_captures(finding: dict[str, Any], captures: list[Capture]) -> dict
             assertions.setdefault(assertion["capture_id"], []).append(assertion)
     steps: list[dict[str, Any]] = []
     vulnerable_if: list[dict[str, Any]] = []
+    # A capture sent with its own credential headers (no declared identity) loses them
+    # in _poc_capture_step. Each distinct credential gets a label, so the triager can
+    # supply that account's session through BUGGY_AUTH_ACCOUNT_<n>; the value is not written.
+    accounts: dict[tuple[tuple[str, str], ...], str] = {}
     for capture in captures:
         step = _poc_capture_step(capture)
+        if not step["identity"]:
+            hidden = SENSITIVE_HEADERS | frozenset(capture.redact_headers)
+            secret = tuple(
+                sorted(
+                    (name.lower(), value)
+                    for name, value in capture.request_headers.items()
+                    if name.lower() in hidden
+                )
+            )
+            if secret:
+                step["identity"] = accounts.setdefault(secret, f"account-{len(accounts) + 1}")
         steps.append(step)
         for assertion in assertions.get(capture.id, []):
             vulnerable_if.extend(_poc_conditions(capture.id, assertion))

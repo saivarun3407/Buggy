@@ -899,3 +899,264 @@ class TestService:
         # A finding is visible only in its own engagement.
         assert env.service.get("other", finding)["code"] == "UNKNOWN_FINDING"
         assert env.service.list("other")["count"] == 0
+
+
+def _declare_login(roots: Roots, names: tuple[str, ...], engagement: str = "acme") -> None:
+    """Identities that sign in for a bearer token (the gateway renews it on a 401)."""
+    folder = roots.secrets / engagement
+    folder.mkdir(parents=True, exist_ok=True)
+    document = {
+        "identities": [
+            {
+                "name": name,
+                "login": {
+                    "request": {
+                        "method": "POST",
+                        "url": "https://app.acme.test/auth/token",
+                        "body": json.dumps({"user": name, "password": "{password}"}),
+                    },
+                    "credentials": {"password": "pw"},
+                    "extract": [{"name": "token", "from": "json", "path": "token"}],
+                    "apply": {"headers": {"Authorization": "Bearer {token}"}},
+                    "success": {"status": 200},
+                },
+            }
+            for name in names
+        ]
+    }
+    (folder / "identities.json").write_text(json.dumps(document))
+
+
+class TestTheCapturesIdentityIsReplayed:
+    """An agent sends as a declared account and cites the capture without repeating the name.
+
+    Bearer tokens expire in minutes on real APIs: the replay must use the account's
+    current session, not the token that was copied into the capture.
+    """
+
+    def _env(self, tmp_path: Path, *, vulnerable: bool) -> tuple[Env, dict[str, str]]:
+        env = Env(tmp_path)
+        env.gateway.store.close()
+        env.roots = replace(env.roots, secrets=tmp_path / "secrets")
+        env.gateway = CaptureGateway(env.roots, opener=env.site, sleep=lambda _s: None)
+        env.service = FindingService(env.store, env.gateway, sessions=env.gateway.sessions)
+        _declare_login(env.roots, ("alice", "bob"))
+        live: dict[str, str] = {}
+
+        def login(_headers, body):
+            user = json.loads(body)["user"]
+            token = f"tok-{user}-{len(env.site.seen)}"
+            live[token] = user
+            return 200, {"token": token}
+
+        def order(headers, _body):
+            user = live.get(headers.get("authorization", "").removeprefix("Bearer "))
+            if user is None:
+                return 401, {"error": "token expired"}
+            if user == "alice" or vulnerable:
+                return 200, ALICE_ORDER
+            return 403, {"error": "forbidden"}
+
+        env.site.routes[("POST", "https://app.acme.test/auth/token")] = login
+        env.site.routes[("GET", ORDER)] = order
+        return env, live
+
+    def _claim(self, env: Env) -> str:
+        owner = env.gateway.send("acme", "GET", ORDER, identity="alice")
+        attacker = env.gateway.send("acme", "GET", ORDER, identity="bob")
+        claim = env.idor_claim()  # sends two more requests we do not cite
+        claim["assertions"] = [
+            {"capture_id": owner.id, "expect": {"status": 200}},  # no "identity"
+            {
+                "capture_id": attacker.id,
+                "expect": {"status": [200, 403], "body_contains": ["alice@acme.test"]},
+            },
+        ]
+        return env.submit(claim)
+
+    def test_an_expired_token_does_not_lose_a_true_finding(self, tmp_path: Path) -> None:
+        env, live = self._env(tmp_path, vulnerable=True)
+        try:
+            finding = self._claim(env)
+            live.clear()  # every token issued so far has expired
+            out = env.service.verify("acme", finding)
+            assert out["finding"]["status"] == "exploit_verified", out["verification"]
+            assert [r["identity"] for r in out["verification"]["assertions"]] == ["alice", "bob"]
+            # The 401 retired nothing.
+            assert env.service.ledger.listed("acme")["ruled_out_total"] == 0
+        finally:
+            env.close()
+
+    def test_control_a_target_that_refuses_the_other_account_is_not_verified(
+        self, tmp_path: Path
+    ) -> None:
+        env, live = self._env(tmp_path, vulnerable=False)
+        try:
+            owner = env.gateway.send("acme", "GET", ORDER, identity="alice")
+            attacker = env.gateway.send("acme", "GET", ORDER, identity="bob")
+            assert (owner.status, attacker.status) == (200, 403)
+            claim = env.idor_claim()
+            claim["assertions"] = [
+                {"capture_id": owner.id, "expect": {"status": 200}},
+                {"capture_id": attacker.id, "expect": {"status": 200}},
+            ]
+            finding = env.submit(claim)
+            live.clear()
+            out = env.service.verify("acme", finding)
+            assert out["finding"]["status"] == "inconclusive"
+            assert out["verification"]["assertions"][1]["replay_status"] == 403
+        finally:
+            env.close()
+
+
+class TestTransientAnswers:
+    """A rate limit or a gateway error is not the application's answer to the claim."""
+
+    def _attacker_gets(self, env: Env, answers: list[tuple[int, object]]) -> list[int]:
+        """Alice reads her order; Bob gets ``answers`` in turn, then the order. Returns the log."""
+        served: list[int] = []
+
+        def route(headers, _body):
+            if headers.get("authorization") == "Bearer alice":
+                return 200, ALICE_ORDER
+            status, payload = answers.pop(0) if answers else (200, ALICE_ORDER)
+            served.append(status)
+            return status, payload
+
+        env.site.routes[("GET", ORDER)] = route
+        return served
+
+    @pytest.mark.parametrize("blip", [408, 429, 502, 503, 504])
+    def test_one_transient_answer_is_retried_and_the_finding_is_verified(
+        self, env: Env, blip: int
+    ) -> None:
+        env.vulnerable()
+        finding = validate({**env.idor_claim(), "engagement": "acme"})
+        served = self._attacker_gets(env, [(blip, {"error": "try later"})])
+        waited: list[float] = []
+        outcome = verify(finding, env.gateway, pause=waited.append)
+        assert outcome.status == "exploit_verified"
+        assert served == [blip, 200] and waited == [1.0]
+        # Only the answer that was judged is kept as the replay.
+        assert len(outcome.replay_capture_ids) == 2
+
+    def test_a_dropped_connection_is_retried(self, env: Env) -> None:
+        env.vulnerable()
+        finding = validate({**env.idor_claim(), "engagement": "acme"})
+        calls = {"n": 0}
+
+        def route(headers, _body):
+            if headers.get("authorization") == "Bearer bob":
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise ConnectionResetError("reset by peer")
+            return 200, ALICE_ORDER
+
+        env.site.routes[("GET", ORDER)] = route
+        outcome = verify(finding, env.gateway, pause=lambda _s: None)
+        assert outcome.status == "exploit_verified" and calls["n"] == 2
+
+    def test_control_a_target_that_keeps_failing_is_not_verified_and_is_tried_twice_only(
+        self, env: Env
+    ) -> None:
+        env.vulnerable()
+        finding = validate({**env.idor_claim(), "engagement": "acme"})
+        served = self._attacker_gets(env, [(503, {"error": "down"})] * 5)
+        outcome = verify(finding, env.gateway, pause=lambda _s: None)
+        assert outcome.status == "inconclusive"
+        assert served == [503, 503]
+        assert outcome.results[1]["replay_status"] == 503
+
+    def test_control_a_fixed_target_is_not_retried_and_not_verified(self, env: Env) -> None:
+        env.vulnerable()
+        finding = validate({**env.idor_claim(), "engagement": "acme"})
+        served = self._attacker_gets(env, [(403, {"error": "forbidden"})] * 3)
+        waited: list[float] = []
+        outcome = verify(finding, env.gateway, pause=waited.append)
+        assert outcome.status == "inconclusive"
+        assert served == [403] and waited == []
+        assert outcome.results[1]["failed_checks"] == ["status", "body_contains", "same_as"]
+
+    def test_retry_after_is_honoured_up_to_the_cap(self, env: Env) -> None:
+        from buggy.findings import verifier as module
+
+        blip = replace(
+            env.gateway.send("acme", "GET", ORDER), response_headers={"Retry-After": "3"}
+        )
+        assert module._retry_pause(blip) == 3.0  # noqa: SLF001
+        assert (
+            module._retry_pause(replace(blip, response_headers={"retry-after": "600"}))  # noqa: SLF001
+            == module.MAX_RETRY_PAUSE
+        )
+        assert (
+            module._retry_pause(replace(blip, response_headers={"Retry-After": "Wed, 21 Oct"}))  # noqa: SLF001
+            == module.RETRY_PAUSE
+        )
+
+    def test_a_status_the_claim_expects_is_not_a_blip(self, env: Env) -> None:
+        """A claim whose proof IS a 429 (the limiter can be reset) is judged on the first answer."""
+        env.site.routes[("GET", ORDER)] = (429, {"error": "slow down"})
+        cited = env.gateway.send("acme", "GET", ORDER)
+        finding = validate(
+            {
+                **env.idor_claim(),
+                "engagement": "acme",
+                "assertions": [{"capture_id": cited.id, "expect": {"status": 429}}],
+            }
+        )
+        before = len(env.site.seen)
+        waited: list[float] = []
+        outcome = verify(finding, env.gateway, pause=waited.append)
+        assert outcome.status == "exploit_verified"
+        assert len(env.site.seen) == before + 1 and waited == []
+
+    def test_a_state_changing_replay_is_never_sent_twice(self, env: Env) -> None:
+        url = "https://app.acme.test/api/orders/1001/refund"
+        env.site.routes[("POST", url)] = (200, {"refunded": True})
+        cited = env.gateway.send("acme", "POST", url, headers=BOB, body="{}")
+        finding = validate(
+            {
+                **env.idor_claim(),
+                "engagement": "acme",
+                "endpoint": url,
+                "method": "POST",
+                "assertions": [{"capture_id": cited.id, "expect": {"status": 200}}],
+            }
+        )
+        env.site.routes[("POST", url)] = (503, {"error": "down"})
+        before = len(env.site.seen)
+        outcome = verify(finding, env.gateway, allow_state_change=True, pause=lambda _s: None)
+        assert outcome.status == "inconclusive"
+        assert len(env.site.seen) == before + 1
+
+
+class TestStaleStoredCredentials:
+    """A 401 to a token copied from the capture says the token expired, not that it is fixed."""
+
+    def _expired(self, env: Env) -> str:
+        env.vulnerable()
+        claim = env.idor_claim()
+        for assertion in claim["assertions"]:
+            assertion["identity"] = ""  # raw Authorization headers, no declared account
+        finding = env.submit(claim)
+        env.site.routes[("GET", ORDER)] = (401, {"error": "token expired"})
+        return finding
+
+    def test_it_is_a_failed_attempt_and_retires_nothing(self, env: Env) -> None:
+        finding = self._expired(env)
+        out = env.service.verify("acme", finding)
+        assert out["finding"]["status"] == "inconclusive"
+        results = out["verification"]["assertions"]
+        assert all(r["stale_credentials"] for r in results)
+        assert "may only have expired" in " ".join(out["verification"]["reasons"])
+        listed = env.service.ledger.listed("acme")
+        assert listed["ruled_out_total"] == 0 and listed["failed_attempts_total"] == 1
+
+    def test_control_a_403_is_a_real_answer_and_rules_the_claim_out(self, env: Env) -> None:
+        finding = self._expired(env)
+        env.fixed()  # alice 200, everyone else 403
+        out = env.service.verify("acme", finding)
+        assert out["finding"]["status"] == "inconclusive"
+        assert not any(r.get("stale_credentials") for r in out["verification"]["assertions"])
+        listed = env.service.ledger.listed("acme")
+        assert listed["ruled_out_total"] == 1 and listed["failed_attempts_total"] == 0

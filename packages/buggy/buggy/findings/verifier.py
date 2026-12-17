@@ -11,6 +11,8 @@ Outcome:
 
 * every assertion passes                     -> ``exploit_verified``
 * an assertion fails on a re-send            -> ``inconclusive`` (the target may be flaky)
+* a read-only re-send got no real answer
+  (no response, 408/429/502/503/504)         -> it is sent once more, then as above
 * a cited capture is missing, out of scope
   or from another engagement                 -> ``discarded``
 * no assertions                              -> ``inconclusive: no assertions``
@@ -48,6 +50,19 @@ REFUSED = "refused"
 INVALID = "invalid_capture"
 
 _HELD_CODES = frozenset({"APPROVAL_REQUIRED", "APPROVAL_DENIED"})
+
+#: Answers that mean the request did not reach the application (the ruled-out
+#: ledger's ``DELIVERY_STATUSES``). A read-only replay answered with one of them,
+#: or not at all, is sent once more before the assertion is judged.
+TRANSIENT_STATUSES = frozenset({408, 429, 502, 503, 504})
+#: Seconds to wait before that second try: ``Retry-After`` when it is shorter.
+RETRY_PAUSE = 1.0
+MAX_RETRY_PAUSE = 5.0
+_CREDENTIAL_HEADERS = frozenset({"authorization", "cookie"})
+STALE_CREDENTIALS = (
+    "401 to the credentials stored with the capture, which may only have expired; cite a "
+    "capture sent as a declared identity so the replay uses that account's current session"
+)
 
 
 class SourceVerificationError(ValueError):
@@ -96,6 +111,30 @@ def _accepts_identity(gateway: Any) -> bool:
 
 def _has_response(capture: Capture) -> bool:
     return capture.status is not None and not capture.error
+
+
+def _transient(capture: Capture, expect: Expect) -> bool:
+    """No answer, or an answer that is the infrastructure's and not what the claim expects."""
+    if not _has_response(capture):
+        return True
+    return capture.status in TRANSIENT_STATUSES and capture.status not in expect.statuses()
+
+
+def _retry_pause(capture: Capture) -> float:
+    for name, value in (capture.response_headers or {}).items():
+        if name.lower() == "retry-after" and str(value).strip().isdigit():
+            return min(float(str(value).strip()), MAX_RETRY_PAUSE)
+    return RETRY_PAUSE
+
+
+def _stale_credentials(original: Capture, fresh: Capture, expect: Expect) -> bool:
+    """A 401 to credentials copied from the cited capture, where the claim expected none."""
+    return (
+        fresh.status == 401
+        and 401 not in expect.statuses()
+        and original.status != 401
+        and any(str(name).lower() in _CREDENTIAL_HEADERS for name in original.request_headers)
+    )
 
 
 def evaluate(expect: Expect, fresh: Capture, cited: dict[str, Capture]) -> list[tuple[str, str]]:
@@ -172,15 +211,18 @@ def verify(
     *,
     sessions: Any = None,
     allow_state_change: bool = False,
+    pause: Callable[[float], None] = time.sleep,
 ) -> Verification:
     """Re-prove ``finding`` and return the decision. Nothing is stored here.
 
     ``sessions`` enables identities: when it is given and an assertion names
-    an identity, the re-send asks the gateway to attach that identity's
-    current session (``identity=...``) instead of relying on the credentials
-    stored with the cited capture. A request that can change state is re-sent
-    only with ``allow_state_change=True``, and even then the gateway's own
-    approval hold still applies.
+    an identity, or its cited capture was sent as one, the re-send asks the
+    gateway to attach that identity's current session (``identity=...``)
+    instead of relying on the credentials stored with the cited capture, which
+    may have expired since. A request that can change state is re-sent only
+    with ``allow_state_change=True``, and even then the gateway's own approval
+    hold still applies. A read-only re-send that got no real answer (see
+    :data:`TRANSIENT_STATUSES`) is sent once more after ``pause``.
     """
     now = time.time()
     engagement = finding.engagement
@@ -271,26 +313,37 @@ def verify(
             settle(REFUSED, f"{label}: the stored request body is truncated; it cannot be re-sent")
             continue
         extra: dict[str, Any] = {}
-        if assertion.identity and sessions is not None:
+        # The account the request is replayed as: the one the claim names, else the
+        # one the capture was sent as. Its stored session headers are only a copy.
+        identity = assertion.identity or original.identity
+        if identity and sessions is not None:
             if not identity_supported:
                 settle(
                     REFUSED,
-                    f"{label}: the gateway cannot attach identity {assertion.identity!r}; "
-                    "not re-sent",
+                    f"{label}: the gateway cannot attach identity {identity!r}; not re-sent",
                 )
                 continue
-            extra["identity"] = assertion.identity
-        try:
-            fresh = gateway.send(
+            extra["identity"] = identity
+            result["identity"] = identity
+
+        def resend(_original: Capture = original, _extra: dict[str, Any] = extra) -> Capture:
+            return gateway.send(
                 engagement,
-                original.method,
-                original.url,
-                headers=dict(original.request_headers),
-                body=original.request_body,
+                _original.method,
+                _original.url,
+                headers=dict(_original.request_headers),
+                body=_original.request_body,
                 note="verifier",
-                replay_of=original.id,
-                **extra,
+                replay_of=_original.id,
+                **_extra,
             )
+
+        try:
+            fresh = resend()
+            if original.method in SAFE_METHODS and _transient(fresh, assertion.expect):
+                # One blip (a rate limit, a gateway error, a reset) is not the answer.
+                pause(_retry_pause(fresh))
+                fresh = resend()
         except GatewayRefusal as refusal:
             if refusal.code in _HELD_CODES:
                 request_id = str(refusal.extra.get("request_id") or "")
@@ -315,6 +368,9 @@ def verify(
             result["outcome"] = FAILED
             result["failed_checks"] = [check for check, _reason in failures]
             result["reasons"] = [f"{label}: {reason}" for _check, reason in failures]
+            if "identity" not in extra and _stale_credentials(original, fresh, assertion.expect):
+                result["stale_credentials"] = True
+                result["reasons"].append(f"{label}: {STALE_CREDENTIALS}")
         else:
             result["outcome"] = PASSED
 
@@ -439,6 +495,8 @@ __all__ = [
     "PASSED",
     "REFUSED",
     "SAME_AS_MIN",
+    "STALE_CREDENTIALS",
+    "TRANSIENT_STATUSES",
     "SourceVerificationError",
     "Verification",
     "evaluate",

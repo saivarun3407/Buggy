@@ -193,7 +193,7 @@ CASES = [
         {"title": "Self-XSS in profile name", "class": "xss"},
         {"program": PROGRAM},
         DISCARD,
-        [3],
+        [3, 7],  # self-XSS is also low signal on its own (rule 7)
         "the program does not accept this class: 'Self-XSS'",
     ),
     (
@@ -731,6 +731,193 @@ class TestKnownIssues:
     def test_malformed_entries_are_ignored(self) -> None:
         junk = [None, "idor", 7, {}, {"attrs": "x"}, {"type": "vulnerability", "value": ""}]
         assert _grade(known_issues=junk).decision == SUBMIT
+
+
+#: Exclusions as programs write them (the platforms' standard "ineligible" wording).
+REAL_EXCLUSIONS = [
+    "Clickjacking on pages with no sensitive actions",
+    "Cross-Site Request Forgery (CSRF) on unauthenticated forms or forms with no sensitive actions",
+    "Open redirect - unless an additional security impact can be demonstrated",
+    "Missing HttpOnly or Secure flags on cookies",
+    "Software version disclosure / Banner identification issues",
+    "GraphQL introspection being enabled",
+    "Permissive CORS configurations without demonstrated security impact",
+    "Rate limiting or bruteforce issues on non-authentication endpoints",
+]
+
+# What the probes and agents file for shapes almost no program pays for.
+UNPAYABLE = [
+    (
+        "open redirect, no chain",
+        {
+            "class": "open_redirect",
+            "severity": "low",
+            "title": "open redirect (open_redirect) on GET /go",
+        },
+        "Open redirect",
+    ),
+    (
+        "graphql introspection",
+        {
+            "class": "graphql",
+            "severity": "low",
+            "title": "graphql (graphql_checks) on POST /graphql",
+        },
+        "GraphQL introspection",
+    ),
+    (
+        "logout csrf",
+        {
+            "class": "csrf",
+            "severity": "medium",
+            "title": "csrf (csrf) on POST /logout",
+            "endpoint": "https://app.acme.test/logout",
+        },
+        "Cross-Site Request Forgery",
+    ),
+    (
+        "version disclosure",
+        {
+            "class": "info_exposure",
+            "severity": "low",
+            "title": "Server header discloses nginx version",
+        },
+        "Software version disclosure",
+    ),
+    (
+        "missing header",
+        {
+            "class": "misconfiguration",
+            "severity": "medium",
+            "title": "Missing Strict-Transport-Security header",
+        },
+        "",
+    ),
+    (
+        "cookie flag",
+        {
+            "class": "misconfiguration",
+            "severity": "medium",
+            "title": "Session cookie without the Secure flag",
+        },
+        "Missing HttpOnly or Secure",
+    ),
+    (
+        "rate limit on a public form",
+        {
+            "class": "business_logic",
+            "severity": "medium",
+            "title": "No rate limit on the contact form",
+        },
+        "Rate limiting",
+    ),
+    (
+        "self-xss",
+        {"class": "xss", "severity": "medium", "title": "Self-XSS in the name preview"},
+        "",
+    ),
+]
+
+# The paid neighbour of each shape above: it must still be submitted.
+PAYABLE = [
+    ("idor", {}),
+    ("sqli", {"class": "injection", "title": "injection (sqli) on GET /search"}),
+    (
+        "stored xss",
+        {"class": "xss", "severity": "medium", "title": "xss (xss_stored) on POST /notes"},
+    ),
+    (
+        "csrf on a sensitive action",
+        {
+            "class": "csrf",
+            "severity": "medium",
+            "title": "csrf (csrf) on POST /account/email",
+            "endpoint": "https://app.acme.test/account/email",
+        },
+    ),
+    (
+        "open redirect with shown impact",
+        {
+            "class": "open_redirect",
+            "severity": "medium",
+            "title": "Open redirect leaks the OAuth code to another site",
+        },
+    ),
+    (
+        "open redirect proven as part of a chain",
+        {
+            "class": "open_redirect",
+            "severity": "low",
+            "title": "open redirect (open_redirect) on GET /go",
+            "chains_findings": ["F-0123456789ab", "F-ba9876543210"],
+        },
+    ),
+    (
+        "account takeover through a redirect",
+        {
+            "class": "auth_session",
+            "severity": "critical",
+            "title": "Account takeover: open redirect in the OAuth flow leaks the token",
+        },
+    ),
+    (
+        "no rate limit on the one-time code",
+        {
+            "class": "business_logic",
+            "severity": "high",
+            "title": "No rate limit on the login OTP: the 6-digit code can be brute-forced",
+        },
+    ),
+    (
+        "credentialed cors with shown impact",
+        {"class": "misconfiguration", "severity": "medium", "title": "Permissive CORS on /api"},
+    ),
+    (
+        "graphql data without credentials",
+        {
+            "class": "graphql",
+            "severity": "high",
+            "title": "GraphQL returns every user's email without credentials",
+        },
+    ),
+]
+
+
+class TestWhatProgramsDoNotPayFor:
+    @pytest.mark.parametrize(
+        ("_name", "overrides", "_cited"), UNPAYABLE, ids=[c[0] for c in UNPAYABLE]
+    )
+    def test_an_unpayable_shape_is_held_not_submitted(self, _name, overrides, _cited) -> None:
+        outcome = _grade(_finding(**overrides))
+        assert outcome.decision == HOLD
+        assert _rules(outcome) == [7]
+        assert outcome.blocking and "impact" in outcome.blocking[0]
+
+    @pytest.mark.parametrize(
+        ("_name", "overrides", "cited"), UNPAYABLE, ids=[c[0] for c in UNPAYABLE]
+    )
+    def test_the_programs_own_wording_is_cited(self, _name, overrides, cited) -> None:
+        outcome = _grade(_finding(**overrides), program={"excluded_classes": REAL_EXCLUSIONS})
+        assert outcome.decision == HOLD
+        named = [r for r in outcome.reasons if r.startswith("Rule 3 ")]
+        assert bool(named) == bool(cited)
+        assert all(cited in reason for reason in named)
+
+    @pytest.mark.parametrize(("_name", "overrides"), PAYABLE, ids=[c[0] for c in PAYABLE])
+    @pytest.mark.parametrize("program", [None, {"excluded_classes": REAL_EXCLUSIONS}])
+    def test_control_the_paid_neighbour_is_still_submitted(self, _name, overrides, program) -> None:
+        outcome = _grade(_finding(**overrides), program=program)
+        assert outcome.decision == SUBMIT, outcome.reasons
+        assert _rules(outcome) == [8]
+
+    def test_a_sentence_exclusion_holds_and_a_class_name_exclusion_still_discards(self) -> None:
+        redirect = _finding(
+            **{"class": "open_redirect", "severity": "low", "title": "open redirect on GET /go"}
+        )
+        sentence = _grade(redirect, program={"excluded_classes": [REAL_EXCLUSIONS[2]]})
+        assert (sentence.decision, _rules(sentence)) == (HOLD, [3, 7])
+        named = _grade(redirect, program={"excluded_classes": ["Open redirect"]})
+        assert (named.decision, _rules(named)) == (DISCARD, [3, 7])
 
 
 class TestSameRulesAsTheProgramGate:

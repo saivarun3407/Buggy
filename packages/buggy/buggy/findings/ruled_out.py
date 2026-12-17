@@ -478,6 +478,9 @@ class Ledger:
         for result in results or []:
             if result.get("outcome") in ("not_replayed", "refused"):
                 return True
+            if result.get("stale_credentials"):
+                # A 401 to credentials copied from the capture: they expired, nothing was tested.
+                return True
             if result.get("method") != "probe_rerun" and result.get("outcome") == "failed":
                 status = result.get("replay_status")
                 if result.get("replay_capture_id") and (

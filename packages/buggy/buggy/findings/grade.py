@@ -14,7 +14,10 @@ stops at the first hit, so the operator sees all of it at once.
                       by a scanner template at the same class and endpoint -> hold
  6. severity cap      above the program's cap for the host -> the decision is
                       kept and ``capped_severity`` is returned
- 7. low signal        ``info``, or ``misconfiguration`` at ``low`` -> hold
+ 7. low signal        ``info``; a misconfiguration, open redirect, GraphQL or
+                      information-exposure finding at ``low``; or a shape almost no
+                      program pays for (:data:`LOW_SIGNAL_SHAPES`) -> hold. A shape the
+                      program's own exclusion list names is cited under rule 3 -> hold
  9. disprover         an agent-made finding the disprover called ``false_positive``
                       or ``undetermined``, not overridden by the operator -> hold
                       (checked before 8; numbered last so the older numbers stay)
@@ -115,6 +118,120 @@ BANNED_TECHNIQUES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "physical access",
         re.compile(r"\bphysical[- _](?:access|security)\b"),
     ),
+)
+
+#: Classes that are not paid at ``low`` without shown impact: the probe table files
+#: an open redirect, GraphQL introspection and a missing frame or CORS header there.
+LOW_SIGNAL_CLASSES: frozenset[str] = frozenset(
+    {
+        VulnClass.MISCONFIGURATION.value,
+        VulnClass.OPEN_REDIRECT.value,
+        VulnClass.GRAPHQL.value,
+        VulnClass.INFO_EXPOSURE.value,
+    }
+)
+
+#: Shapes of finding that bounty programs list as not eligible (the platforms'
+#: standard "ineligible findings" lists): (id, what it is called, the words that
+#: name it in a finding's class and title or in a program's exclusion entry, the
+#: classes a finding must have, whether it counts at ``low`` only).
+LOW_SIGNAL_SHAPES: tuple[tuple[str, str, re.Pattern[str], frozenset[str], bool], ...] = (
+    (
+        "open_redirect",
+        "an open redirect with no shown impact",
+        re.compile(r"\bopen[- _]redirect"),
+        frozenset({"open_redirect"}),
+        True,
+    ),
+    (
+        "graphql_introspection",
+        "GraphQL introspection or schema disclosure alone",
+        re.compile(r"\bgraphql\b"),
+        frozenset({"graphql"}),
+        True,
+    ),
+    (
+        "clickjacking",
+        "a page that can be framed",
+        re.compile(r"\bclick-?jacking\b|\bui redress"),
+        frozenset({"misconfiguration"}),
+        True,
+    ),
+    (
+        "cors",
+        "a permissive CORS policy with no shown impact",
+        re.compile(r"\bcors\b|\bcross[- ]origin resource sharing\b"),
+        frozenset({"misconfiguration"}),
+        True,
+    ),
+    (
+        "security_headers",
+        "a missing security header",
+        re.compile(
+            r"\b(?:missing|lack\w*|absent|without|no)\b.{0,40}\bheaders?\b|\b(?:hsts|"
+            r"strict-transport-security|content-security-policy|x-content-type-options|"
+            r"referrer-policy|permissions-policy)\b"
+        ),
+        frozenset({"misconfiguration", "info_exposure", "crypto"}),
+        False,
+    ),
+    (
+        "cookie_flags",
+        "a cookie without Secure, HttpOnly or SameSite",
+        re.compile(
+            r"\bcookies?\b.{0,60}\b(?:secure|httponly|samesite)\b|"
+            r"\b(?:secure|httponly|samesite)\b.{0,40}\b(?:flag|attribute)s?\b"
+        ),
+        frozenset({"misconfiguration", "info_exposure", "crypto", "auth_session"}),
+        False,
+    ),
+    (
+        "tls_configuration",
+        "a TLS configuration best practice",
+        re.compile(r"\b(?:ssl|tls)\b.{0,60}\b(?:configuration|ciphers?|best practices?)\b"),
+        frozenset({"misconfiguration", "crypto"}),
+        False,
+    ),
+    (
+        "email_configuration",
+        "an SPF, DKIM or DMARC setting",
+        re.compile(r"\b(?:spf|dkim|dmarc)\b"),
+        frozenset({"misconfiguration", "info_exposure"}),
+        False,
+    ),
+    (
+        "version_disclosure",
+        "a software version or banner disclosure",
+        re.compile(
+            r"\b(?:version|banner)\b.{0,40}\b(?:disclos|identif|expos|reveal|leak)\w*|"
+            r"\b(?:disclos|reveal|leak|expos)\w*\b.{0,40}\b(?:version|banner)\b"
+        ),
+        frozenset({"info_exposure", "misconfiguration"}),
+        False,
+    ),
+    ("self_xss", "self-XSS", re.compile(r"\bself[- ]?xss\b"), frozenset({"xss"}), False),
+    (
+        "logout_csrf",
+        "CSRF on logout, login or a form with no sensitive action",
+        re.compile(
+            r"\b(?:csrf|xsrf|cross[- ]site request forgery)\b.{0,100}\b(?:log-?out|sign-?out|"
+            r"log-?off|log-?in|sign-?in|unauthenticated|no sensitive|non-sensitive)\b"
+        ),
+        frozenset({"csrf"}),
+        False,
+    ),
+    (
+        "rate_limit",
+        "a missing rate limit outside authentication",
+        re.compile(r"\b(?:rate[- ]?limit\w*|brute[- ]?forc\w*)\b"),
+        frozenset({"business_logic", "misconfiguration", "api"}),
+        False,
+    ),
+)
+#: A missing rate limit is paid where it guards a secret: these words lift the shape.
+_GUARDS_A_SECRET = re.compile(
+    r"\b(?:log-?in|sign-?in|auth\w*|password|passcode|otp|2fa|mfa|pin|token|reset|"
+    r"verification|coupon|voucher|gift)\b"
 )
 
 # A scanner record carries no class of ours. This is the minimal map from what
@@ -255,6 +372,53 @@ def banned_matches(finding: Finding) -> list[tuple[str, str, str]]:
         found = pattern.search(described)
         if found is not None:
             out.append((technique, words, found.group(0)))
+    return out
+
+
+def low_signal_shapes(finding: Finding, severity: str = "") -> list[tuple[str, str]]:
+    """``(shape id, what it is called)`` for each :data:`LOW_SIGNAL_SHAPES` entry the finding has.
+
+    Read from the class, the title and the endpoint's path. ``severity`` is the
+    severity after the program's cap. A finding that is a proven chain of other
+    findings (``chains_findings``) has shown impact and has none of these shapes.
+    """
+    if finding.chains_findings:
+        return []
+    severity = severity or finding.severity
+    described = f"{_described(finding)} {urlsplit(finding.endpoint).path.lower()}"
+    out: list[tuple[str, str]] = []
+    for shape, words, pattern, classes, low_only in LOW_SIGNAL_SHAPES:
+        if finding.vuln_class not in classes or not pattern.search(described):
+            continue
+        if low_only and severity not in (Severity.LOW.value, Severity.INFO.value):
+            continue
+        if shape == "rate_limit" and _GUARDS_A_SECRET.search(described):
+            continue
+        out.append((shape, words))
+    return out
+
+
+def excluded_shapes(
+    finding: Finding, program: dict[str, Any] | None, severity: str = ""
+) -> list[tuple[str, str]]:
+    """``(the program's wording, what it names)`` for exclusions written as a sentence.
+
+    Programs write "Open redirect - unless an additional security impact can be
+    demonstrated", not a class name, so :func:`excluded_matches` never finds
+    them. An entry counts when it names a shape this finding has.
+    """
+    entries = _as_dict(program).get("excluded_classes")
+    mine = dict(low_signal_shapes(finding, severity))
+    whole = excluded_matches(finding, program)
+    out: list[tuple[str, str]] = []
+    for entry in entries if isinstance(entries, (list, tuple)) else []:
+        wording = str(entry).strip()
+        if wording in whole or any(wording == seen for seen, _words in out):
+            continue
+        for shape, words, pattern, _classes, _low_only in LOW_SIGNAL_SHAPES:
+            if shape in mine and pattern.search(wording.lower()):
+                out.append((wording, words))
+                break
     return out
 
 
@@ -502,6 +666,23 @@ def grade(
             decision=DISCARD,
         )
 
+    cap, entry = ("", "") if invalid else severity_cap(program, host)
+    capped: str | None = None
+    if cap and finding.severity in SEVERITIES:
+        if severity_rank(finding.severity) < severity_rank(cap):
+            capped = cap
+    effective = capped or finding.severity
+    for wording, words in excluded_shapes(finding, program, effective):
+        ruling.add(
+            3,
+            f"the program lists {_short(wording)!r} as not eligible and this finding is {words}.",
+            decision=HOLD,
+            blocking=(
+                "Show the impact the program asks for (chain it to a proven finding or prove "
+                "what an attacker gains), or drop it."
+            ),
+        )
+
     # 4. A report without a fix is not ready.
     problem = remediation_problem(finding.remediation)
     if problem:
@@ -537,24 +718,28 @@ def grade(
         )
 
     # 6. The program pays up to a cap on this host; the decision is not changed.
-    capped: str | None = None
-    cap, entry = ("", "") if invalid else severity_cap(program, host)
-    if cap and finding.severity in SEVERITIES:
-        if severity_rank(finding.severity) < severity_rank(cap):
-            capped = cap
-            ruling.add(
-                6,
-                f"severity capped to {cap}: the program caps {_short(entry)} at {cap} and "
-                f"this finding claims {finding.severity}.",
-            )
+    if capped:
+        ruling.add(
+            6,
+            f"severity capped to {cap}: the program caps {_short(entry)} at {cap} and "
+            f"this finding claims {finding.severity}.",
+        )
 
     # 7. What most programs do not pay for, judged on the severity after the cap.
-    effective = capped or finding.severity
     low_signal = ""
+    shapes = low_signal_shapes(finding, effective)
     if effective == Severity.INFO.value:
         low_signal = "severity info"
     elif finding.vuln_class == VulnClass.MISCONFIGURATION.value and effective == Severity.LOW.value:
         low_signal = "a misconfiguration at low severity"
+    elif shapes:
+        low_signal = shapes[0][1]
+    elif (
+        finding.vuln_class in LOW_SIGNAL_CLASSES
+        and effective == Severity.LOW.value
+        and not finding.chains_findings
+    ):
+        low_signal = f"{finding.vuln_class.replace('_', ' ')} at low severity"
     if low_signal:
         ruling.add(
             7,
@@ -590,6 +775,8 @@ __all__ = [
     "CWE_TO_CLASS",
     "DISCARD",
     "HOLD",
+    "LOW_SIGNAL_CLASSES",
+    "LOW_SIGNAL_SHAPES",
     "MIN_EXCLUDED_CHARS",
     "MIN_REMEDIATION_CHARS",
     "RULES",
@@ -601,11 +788,13 @@ __all__ = [
     "duplicate_of",
     "endpoint_host",
     "excluded_matches",
+    "excluded_shapes",
     "grade",
     "known_issue_class",
     "known_issue_endpoint",
     "known_issue_template",
     "known_issue_templates",
+    "low_signal_shapes",
     "remediation_problem",
     "same_endpoint",
     "severity_cap",

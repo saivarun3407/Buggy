@@ -8,7 +8,11 @@ Python 3. It re-sends the steps that proved the finding, re-extracts the dynamic
 values each step needs from the last response (no hard-coded ids), checks the
 recipe's control and vulnerable_if conditions, prints ``[VULNERABLE]`` or
 ``[FIXED]`` and exits ``0`` or ``1`` (``2`` when a control or a precondition
-could not be met, so the check is inconclusive). A finding with no vulnerable_if
+could not be met, so the check is inconclusive). It never prints ``[FIXED]`` for
+an answer that is not the application's verdict: a missing ``BUGGY_AUTH_*``
+variable, a rate limit or gateway error (408/429/502/503/504, retried first on a
+read-only step) and a 401 to a supplied session are ``[INCONCLUSIVE]``, because a
+triager who reads "fixed" closes the report. A finding with no vulnerable_if
 condition at all (a browser-only or out-of-band proof) is ``[INCONCLUSIVE]`` too:
 there is nothing an HTTP replay can check, so it never prints ``[VULNERABLE]``.
 
@@ -63,6 +67,13 @@ _SCAN = 256 * 1024
 _SAME_AS_MIN = 0.95
 _DIFFERS_BELOW = 0.80
 _TIMEOUT = 30
+# Answers of the infrastructure, not of the application: retried on a read-only
+# step, and never read as "fixed".
+_TRANSIENT = frozenset({408, 429, 502, 503, 504})
+_RETRIES = 2
+_RETRY_PAUSE = 2.0
+_MAX_RETRY_PAUSE = 10.0
+_READ_ONLY = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -272,6 +283,35 @@ def auth_headers(identity: str) -> list[tuple[str, str]]:
     return out
 
 
+def missing_credentials(steps: list[dict[str, Any]]) -> list[str]:
+    """The ``BUGGY_AUTH_*`` variables the steps need and the environment does not set."""
+    out: list[str] = []
+    for step in steps:
+        identity = step.get("identity") or ""
+        if identity and not auth_headers(identity) and env_name(identity) not in out:
+            out.append(env_name(identity))
+    return out
+
+
+def wanted_statuses(step_id: str) -> set[int]:
+    """Every status the step's ``expect`` or a condition on it asks for."""
+    wanted: set[int] = set()
+    for step in POC.get("steps") or []:
+        if step.get("id") == step_id:
+            wanted.update((step.get("expect") or {}).get("status") or [])
+    for condition in [*(POC.get("vulnerable_if") or []), *(POC.get("control") or [])]:
+        if condition.get("step") == step_id:
+            wanted.update(condition.get("status") or [])
+    return wanted
+
+
+def _retry_pause(response: dict[str, Any]) -> float:
+    for name, value in response["headers"].items():
+        if name.lower() == "retry-after" and value.strip().isdigit():
+            return min(float(value.strip()), _MAX_RETRY_PAUSE)
+    return _RETRY_PAUSE
+
+
 def _multipart(
     fields: dict[str, Any], files: dict[str, Any], variables: dict[str, str]
 ) -> tuple[bytes, str]:
@@ -407,6 +447,14 @@ def main() -> int:
     finding = POC.get("finding") or {}
     print(f"PoC for {finding.get('id', '?')}: {finding.get('title', '')}")
     variables = builtins()
+    missing = missing_credentials(POC.get("steps") or [])
+    if missing:
+        print(
+            f"[INCONCLUSIVE] set {', '.join(missing)}: each holds the header line(s) that sign "
+            "that test account in, one 'Name: value' per line (a session cookie or a bearer "
+            "token). Without them the steps would be sent signed out and show nothing."
+        )
+        return 2
     # RFC 6265 host-only cookies, as the recipe run keeps them: a cookie set
     # without a Domain goes back only to the host that set it.
     policy = DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain)
@@ -414,10 +462,24 @@ def main() -> int:
     responses: dict[str, dict[str, Any]] = {}
     for step in POC.get("steps") or []:
         url, results = send(step, variables, jar)
+        # A parallel (race) step is judged as a whole: its losers may be rate limited.
+        unwanted = _TRANSIENT - wanted_statuses(step["id"]) if len(results) == 1 else frozenset()
+        for _attempt in range(_RETRIES):
+            blip = next((r for r, _e in results if r is not None and r["status"] in unwanted), None)
+            if blip is None or str(step["method"]).upper() not in _READ_ONLY:
+                break
+            time.sleep(_retry_pause(blip))
+            url, results = send(step, variables, jar)
         captures: list[dict[str, Any]] = []
         for response, error in results:
             if response is None:
                 print(f"[INCONCLUSIVE] step {step['id']} could not be sent: {error}")
+                return 2
+            if response["status"] in unwanted:
+                print(
+                    f"[INCONCLUSIVE] step {step['id']} was answered {response['status']} (a rate "
+                    "limit or a gateway error, not the application): run it again later."
+                )
                 return 2
             why = expect_failure(step.get("expect") or {}, response, variables)
             if why:
@@ -444,8 +506,17 @@ def main() -> int:
     if not vulnerable_if:
         print("[INCONCLUSIVE] no checkable HTTP condition (browser/OOB proof required)")
         return 2
+    identities = {step["id"]: step.get("identity") or "" for step in POC.get("steps") or []}
     for condition in vulnerable_if:
         if not condition_holds(condition, responses, variables):
+            step_id = condition["step"]
+            who = identities.get(step_id, "")
+            if who and responses[step_id]["status"] == 401 and 401 not in wanted_statuses(step_id):
+                print(
+                    f"[INCONCLUSIVE] step {step_id} was answered 401 as {who}: the session in "
+                    f"{env_name(who)} was not accepted (expired?). Sign in again and re-run."
+                )
+                return 2
             print(
                 f"[FIXED] step {condition['step']} no longer matches: the finding does not reproduce."
             )
