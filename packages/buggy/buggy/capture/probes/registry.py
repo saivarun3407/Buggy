@@ -192,9 +192,11 @@ REGISTRY: dict[str, ProbeSpec] = {
         ),
         ProbeSpec(
             "path_traversal", "file_handling", "CWE-22",
-            "Does one named parameter read a file outside its directory? ../ chains (depth "
-            "2-6, plain and URL-encoded, with and without a NUL + extension suffix) to two "
-            "world-readable markers only: etc/passwd and windows/win.ini. At most 10 requests.",
+            "Does one named parameter read a file outside its directory? One deep ../ chain "
+            "(plain, URL-encoded, ....// and behind the value's own folder, with and without a "
+            "NUL + extension suffix) and the absolute path, to two world-readable markers only: "
+            "etc/passwd and windows/win.ini. A base64 file name is answered in base64; file "
+            "content returned as base64 is read. At most 12 requests.",
             {
                 "url": "endpoint (the query string may already carry the parameter; for "
                 "location path it carries a {parameter} placeholder)",

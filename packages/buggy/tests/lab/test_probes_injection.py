@@ -696,9 +696,9 @@ def test_path_traversal_probe_does_not_claim_the_ftp_null_byte_read(
     assert details["baseline"]["status"] == 200 and details["baseline"]["markers_present"] == []
     assert details["extension"] == ".md"
     # ... but every traversal is refused (403 for a "/", 400 for a NUL with a "/").
-    assert details["requests_sent"] == 10
+    assert details["requests_sent"] == 11  # ".md" and no folder: every form but the prefix one
     assert all(t["status"] in (400, 403) and t["marker"] is False for t in details["tried"])
-    _check_c4_evidence(lab, result, 10)
+    _check_c4_evidence(lab, result, 12)
 
 
 @pytest.mark.parametrize("app", ["juice", "dvga"])

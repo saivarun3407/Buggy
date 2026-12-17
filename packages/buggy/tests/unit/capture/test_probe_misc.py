@@ -11,6 +11,7 @@ strings or knows its random host.
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import posixpath
@@ -30,6 +31,7 @@ from buggy.capture.probes.misc import (
     MARKER_FILES,
     REDIRECT_BYPASSES,
     REDIRECT_MAX_REQUESTS,
+    TRAVERSAL_DEPTH,
     TRAVERSAL_MAX_REQUESTS,
     TRAVERSAL_PAYLOADS,
     browser_host,
@@ -111,7 +113,7 @@ def check_evidence(env, result: dict) -> None:
     """Every request is evidence with a named role, recorded for this probe, within the bound."""
     ids = result["evidence_capture_ids"]
     details = result["details"]
-    bound = {"open_redirect": 6, "path_traversal": 10, "cors": 3}[result["probe"]]
+    bound = {"open_redirect": 6, "path_traversal": 12, "cors": 3}[result["probe"]]
     assert len(ids) == len(env.origin.seen) == details["requests_sent"] <= bound
     assert details["max_requests"] == bound
     assert list(details["captures"].values()) == ids and len(set(ids)) == len(ids)
@@ -374,7 +376,7 @@ def download_joined(_path, query, _headers) -> Reply:
 
 def download_decodes_twice(_path, query, _headers) -> Reply:
     name = query.get("file", "")
-    if ".." in name:
+    if ".." in name or name.startswith("/"):
         return 400, {}, "invalid file name"
     return read(POSIX_FS, "/srv/app/files", unquote(name))
 
@@ -394,7 +396,90 @@ def download_windows(_path, query, _headers) -> Reply:
     return read(WINDOWS_FS, "/inetpub/files", query.get("file", ""))
 
 
+# A release-style deployment: the served directory is ten levels below the root.
+DEEP_ROOT = "/var/www/app/releases/20240611/public/system/uploads/documents/files"
+DEEP_FS = {
+    "/etc/passwd": PASSWD,
+    f"{DEEP_ROOT}/report.txt": "Quarterly report: all good.",
+    f"{DEEP_ROOT}/reports/q1.txt": "Q1 revenue report.",
+}
+
+
+def download_deep(_path, query, _headers) -> Reply:
+    return read(DEEP_FS, DEEP_ROOT, query.get("file", ""))
+
+
+def download_rejects_dotdot(_path, query, _headers) -> Reply:
+    name = query.get("file", "")
+    if ".." in name:
+        return 400, {}, "invalid file name"
+    return read(DEEP_FS, DEEP_ROOT, name)  # a path join takes an absolute name as it is
+
+
+def download_strips_once(_path, query, _headers) -> Reply:
+    return read(DEEP_FS, DEEP_ROOT, query.get("file", "").replace("../", "").lstrip("/"))
+
+
+def download_strips_until_clean(_path, query, _headers) -> Reply:
+    name = query.get("file", "")
+    while "../" in name:
+        name = name.replace("../", "")
+    return read(DEEP_FS, DEEP_ROOT, name.lstrip("/"))
+
+
+def download_needs_its_folder(_path, query, _headers) -> Reply:
+    name = query.get("file", "")
+    if not name.startswith("reports/"):
+        return 403, {}, "forbidden"
+    return read(DEEP_FS, DEEP_ROOT, name)
+
+
+def download_confined(_path, query, _headers) -> Reply:
+    """Correct: resolve first, then insist on the directory; the error echoes what was asked."""
+    name = query.get("file", "")
+    full = posixpath.normpath(posixpath.join(DEEP_ROOT, name))
+    if not full.startswith(DEEP_ROOT + "/"):
+        token = base64.b64encode(name.encode("latin-1")).decode()
+        return 404, {}, f"<p>File not found: {name}</p><p>{full}</p><p>ref {token}</p>"
+    return read(DEEP_FS, DEEP_ROOT, name)
+
+
+def as_json_download(handler: Handler, *, escaped: bool = False) -> Handler:
+    """The same file read behind a JSON API that returns the content base64-encoded."""
+
+    def wrapped(path, query, headers) -> Reply:
+        status, _reply, body = handler(path, query, headers)
+        if status != 200:
+            return 404, {"Content-Type": "application/json"}, '{"error": "not found"}'
+        content = base64.b64encode(body.encode()).decode()
+        document = json.dumps({"name": "download", "content": content})
+        # PHP's json_encode writes every "/" of the base64 text as "\/".
+        document = document.replace("/", "\\/") if escaped else document
+        return 200, {"Content-Type": "application/json"}, document
+
+    return wrapped
+
+
+def by_base64_name(handler: Handler) -> Handler:
+    """The file name travels as base64 (an opaque-looking download token)."""
+
+    def wrapped(path, query, headers) -> Reply:
+        token = query.get("file", "")
+        try:
+            name = base64.b64decode(token + "=" * (-len(token) % 4), validate=True).decode()
+        except ValueError:
+            return 400, {}, "bad token"
+        return handler(path, {**query, "file": name}, headers)
+
+    return wrapped
+
+
+def b64(value: str) -> str:
+    return base64.b64encode(value.encode()).decode()
+
+
 DOWNLOAD = {"url": f"{BASE}/download?file=report.txt", "parameter": "file"}
+CHAIN = "../" * TRAVERSAL_DEPTH
 
 
 class TestPathTraversal:
@@ -404,13 +489,13 @@ class TestPathTraversal:
         assert result["status"] == "completed" and result["vulnerable"] is True, result
         assert (result["class"], result["cwe"]) == ("file_handling", "CWE-22")
         details = result["details"]
-        # /srv/app/files is three levels deep: two ../ are not enough, four are.
-        assert list(details["captures"]) == ["baseline", "passwd_d2_plain", "passwd_d4_plain"]
-        assert sent(env, "file") == ["report.txt", "../../etc/passwd", "../../../../etc/passwd"]
-        assert details["technique"] == "plain" and details["depth"] == 4
-        assert details["file"] == "etc/passwd"
+        # One chain deeper than any real directory: the extra ../ stop at the root.
+        assert list(details["captures"]) == ["baseline", "passwd_plain"]
+        assert sent(env, "file") == ["report.txt", CHAIN + "etc/passwd"]
+        assert details["technique"] == "plain" and details["depth"] == TRAVERSAL_DEPTH
+        assert details["file"] == "etc/passwd" and details["marker_in_base64"] is False
         assert details["baseline"]["markers_present"] == []
-        assert "root:x:0:0:" in body_of(env, result, "passwd_d4_plain")
+        assert "root:x:0:0:" in body_of(env, result, "passwd_plain")
         assert "root:x:0:0:" not in body_of(env, result, "baseline")
         check_evidence(env, result)
 
@@ -420,8 +505,8 @@ class TestPathTraversal:
         assert result["vulnerable"] is True, result
         details = result["details"]
         assert details["technique"] == "encoded"
-        assert list(details["captures"])[-1] == "passwd_d6_encoded"
-        assert sent(env, "file")[-1] == "%2e%2e%2f" * 6 + "etc%2fpasswd"
+        assert list(details["captures"])[-1] == "passwd_encoded"
+        assert sent(env, "file")[-1] == "%2e%2e%2f" * TRAVERSAL_DEPTH + "etc%2fpasswd"
         check_evidence(env, result)
 
     def test_extension_check_is_found_by_the_null_byte_form(self, env) -> None:
@@ -430,8 +515,8 @@ class TestPathTraversal:
         assert result["vulnerable"] is True, result
         details = result["details"]
         assert details["technique"] == "plain_null_byte" and details["extension"] == ".txt"
-        assert list(details["captures"])[-1] == "passwd_d6_plain_null"
-        assert sent(env, "file")[-1] == "../../../../../../etc/passwd\x00.txt"
+        assert list(details["captures"])[-1] == "passwd_plain_null"
+        assert sent(env, "file")[-1] == CHAIN + "etc/passwd\x00.txt"
         check_evidence(env, result)
 
     def test_windows_marker_is_found(self, env) -> None:
@@ -440,7 +525,7 @@ class TestPathTraversal:
         assert result["vulnerable"] is True, result
         details = result["details"]
         assert details["file"] == "windows/win.ini" and details["technique"] == "plain"
-        assert list(details["captures"])[-1] == "win_ini_d6_plain"
+        assert list(details["captures"])[-1] == "win_ini_plain"
         check_evidence(env, result)
 
     def test_traversal_removed_by_normalisation_is_not_flagged(self, env) -> None:
@@ -448,8 +533,128 @@ class TestPathTraversal:
         result = probe(env, "path_traversal", DOWNLOAD)
         assert result["vulnerable"] is False, result
         details = result["details"]
-        assert details["requests_sent"] == TRAVERSAL_MAX_REQUESTS == 1 + len(TRAVERSAL_PAYLOADS)
+        # "report.txt" has no folder to keep, so the prefix form is the one payload not sent.
+        assert details["requests_sent"] == TRAVERSAL_MAX_REQUESTS - 1 == len(TRAVERSAL_PAYLOADS)
+        assert details["skipped"] == ["passwd_prefix: the original value has no folder to keep"]
         assert all(t["marker"] is False for t in details["tried"])
+        check_evidence(env, result)
+
+    def test_value_with_a_folder_and_an_extension_uses_the_whole_bound(self, env) -> None:
+        env.origin.handlers["/download"] = download_confined
+        params = {**DOWNLOAD, "url": f"{BASE}/download?file=reports/q1.txt"}
+        result = probe(env, "path_traversal", params)
+        assert result["vulnerable"] is False, result
+        details = result["details"]
+        assert details["requests_sent"] == TRAVERSAL_MAX_REQUESTS == 1 + len(TRAVERSAL_PAYLOADS)
+        assert "skipped" not in details
+        check_evidence(env, result)
+
+    def test_directory_deeper_than_six_levels_is_reached(self, env) -> None:
+        env.origin.handlers["/download"] = download_deep
+        result = probe(env, "path_traversal", DOWNLOAD)
+        assert result["vulnerable"] is True and result["details"]["technique"] == "plain", result
+        assert DEEP_ROOT.count("/") > 6
+        check_evidence(env, result)
+
+    def test_absolute_path_is_found_where_dot_dot_is_rejected(self, env) -> None:
+        env.origin.handlers["/download"] = download_rejects_dotdot
+        result = probe(env, "path_traversal", DOWNLOAD)
+        assert result["vulnerable"] is True, result
+        details = result["details"]
+        assert details["technique"] == "absolute" and details["depth"] == 0
+        assert sent(env, "file")[-1] == "/etc/passwd"
+        assert "root:x:0:0:" in body_of(env, result, "passwd_absolute")
+        check_evidence(env, result)
+
+    def test_filter_that_removes_the_climb_once_is_found_by_the_nested_form(self, env) -> None:
+        env.origin.handlers["/download"] = download_strips_once
+        result = probe(env, "path_traversal", DOWNLOAD)
+        assert result["vulnerable"] is True, result
+        assert result["details"]["technique"] == "nested"
+        assert sent(env, "file")[-1] == "....//" * TRAVERSAL_DEPTH + "etc/passwd"
+        check_evidence(env, result)
+
+    def test_filter_that_removes_the_climb_until_none_is_left_is_not_flagged(self, env) -> None:
+        env.origin.handlers["/download"] = download_strips_until_clean
+        result = probe(env, "path_traversal", DOWNLOAD)
+        assert result["vulnerable"] is False, result
+        check_evidence(env, result)
+
+    def test_required_folder_is_kept_in_front_of_the_climb(self, env) -> None:
+        env.origin.handlers["/download"] = download_needs_its_folder
+        params = {**DOWNLOAD, "url": f"{BASE}/download?file=reports/q1.txt"}
+        result = probe(env, "path_traversal", params)
+        assert result["vulnerable"] is True, result
+        assert result["details"]["technique"] == "prefix"
+        assert sent(env, "file")[-1] == "reports/" + CHAIN + "etc/passwd"
+        check_evidence(env, result)
+
+    @pytest.mark.parametrize("escaped", [False, True])
+    def test_file_returned_as_base64_in_json_is_read(self, env, escaped: bool) -> None:
+        env.origin.handlers["/download"] = as_json_download(download_deep, escaped=escaped)
+        result = probe(env, "path_traversal", DOWNLOAD)
+        assert result["vulnerable"] is True, result
+        details = result["details"]
+        assert details["marker_in_base64"] is True and "inside base64" in result["summary"]
+        assert "root:" not in body_of(env, result, "passwd_plain")
+        check_evidence(env, result)
+
+    def test_confined_file_returned_as_base64_is_not_flagged(self, env) -> None:
+        env.origin.handlers["/download"] = as_json_download(download_confined)
+        result = probe(env, "path_traversal", DOWNLOAD)
+        assert result["vulnerable"] is False, result
+        check_evidence(env, result)
+
+    @pytest.mark.parametrize("token", [b64("report.txt"), b64("report.txt").rstrip("=")])
+    def test_file_name_sent_as_base64_gets_its_payloads_in_base64(self, env, token: str) -> None:
+        assert token.endswith("=") or len(b64("report.txt")) % 4 == 0
+        env.origin.handlers["/download"] = by_base64_name(download_deep)
+        params = {**DOWNLOAD, "url": f"{BASE}/download?file={quote(token)}"}
+        result = probe(env, "path_traversal", params)
+        assert result["vulnerable"] is True, result
+        payload = sent(env, "file")[-1]
+        assert payload.endswith("=") is token.endswith("=")
+        assert base64.b64decode(payload + "==").decode() == CHAIN + "etc/passwd"
+        assert "base64" in result["details"]["encoding"]
+        check_evidence(env, result)
+
+    def test_confined_base64_file_name_is_not_flagged(self, env) -> None:
+        env.origin.handlers["/download"] = by_base64_name(download_confined)
+        params = {**DOWNLOAD, "url": f"{BASE}/download?file={quote(b64('reports/q1.txt'))}"}
+        result = probe(env, "path_traversal", params)
+        assert result["vulnerable"] is False, result
+        details = result["details"]
+        # Every payload reached the file code (none was a "bad token"), folder and NUL forms too.
+        assert details["requests_sent"] == TRAVERSAL_MAX_REQUESTS
+        assert {t["status"] for t in details["tried"]} == {404}
+        check_evidence(env, result)
+
+    @pytest.mark.parametrize("value", ["test", "data", "report", "docs/readme", "aW5kZXg="])
+    def test_ordinary_value_is_not_taken_for_base64(self, value: str) -> None:
+        # "aW5kZXg=" is base64 of "index": no extension, no folder, so not clearly a file name.
+        assert misc._base64_name(value) is None
+
+    def test_server_that_echoes_the_value_in_its_error_is_not_flagged(self, env) -> None:
+        env.origin.handlers["/download"] = download_confined
+        result = probe(env, "path_traversal", DOWNLOAD)
+        assert result["vulnerable"] is False, result
+        # The refusal names the payload, the resolved /etc/passwd and the payload in base64.
+        refused = body_of(env, result, "passwd_plain")
+        assert "/etc/passwd" in refused and b64(CHAIN + "etc/passwd") in refused
+        assert all(t["marker"] is False for t in result["details"]["tried"])
+        check_evidence(env, result)
+
+    def test_passwd_marker_inside_base64_in_the_baseline_is_not_counted(self, env) -> None:
+        def handler(_path, query, _headers) -> Reply:
+            # A help API whose sample attachment is a passwd file, whatever the file asked for.
+            document = {"asked": query.get("file"), "sample": b64(PASSWD)}
+            return 200, {"Content-Type": "application/json"}, json.dumps(document)
+
+        env.origin.handlers["/download"] = handler
+        result = probe(env, "path_traversal", DOWNLOAD)
+        assert result["vulnerable"] is False, result
+        assert result["details"]["baseline"]["markers_present"] == ["passwd"]
+        assert {t["file"] for t in result["details"]["tried"]} == {"windows/win.ini"}
         check_evidence(env, result)
 
     def test_page_that_always_contains_the_passwd_marker_is_not_flagged(self, env) -> None:
@@ -463,8 +668,8 @@ class TestPathTraversal:
         details = result["details"]
         assert details["baseline"]["markers_present"] == ["passwd"]
         # The passwd payloads cannot prove anything here, so only win.ini was asked for.
-        assert [t["file"] for t in details["tried"]] == ["windows/win.ini"] * 3
-        assert len(details["skipped"]) == 6
+        assert [t["file"] for t in details["tried"]] == ["windows/win.ini"] * 4
+        assert len(details["skipped"]) == 7
         assert "already contains" in result["summary"]
         check_evidence(env, result)
 
@@ -475,7 +680,7 @@ class TestPathTraversal:
         assert result["vulnerable"] is False, result
         assert result["details"]["extension"] is None
         assert not any(role.endswith("_null") for role in result["details"]["captures"])
-        assert result["details"]["requests_sent"] == 7
+        assert result["details"]["requests_sent"] == 8
 
     def test_path_segment_is_found_by_the_encoded_form_past_url_normalisation(self, env) -> None:
         def handler(path, _query, _headers) -> Reply:
@@ -496,8 +701,10 @@ class TestPathTraversal:
         assert result["vulnerable"] is True, result
         details = result["details"]
         assert details["technique"] == "encoded"
-        assert env.origin.seen[1][1] == f"{BASE}/files/../../etc/passwd"
-        assert env.origin.seen[-1][1] == f"{BASE}/files/" + "%2e%2e%2f" * 6 + "etc%2fpasswd"
+        assert env.origin.seen[1][1] == f"{BASE}/files/{CHAIN}etc/passwd"
+        assert env.origin.seen[-1][1] == (
+            f"{BASE}/files/" + "%2e%2e%2f" * TRAVERSAL_DEPTH + "etc%2fpasswd"
+        )
         check_evidence(env, result)
 
     def test_json_parameter(self, env) -> None:
@@ -514,7 +721,7 @@ class TestPathTraversal:
             "body": {"doc": {"name": "report.txt"}},
         }
         result = probe(env, "path_traversal", params)
-        assert result["vulnerable"] is True and result["details"]["depth"] == 4, result
+        assert result["vulnerable"] is True and result["details"]["technique"] == "plain", result
 
     @pytest.mark.parametrize("failure", ["server_error", "transport"])
     def test_failed_baseline(self, env, failure: str) -> None:
@@ -694,24 +901,29 @@ class TestContract:
     def test_bounds(self) -> None:
         assert REDIRECT_MAX_REQUESTS == 2 + len(REDIRECT_BYPASSES) == 6
         assert len(REDIRECT_BYPASSES) == 4
-        assert TRAVERSAL_MAX_REQUESTS == 1 + len(TRAVERSAL_PAYLOADS) == 10
+        assert TRAVERSAL_MAX_REQUESTS == 1 + len(TRAVERSAL_PAYLOADS) == 12
         assert CORS_MAX_REQUESTS == 3
 
     def test_traversal_payloads_only_name_the_two_marker_files(self) -> None:
         assert {path for path, _regex in MARKER_FILES.values()} == {"etc/passwd", "windows/win.ini"}
-        depths = {depth for _f, depth, _e, _n in TRAVERSAL_PAYLOADS}
-        assert depths <= set(range(2, 7)) and {2, 6} <= depths
-        assert {e for _f, _d, e, _n in TRAVERSAL_PAYLOADS} == {"plain", "encoded"}
-        assert {n for _f, _d, _e, n in TRAVERSAL_PAYLOADS} == {True, False}
-        for file, depth, encoding, null_byte in TRAVERSAL_PAYLOADS:
+        forms = {"plain", "encoded", "absolute", "nested", "prefix"}
+        assert {form for _f, form, _n in TRAVERSAL_PAYLOADS} == forms
+        assert {n for _f, _form, n in TRAVERSAL_PAYLOADS} == {True, False}
+        for file, form, null_byte in TRAVERSAL_PAYLOADS:
             for wire in (True, False):
                 value = traversal_payload(
-                    file, depth, encoding, ".txt" if null_byte else "", wire=wire
+                    file, form, ".txt" if null_byte else "", wire=wire, folder="docs/"
                 )
                 rest = unquote(value).replace("\x00", "")
-                assert rest.count("../") == depth
-                assert rest.replace("../", "") in {"etc/passwd", "windows/win.ini",
-                                                   "etc/passwd.txt", "windows/win.ini.txt"}  # fmt: skip
+                if form == "nested":  # what a filter that removes "../" once leaves behind
+                    assert rest.count("....//") == TRAVERSAL_DEPTH
+                    rest = rest.replace("../", "")
+                assert rest.count("../") == (0 if form == "absolute" else TRAVERSAL_DEPTH)
+                assert rest.startswith("docs/") is (form == "prefix")
+                assert rest.replace("../", "").removeprefix("docs/") in {
+                    "etc/passwd", "windows/win.ini", "etc/passwd.txt", "windows/win.ini.txt",
+                    "/etc/passwd", "C:/windows/win.ini",
+                }  # fmt: skip
 
 
 # ── graphql transport ────────────────────────────────────────────────

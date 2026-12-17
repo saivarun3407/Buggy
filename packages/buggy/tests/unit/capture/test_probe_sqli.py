@@ -534,6 +534,50 @@ class TestError:
         assert "error_control" not in result["details"]["captures"]
         check_evidence(env, result)
 
+    @pytest.mark.parametrize("safe", [False, True])
+    def test_json_body_lookup_that_matches_no_row_is_found_by_quote_parity(
+        self, env, safe: bool
+    ) -> None:
+        """A code looked up from a JSON order body. The value a planner starts from matches no
+        row, so no TRUE/FALSE pair can change the answer; the odd quote counts decide."""
+
+        def handler(method, _query, _headers, body):
+            order = json.loads(body)
+            if method != "POST" or not isinstance(order.get("items"), list) or not order["items"]:
+                return 422, {"error": "items: invalid"}
+            code = order.get("promo", "")
+            try:
+                if safe:
+                    rows = env.app.rows("SELECT id FROM products WHERE name = ?", (code,))
+                else:
+                    rows = env.app.rows(f"SELECT id FROM products WHERE name = '{code}'")
+            except sqlite3.Error:
+                return 500, {"error": "internal"}
+            return 200, {"quote": {"promoApplied": bool(rows), "lines": len(order["items"])}}
+
+        env.app.handlers["/orders"] = handler
+        body = {"items": [{"sku": "A1", "quantity": 1}], "promo": "test", "note": "test"}
+        result = probe(
+            env,
+            {
+                "url": f"{BASE}/orders",
+                "method": "POST",
+                "location": "json",
+                "parameter": "promo",
+                "body": body,
+                "allow_time": False,
+            },
+        )
+        assert result["vulnerable"] is (not safe), result
+        details = result["details"]
+        assert not any(pair["positive"] for pair in details["boolean"])
+        if not safe:
+            assert details["technique"] == "error_parity"
+            assert details["error"]["parity_statuses"] == [500, 200, 500, 200]
+        # The validated siblings go out unchanged in every request.
+        assert all(json.loads(b)["items"] == body["items"] for *_x, b in env.site.seen)
+        check_evidence(env, result)
+
     def test_signature_list_covers_five_dbms_families(self) -> None:
         assert set(ERROR_SIGNATURES) == {"sqlite", "mysql", "postgresql", "mssql", "oracle"}
         assert all(len(patterns) >= 3 for patterns in ERROR_SIGNATURES.values())
