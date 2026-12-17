@@ -145,6 +145,25 @@ def test_budget_order_and_determinism() -> None:
     assert sweep.plan_state_changing({"parameter": records}, budget=0)["steps"] == []
 
 
+def test_a_small_budget_gives_sql_injection_three_fields_for_one_of_any_other_check() -> None:
+    # Six text fields on six write operations: every check has six runs to choose from.
+    records = [field("note", url=f"https://shop.test/api/op{n}") for n in range(6)]
+    full = by_probe(steps(*records, budget=sweep.MAX_BUDGET))
+    assert all(len(full[probe]) == 6 for probe in ("sqli", "ssti", "xss_stored", "mass_assignment"))
+    # One turn of the rotation: mass_assignment, sqli x3, xss_stored, ssti, xss_reflected, xss_blind.
+    small = by_probe(steps(*records, budget=8))
+    assert {probe: len(runs) for probe, runs in small.items()} == {
+        "mass_assignment": 1,
+        "sqli": 3,
+        "xss_stored": 1,
+        "ssti": 1,
+        "xss_reflected": 1,
+        "xss_blind": 1,
+    }
+    # The three are on three operations, not three fields of the first.
+    assert len({s["params"]["url"] for s in small["sqli"]}) == 3
+
+
 def test_a_posting_form_is_probed_as_a_form() -> None:
     def form_field(name: str, example: str = "") -> dict:
         return {

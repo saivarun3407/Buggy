@@ -1027,6 +1027,57 @@ class TestFromRanked:
         good = {"class": "access_control", "where": ORDER, "why": "x", "probe": "idor"}
         assert len(from_ranked([*rows, good], "acme")) == 1
 
+    PDF = f"{BASE}/app/quotes/377/pdf"
+    ROW = {"class": "file_handling", "where": PDF, "why": "x", "probe": "path_traversal"}
+
+    def test_a_row_that_names_a_parameter_is_the_lead_for_that_input(self) -> None:
+        (bare,) = from_ranked([self.ROW], "acme")
+        (named,) = from_ranked([{**self.ROW, "parameter": "template"}], "acme")
+        assert (bare["parameter"], named["parameter"]) == ("", "template")
+        assert bare["id"] == finding_id("acme", "file_handling", self.PDF, "")
+        # The id a path_traversal finding in ``template`` gets: proving it fills the lead in.
+        assert named["id"] == finding_id("acme", "file_handling", self.PDF, "template")
+
+    def proven(
+        self, env: Env, *, cls: str = "file_handling", probe: str = "path_traversal"
+    ) -> None:
+        found = {
+            **_lead(1, cls=cls, severity="high", asserted=True),
+            "endpoint": self.PDF,
+            "parameter": "template",
+            "source": f"probe:{probe}",
+        }
+        (found_id,) = enqueue(env.service, [found], f"probe:{probe}")["ids"]
+        env.store.set_status("acme", found_id, "exploit_verified", actor="verifier")
+
+    def handed_out(self, env: Env) -> list[str]:
+        return [row["source"] for row in next_candidates(env.store, "acme", limit=5)]
+
+    def test_a_lead_whose_check_proved_a_finding_there_is_not_handed_out_again(
+        self, env: Env
+    ) -> None:
+        enqueue(env.service, from_ranked([self.ROW], "acme"), "recon")
+        assert self.handed_out(env) == ["pipeline:surface"]
+        self.proven(env)
+        assert self.handed_out(env) == []
+
+    @pytest.mark.parametrize(
+        ("proven", "row"),
+        [
+            ({"probe": "rfi"}, ROW),  # another check found something: the lead's own is untested
+            ({"cls": "xss", "probe": "xss_reflected"}, ROW),  # another class
+            ({}, {**ROW, "where": f"{BASE}/app/invoices/1042/pdf"}),  # another endpoint
+            ({}, {**ROW, "parameter": "layout"}),  # the lead is about another input
+            ({}, {**ROW, "probe": "http_send"}),  # a lead for a person names no check
+        ],
+    )
+    def test_a_lead_that_the_proven_finding_does_not_answer_stays(
+        self, env: Env, proven: dict, row: dict
+    ) -> None:
+        enqueue(env.service, from_ranked([row], "acme"), "recon")
+        self.proven(env, **proven)
+        assert self.handed_out(env) == ["pipeline:surface"]
+
 
 # ── order ───────────────────────────────────────────────────────────
 

@@ -896,7 +896,9 @@ def queue_siblings(
         got = _capture("finding_get", engagement, finding_id=str(entry.get("id") or ""))
         finding = got.get("finding") if isinstance(got.get("finding"), dict) else None
         if finding and finding.get("status") == "exploit_verified":
-            rows += siblings.rows(finding, records)
+            # A sibling is asked the same question: the proven parameter goes with the lead.
+            name = str(finding.get("parameter") or "").split(" [variant:", 1)[0].strip()
+            rows += [{**row, "parameter": name} for row in siblings.rows(finding, records)]
     if not rows:
         return {"rows": 0}
     queued = _capture(
@@ -1055,12 +1057,14 @@ def _run_steps(
     *,
     accounts: tuple[str, ...] = (),
     reach: dict[Any, Any] | None = None,
+    observe: Any = None,
 ) -> dict[str, Any]:
     """Send the planned probe runs one bug class after another; re-prove and grade positives.
 
     Returns the counts, in total and per class (``by_class``). A run whose
     endpoint does not answer the unchanged request (:func:`_baseline`) is not
     sent: it is counted under ``blocked`` with the reason, never as clean.
+    ``observe(step, result)`` is called with what each run that was sent answered.
     """
     from buggy.pipeline import sweep  # noqa: PLC0415
 
@@ -1082,6 +1086,8 @@ def _run_steps(
         result = _capture(
             "probe_run", engagement, probe=step["probe"], params_json=json.dumps(step["params"])
         )
+        if observe is not None:
+            observe(step, result)
         if result.get("error") and "status" not in result and "code" not in result:
             failures += 1
             if failures >= SWEEP_MAX_FAILURES:
@@ -1135,6 +1141,195 @@ def _run_steps(
         out["submit"] += entry["grade"] == "submit"
         out["findings"].append(entry)
     return out
+
+
+#: The check a recon lead suggests, as the queue words it (``findings.candidates.from_ranked``).
+_SUGGESTED_CHECK = re.compile(r"Suggested check: ([a-z0-9_]+)")
+#: How the lead of a proven finding's sibling is worded (``findings.siblings.rows``).
+_SIBLING_LEAD = "proven finding "
+#: Leads are dispatched, then the siblings of what that proved, and no further.
+LEAD_ROUNDS = 2
+#: A lead's outcome is the strongest of its runs, in this order.
+LEAD_OUTCOMES = (
+    "proven", "positive, not re-proven", "waiting for approval", "not vulnerable",
+    "undecided", "refused", "not sent",
+)  # fmt: skip
+
+
+def open_leads(engagement: str) -> list[dict[str, Any]]:
+    """The queued leads nothing has tested yet, as :func:`buggy.pipeline.sweep.plan_leads` reads them.
+
+    A lead is a candidate without evidence that recon, the scanner or a proven
+    finding's siblings filed (``pipeline:*``); an agent's own claim is not one.
+    The siblings of proven findings come first.
+    """
+    listed = _capture("findings_list", engagement, status="candidate")
+    leads: list[dict[str, Any]] = []
+    for row in listed.get("findings") or []:
+        if not isinstance(row, dict) or row.get("assertions"):
+            continue
+        sources = [part for part in str(row.get("source") or "").split("|") if part]
+        if not sources or not all(part.startswith("pipeline:") for part in sources):
+            continue
+        described = str(row.get("description") or "")
+        suggested = _SUGGESTED_CHECK.search(described)
+        leads.append(
+            {
+                "id": str(row.get("id") or ""),
+                "class": str(row.get("class") or ""),
+                "endpoint": str(row.get("endpoint") or ""),
+                "method": str(row.get("method") or "GET"),
+                "parameter": str(row.get("parameter") or ""),
+                "probe": suggested.group(1) if suggested else "",
+                "sibling": _SIBLING_LEAD in described,
+            }
+        )
+    return sorted(leads, key=lambda lead: not lead["sibling"])
+
+
+def _step_writes(step: dict[str, Any]) -> bool:
+    params = step["params"]
+    return str(params.get("method") or "GET").upper() != "GET" or bool(params.get("state_changing"))
+
+
+def _lead_outcome(result: dict[str, Any] | None, proven: set[str]) -> str:
+    """What one run said about the lead it was made for (one of ``LEAD_OUTCOMES``)."""
+    if result is None:
+        return "not sent"
+    if result.get("status") == "refused":
+        return "waiting for approval" if result.get("code") == "APPROVAL_REQUIRED" else "refused"
+    if result.get("vulnerable") is True:
+        return "proven" if result.get("finding_id") in proven else "positive, not re-proven"
+    delivered = _mapping(result.get("ledger")).get("reason") != "delivery_failed"
+    return "not vulnerable" if result.get("vulnerable") is False and delivered else "undecided"
+
+
+def run_leads(  # noqa: PLR0913
+    engagement: str,
+    records: dict[str, list[dict[str, Any]]],
+    known: str,
+    *,
+    done: set[tuple[str, str, str]],
+    reads: dict[str, Any] | None,
+    writes: dict[str, Any] | None,
+    accounts: tuple[str, ...] = (),
+    reach: dict[Any, Any] | None = None,
+    known_ids: dict[str, Any] | None = None,
+    budget: int | None = None,
+    state_budget: int | None = None,
+) -> dict[str, Any]:
+    """Test the queued leads that the sweeps left untested. Fixed rules, no LLM.
+
+    Recon, the scanner and the siblings of proven findings file leads; without
+    this only the agent stage read them. Each open lead is turned into the
+    probe runs it asks for (:func:`buggy.pipeline.sweep.plan_leads`), minus the
+    runs in ``done`` (what the sweeps already planned), and sent the way the
+    sweep sends its own: through the gateway, as an account where the endpoint
+    asks for a login, held for approval when it can change state, stopped by a
+    rate limit (``reach`` is the sweep's own memory of that). A positive run is
+    re-proven and graded; the siblings of what that proves are queued and
+    tested once more (``LEAD_ROUNDS``).
+
+    ``reads`` and ``writes`` are the counts the read-only and the
+    state-changing runs add to; ``None`` switches that side off (its budget is
+    0). At most ``budget`` runs are made, at most ``state_budget`` of them
+    state-changing.
+
+    The queue records each outcome itself: a run that found nothing rules the
+    lead out in the ledger, a positive one on the lead's own parameter turns
+    the lead into the finding. Returns ``{"open", "tested", "proven",
+    "covered", "runs", "not_tested": {reason: leads}, "rows": [one per lead]}``.
+    """
+    from buggy.pipeline import sweep  # noqa: PLC0415
+
+    if reads is None and writes is None:  # both sides of the hunt are switched off
+        return {"open": 0, "tested": 0, "proven": 0, "covered": 0, "runs": 0, "rows": []}
+    left = sweep.DEFAULT_LEAD_BUDGET if budget is None else budget
+    left_writes = sweep.DEFAULT_STATE_BUDGET if state_budget is None else state_budget
+    done = set(done)
+    rows: dict[str, dict[str, Any]] = {}
+    runs = 0
+    reach = {} if reach is None else reach
+
+    def close(lead: dict[str, Any], outcome: str, **more: Any) -> None:
+        row = {key: lead[key] for key in ("id", "class", "endpoint", "parameter", "probe")}
+        rows.setdefault(lead["id"], {**row, "outcome": outcome, **more})
+
+    for _round in range(LEAD_ROUNDS):
+        leads = {lead["id"]: lead for lead in open_leads(engagement) if lead["id"] not in rows}
+        planned = sweep.plan_leads(
+            records,
+            leads.values(),
+            done=done,
+            budget=sweep.MAX_BUDGET,
+            identity=accounts[0] if accounts else "",
+            reads=reads is not None,
+            writes=writes is not None,
+            **(known_ids or {}),
+        )
+        for lead_id, reason in planned["skipped"].items():
+            close(leads[lead_id], "not tested", reason=reason)
+        for lead_id in planned["covered"]:
+            close(leads[lead_id], "tested by the sweep")
+        steps: list[dict[str, Any]] = []
+        for step in planned["steps"]:
+            if left > 0 and (left_writes > 0 or not _step_writes(step)):
+                steps.append(step)
+                left -= 1
+                left_writes -= _step_writes(step)
+        results: dict[int, dict[str, Any]] = {}
+        proven: list[dict[str, Any]] = []
+        for counts, mine in (
+            (reads, [s for s in steps if not _step_writes(s)]),
+            (writes, [s for s in steps if _step_writes(s)]),
+        ):
+            if counts is None or not mine:
+                continue
+            ran = _run_steps(
+                engagement,
+                {"steps": mine, "left_out": 0},
+                known,
+                accounts=accounts,
+                reach=reach,
+                observe=lambda step, result: results.__setitem__(id(step), result),
+            )
+            _add_counts(counts, ran)
+            proven += [e for e in ran["findings"] if e["status"] == "exploit_verified"]
+        runs += len(steps)
+        done |= {sweep.step_key(step) for step in steps}
+        ids = {str(entry["id"]) for entry in proven}
+        best: dict[str, tuple[str, str]] = {}
+        for step in steps:
+            result = results.get(id(step))
+            outcome = _lead_outcome(result, ids)
+            finding = str((result or {}).get("finding_id") or "")
+            for lead_id in step["leads"]:
+                held = best.get(lead_id)
+                if held is None or LEAD_OUTCOMES.index(outcome) < LEAD_OUTCOMES.index(held[0]):
+                    best[lead_id] = (outcome, finding)
+        for lead_id, (outcome, finding) in best.items():
+            close(leads[lead_id], outcome, **({"finding": finding} if finding else {}))
+        for lead_id in leads:
+            if lead_id not in rows:
+                close(leads[lead_id], "not tested", reason="left out by the lead budget")
+        if not proven:
+            break
+        queue_siblings(engagement, records, proven)
+    reasons: dict[str, int] = {}
+    for row in rows.values():
+        if row["outcome"] in ("not tested", "not sent"):
+            reason = str(row.get("reason") or "its runs were not sent")
+            reasons[reason] = reasons.get(reason, 0) + 1
+    tested = [r for r in rows.values() if r["outcome"] in LEAD_OUTCOMES[:-1]]
+    return {
+        "open": len(rows),
+        "tested": len(tested),
+        "proven": sum(r["outcome"] == "proven" for r in tested),
+        "covered": sum(r["outcome"] == "tested by the sweep" for r in rows.values()),
+        "runs": runs,
+        "not_tested": reasons,
+        "rows": list(rows.values()),
+    }
 
 
 def _prove(engagement: str, finding_id: str, known: str) -> tuple[str, str]:
@@ -1418,7 +1613,9 @@ def run_signed_in(
         _add_counts(out["state"], _run_steps(engagement, writes, known_issues))
 
     if len(reached) >= 2:
-        _inferred_access(engagement, reached, known_issues, out["inferred"], owned)
+        _inferred_access(
+            engagement, reached, known_issues, out["inferred"], owned, records.get("parameter")
+        )
     if out["browser"]["files"]:
         out["browser"]["rerun"] = _recon(
             "recon_request_rerun",
@@ -1465,21 +1662,39 @@ def _inferred_access(
     known: str,
     out: dict[str, Any],
     owned: dict[str, list[str]] | None = None,
+    parameters: list[dict[str, Any]] | None = None,
 ) -> None:
     """Compare what the accounts reached: objects only one of them saw, asked for as the others.
 
     ``owned`` lists, per account, the objects it reached with an id the target
     gave it as its own (the user walk's ``owned``). Those are its own for sure:
-    they need no marker and are compared by content.
+    they need no marker and are compared by content. ``parameters`` are recon's
+    parameter records: an id-like query parameter of a ``GET`` endpoint is filled
+    with each account's own id and compared the same way. Routes an admin-role
+    account reached are asked for as the other accounts.
     """
     arguments: dict[str, Any] = {"reached_json": json.dumps(reached)}
     if any(owned.values() if owned else ()):
         arguments["owned_json"] = json.dumps(owned)
+    # ── objects named by a query parameter, and privileged routes (authz_matrix) ──
+    by_query = [
+        {"url": a.get("url"), "name": a.get("name")}
+        for a in (r.get("attrs") for r in parameters or [] if isinstance(r, dict))
+        if isinstance(a, dict)
+        and a.get("location") == "query"
+        and str(a.get("method") or "GET").upper() == "GET"
+        and "id-like" in (a.get("hints") or [])
+    ]
+    if by_query:
+        arguments["parameters_json"] = json.dumps(by_query)
     inferred = _capture("owners_infer", engagement, **arguments)
     owners = inferred.get("owners")
+    functions = inferred.get("privileged")
+    functions = functions if isinstance(functions, dict) else {}
     out["without_markers"] = [str(n) for n in inferred.get("identities_without_markers") or []]
-    if not isinstance(owners, dict) or not owners:
+    if not isinstance(owners, dict) or not (owners or functions):
         return
+    # ── end ──
     raw_evidenced = inferred.get("owned")
     evidenced = {str(u) for u in raw_evidenced} if isinstance(raw_evidenced, dict) else set()
     # An inferred object is only ever reported when its owner's marker leaks, so
@@ -1492,7 +1707,7 @@ def _inferred_access(
         if str(url) not in evidenced and str(owner) not in unmarked
     )
     urls = [*first, *rest][:MAX_ACCESS_URLS]
-    if not urls:
+    if not urls and not functions:
         return
     owners = {url: str(owners[url]) for url in urls}
     out["owned"] = len([url for url in urls if url in evidenced])
@@ -1503,11 +1718,12 @@ def _inferred_access(
         owners_json=json.dumps(owners),
         inferred_json=json.dumps([url for url in urls if url not in evidenced]),
         max_requests=ACCESS_MAX_REQUESTS,
+        **({"functions_json": json.dumps(functions)} if functions else {}),
     )
     verdicts = result.get("verdicts")
     if not isinstance(verdicts, dict):
         return
-    out["objects"] = len(urls)
+    out["objects"] = len(urls) + len(functions)
     for verdict in verdicts.values():
         name = str(verdict.get("verdict") if isinstance(verdict, dict) else "")
         if name in ("broken_access", "enforced", "inconclusive"):
@@ -2179,6 +2395,7 @@ def build_result(
         "signed_in": _signed_in_result(outcome.get("signed_in")),
         "accounts": outcome.get("accounts") or {"enabled": False},
         "state": _probes_result(outcome.get("state")),
+        **({"leads": dict(outcome["leads"])} if outcome.get("leads") else {}),
         "not_tested": list(outcome.get("not_tested") or []),
         "coverage": list(outcome.get("coverage") or []),
         "complete": recon_is_complete(recon["state"]) and not agent["error"],
@@ -2545,6 +2762,7 @@ def run_by_class(
     *,
     report: Any = None,
     accounts: tuple[str, ...] = (),
+    reach: dict[Any, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Send every planned run one bug class at a time, in the order the owner set.
 
@@ -2563,7 +2781,7 @@ def run_by_class(
     for _label, planned, counts in groups:
         counts["left_out"] = int(counts.get("left_out") or 0) + int(planned.get("left_out") or 0)
     rows: list[dict[str, Any]] = []
-    reach: dict[Any, Any] = {}
+    reach = {} if reach is None else reach
     for cls in [*sweep.CLASS_ORDER, "other"]:
         row = {"class": cls, **dict.fromkeys(_CLASS_COUNTS, 0)}
         stopped = None
@@ -2594,12 +2812,15 @@ def _class_stage(
     slug: str,
     records: dict[str, list[dict[str, Any]]],
     signed_in: dict[str, Any] | None,
+    leads: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Every test, one bug class at a time: logged out, as each account, and the writes.
 
     Returns ``(probes, state)``: the counts of the logged-out sweep and of the
     state-changing runs from the API description. The runs planned as the
-    accounts add to ``signed_in``'s own counts.
+    accounts add to ``signed_in``'s own counts. The queued leads the plans did
+    not cover are tested last (:func:`run_leads`): their runs add to the same
+    counts, and what became of each lead is put in ``leads`` when given.
     """
     from buggy.pipeline import sweep  # noqa: PLC0415
 
@@ -2647,7 +2868,8 @@ def _class_stage(
             line += f", {row['held']} waiting for you"
         print(line, file=sys.stderr)
 
-    run_by_class(slug, groups, _known_issues(records), report=show, accounts=usable)
+    reach: dict[Any, Any] = {}
+    run_by_class(slug, groups, _known_issues(records), report=show, accounts=usable, reach=reach)
     proven = [
         entry
         for _label, _planned, counts in groups
@@ -2662,6 +2884,28 @@ def _class_stage(
                 f"from {len(proven)} proven finding(s)",
                 file=sys.stderr,
             )
+    led = run_leads(
+        slug,
+        records,
+        _known_issues(records),
+        done={sweep.step_key(step) for _l, planned, _c in groups for step in planned["steps"]},
+        reads=probes,
+        writes=state,
+        accounts=usable,
+        reach=reach,
+        known_ids=known_ids,
+        state_budget=state_budget,
+    )
+    if leads is not None:
+        leads.update(led)
+    if led["open"]:
+        print(
+            f"  queued leads     {led['open']} open: {led['tested']} tested now in {led['runs']} "
+            f"runs ({led['proven']} proven), {led['covered']} already tested by the sweep",
+            file=sys.stderr,
+        )
+        for reason, count in sorted(led["not_tested"].items()):
+            print(f"    NOT TESTED       {count} leads: {reason}", file=sys.stderr)
     for counts in (probes, state):
         if counts is not None:
             counts["planned"] = int(counts.get("planned") or 0)
@@ -2915,6 +3159,7 @@ def run_stages(  # noqa: PLR0912, PLR0915
     signed_in: dict[str, Any] | None = None
     writes: dict[str, Any] | None = None
     accounts: dict[str, Any] | None = None
+    leads: dict[str, Any] = {}
     state, summary = "skipped", None
     recon_done = False
     if args.mode != "enforce":
@@ -2981,7 +3226,7 @@ def run_stages(  # noqa: PLR0912, PLR0915
                     accounts = _accounts_stage(args, slug, scope, records)
                     signed_in = _signed_in_stage(args, slug, records, defer=True)
                     access = _access_stage(args, slug, records, signed_in)
-                    probes, writes = _class_stage(args, slug, records, signed_in)
+                    probes, writes = _class_stage(args, slug, records, signed_in, leads)
                 print(f"  knowledge graph  {project_graph(slug)}", file=sys.stderr)
                 if args.non_interactive:
                     print(json.dumps({"type": "recon_report", "path": str(path), **digest}))
@@ -2995,6 +3240,7 @@ def run_stages(  # noqa: PLR0912, PLR0915
         "signed_in": signed_in,
         "state": writes,
         "accounts": accounts,
+        "leads": leads,
     }
     outcome["not_tested"] = not_tested(
         slug, args, probes, access, signed_in=signed_in, accounts=accounts

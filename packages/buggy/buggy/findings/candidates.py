@@ -69,7 +69,7 @@ from buggy.findings.model import (
     normalize_endpoint,
     severity_rank,
 )
-from buggy.findings.ruled_out import Ledger
+from buggy.findings.ruled_out import Ledger, techniques_of
 from buggy.findings.store import FindingStore
 from buggy.findings.verifier import SAME_AS_MIN
 from buggy.pipeline.report import remediation_for
@@ -579,7 +579,9 @@ def from_ranked(candidates: list[dict], engagement: str) -> list[dict]:
 
     A row is a place worth testing, not an observed weakness, so it is filed
     at the lowest severity: it never raises the severity of a finding it
-    merges into. A row without a known class or a location is left out.
+    merges into. A row without a known class or a location is left out. A row
+    that names one ``parameter`` (a proven finding's sibling) is the lead for
+    that input: a probe that proves it there merges into the lead itself.
     """
     out: list[dict] = []
     for row in candidates or []:
@@ -606,6 +608,7 @@ def from_ranked(candidates: list[dict], engagement: str) -> list[dict]:
                 endpoint=endpoint,
                 source=SOURCE_SURFACE,
                 method=method,
+                parameter=_text(row.get("parameter")),
                 description=(
                     "Recon lead, not an observed weakness"
                     + (f": {why}." if why else ".")
@@ -690,6 +693,23 @@ def queue_order(finding: Finding) -> tuple[int, int, int, float, str]:
     )
 
 
+def _proven_there(lead: Finding, proven: list[Finding]) -> bool:
+    """Whether the check a recon lead suggests has already proven a finding at its endpoint.
+
+    Such a lead names a place, not an input, so a probe's finding there (which
+    names the parameter) never merges into it; the finding is its answer.
+    """
+    if lead.assertions or lead.parameter or lead.source != SOURCE_SURFACE:
+        return False
+    wanted, endpoint = set(techniques_of(lead)), normalize_endpoint(lead.endpoint)
+    return any(
+        found.vuln_class == lead.vuln_class
+        and normalize_endpoint(found.endpoint) == endpoint
+        and wanted <= {part.strip() for part in found.source.split("|")}
+        for found in proven
+    )
+
+
 def next_candidates(
     store: FindingStore,
     engagement: str,
@@ -710,7 +730,8 @@ def next_candidates(
     handed out; ``skipped`` (when given) collects those ids with the entries
     that rule them out. A lead whose ruling passed its review date is handed
     out again with ``ruled_out_before`` saying why it was out. ``ledger``
-    defaults to one over ``store``.
+    defaults to one over ``store``. A recon lead whose suggested check has
+    proven a finding at its endpoint is not handed out either.
 
     With ``claimed_by``, every returned candidate is claimed for that name for
     ``LEASE_SECONDS`` (asking again renews it). A candidate somebody else
@@ -727,7 +748,10 @@ def next_candidates(
     holding = ledger.holding(engagement)
     queue = sorted(store.list(engagement, status=Status.CANDIDATE.value), key=queue_order)
     held = {} if who else store.claims(engagement, lease_seconds=LEASE_SECONDS)
+    proven = store.list(engagement, status=Status.EXPLOIT_VERIFIED.value)
     for finding in queue:
+        if _proven_there(finding, proven):
+            continue
         blocking = ledger.blocking(finding, holding) if holding else []
         if blocking:
             if skipped is not None:

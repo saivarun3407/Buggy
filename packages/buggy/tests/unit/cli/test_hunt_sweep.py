@@ -48,12 +48,15 @@ class Server:
         self.baseline: dict[str, int] = {}  # HTTP status of the baseline, by identity
         self.vulnerable = vulnerable or {"sqli": True}
         self.verify = verify
+        self.leads: list[dict] = []  # the queue's open leads (findings_list)
 
     def __call__(self, tool: str, engagement: str, **arguments) -> dict:
         assert engagement == "acme"
         if tool == "http_send":  # the baseline before an input's probes: it answers
             self.baselines.append(arguments)
             return {"status": self.baseline.get(arguments["identity"], 200)}
+        if tool == "findings_list":  # the lead queue, read after the sweeps (hunt.run_leads)
+            return {"ok": True, "findings": self.leads}
         self.calls.append((tool, arguments))
         if tool == "probe_run":
             outcome = self.vulnerable.get(arguments["probe"], False)

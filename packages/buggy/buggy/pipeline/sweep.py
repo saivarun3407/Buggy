@@ -45,6 +45,10 @@ endpoints (``MAX_SERVICES``), and every GraphQL endpoint one
 and admin pages (``auth_surface``), get one ``clickjacking`` run each.
 
 :func:`by_class` puts the planned runs in testing order (``PROBE_ORDER``).
+
+:func:`plan_leads` plans the runs the lead queue asks for (recon's ranked
+surface, scanner hits, the siblings of proven findings) that neither plan
+above has made: the same steps, picked by lead instead of by budget order.
 """
 
 from __future__ import annotations
@@ -211,7 +215,10 @@ def _resolved(
 
 
 def _chosen(
-    steps: list[dict[str, Any]], priority: dict[str, int], budget: int
+    steps: list[dict[str, Any]],
+    priority: dict[str, int],
+    budget: int,
+    share: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """The first ``budget`` steps in running order.
 
@@ -220,7 +227,8 @@ def _chosen(
     endpoint's second, so a small budget is spread over the endpoints instead
     of spent on the parameters of the first few. A probe of priority 0 is rare
     and aimed at an input that names itself (a GraphQL endpoint, a field that
-    takes a URL, a quantity): all of its runs come first.
+    takes a URL, a quantity): all of its runs come first. A probe named in
+    ``share`` gets that many runs in each turn instead of one.
     """
     nth: dict[tuple[str, str], int] = defaultdict(int)
     spread: list[tuple[int, int, dict[str, Any]]] = []
@@ -234,7 +242,8 @@ def _chosen(
     for index, (_nth, _index, step) in enumerate(spread):
         key = (step["host"], step["probe"])
         rank = priority[step["probe"]]
-        ordered.append((turn[key] if rank else 0, rank, step["host"], index, step))
+        runs = (share or {}).get(step["probe"], 1)
+        ordered.append((turn[key] // runs if rank else 0, rank, step["host"], index, step))
         turn[key] += 1
     ordered.sort(key=lambda row: row[:4])
     return [row[4] for row in ordered[:budget]]
@@ -245,10 +254,11 @@ def _planned(
     priority: dict[str, int],
     budget: int,
     bindings: dict[str, str],
+    share: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Fill the templated URLs, order the runs, and apply the budget."""
     steps, unresolved = _resolved(steps, bindings)
-    chosen = _chosen(steps, priority, budget)
+    chosen = _chosen(steps, priority, budget, share)
     return {
         "steps": chosen,
         "considered": len(steps),
@@ -592,6 +602,9 @@ STATE_PRIORITY: dict[str, int] = {
     "xss_reflected": 7,
     "xss_blind": 8,
 }
+#: Runs a probe gets in each turn of a small budget. Injection into a stored
+#: query is the costliest bug a body field carries, and every field can carry it.
+STATE_SHARE: dict[str, int] = {"sqli": 3}
 #: Text fields one ``xss_blind`` run plants in, at most (the probe's own bound).
 BLIND_FIELDS = 5
 #: A field with one of these words in its name carries a business quantity.
@@ -849,7 +862,7 @@ def plan_state_changing(
                         "why": f"body field {parameter['name']!r} of {method} {urlsplit(url).path}",
                     }
                 )
-    return _planned(steps, STATE_PRIORITY, budget, bindings)
+    return _planned(steps, STATE_PRIORITY, budget, bindings, STATE_SHARE)
 
 
 # ── bug classes: the order they are tested in, and what tests each ──────
@@ -916,8 +929,204 @@ def by_class(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(steps, key=rank)
 
 
+# ── leads: the runs the lead queue asks for and no plan above made ──────
+
+DEFAULT_LEAD_BUDGET = 40
+#: A lead's suggested check that is a request to make by hand, not a probe.
+LEAD_MANUAL = "http_send"
+#: Read-only probes that can be aimed at a query parameter recon holds no record of.
+LEAD_QUERY_PROBES = frozenset(
+    {"sqli", "xss_reflected", "ssti", "path_traversal", "rfi", "open_redirect", "ssrf"}
+)
+#: Why a lead was not turned into a run.
+LEAD_NO_CHECK = "it names no automatic check; it is left to you or the agent stage"
+LEAD_BY_MATRIX = (
+    "access control is tested by the account matrix (two test accounts and an object one of "
+    "them owns), which the idor probe would only repeat"
+)
+LEAD_OFF = "its check is switched off for this run (a probe budget of 0)"
+LEAD_NO_INPUT = "no input that the check could be aimed at is known at its endpoint"
+LEAD_NO_IDENTIFIER = "its endpoint has an object id nobody has a value for"
+
+
+def _route(url: str) -> str:
+    """The endpoint a URL is one case of: no query, every id and placeholder as ``{id}``."""
+    segments = normalize_endpoint(url).split("/")
+    return "/".join("{id}" if _PLACEHOLDER_SEGMENT.match(s) else s for s in segments)
+
+
+def step_key(step: dict[str, Any]) -> tuple[str, str, str]:
+    """``(probe, endpoint, parameter)``: what one run tests, whatever object id it was sent to."""
+    params = step["params"]
+    return (
+        str(step["probe"]),
+        _route(str(params["url"])),
+        str(params.get("parameter") or params.get("field") or ""),
+    )
+
+
+def _lead_query_step(
+    lead: dict[str, Any], records: list[dict[str, Any]], bindings: dict[str, str]
+) -> dict[str, Any] | str:
+    """A run of the lead's probe on its query parameter, which no plan has: the step, or why not.
+
+    Recon saw the endpoint but never this parameter on it (a sibling of a
+    proven finding often takes the same, unlinked, parameter). Never a
+    credential, never a parameter recon knows as a body or path input, and only
+    on a ``GET``: the run stays read-only.
+    """
+    endpoint, name, probe = str(lead["endpoint"]).split("?", 1)[0], lead["parameter"], lead["probe"]
+    known = [
+        _attrs(r)
+        for r in records
+        if _attrs(r).get("name") == name
+        and _route(str(_attrs(r).get("url") or "")) == _route(endpoint)
+    ]
+    example = next((str(a.get("example") or "") for a in known), "")
+    hints = [str(h) for a in known for h in a.get("hints") or []]
+    if (
+        probe not in LEAD_QUERY_PROBES
+        or not _http_url(endpoint)
+        or str(lead.get("method") or "GET").upper() != "GET"
+        or any(a.get("location") != "query" for a in known)
+        or _is_credential_location(name, hints, example)
+    ):
+        return LEAD_NO_INPUT
+    url = _resolve(endpoint, "", bindings)
+    if url is None:
+        return LEAD_NO_IDENTIFIER
+    value = _baseline({"example": example, "kind": ""}, probe)
+    return {
+        "probe": probe,
+        "host": urlsplit(url).netloc.lower(),
+        "params": {
+            "url": f"{url}?{urlencode([(name, value)])}",
+            "parameter": name,
+            "method": "GET",
+            "location": "query",
+        },
+        "why": f"lead: query parameter {name!r}, not seen on this endpoint by recon",
+    }
+
+
+def plan_leads(
+    records: dict[str, list[dict[str, Any]]],
+    leads: Iterable[dict[str, Any]],
+    *,
+    done: Iterable[tuple[str, str, str]] = (),
+    budget: int = DEFAULT_LEAD_BUDGET,
+    identity: str = "",
+    reached: Iterable[Any] = (),
+    filled: Iterable[Any] = (),
+    reads: bool = True,
+    writes: bool = True,
+) -> dict[str, Any]:
+    """The probe runs the queued leads ask for that have not been made yet. No model.
+
+    A lead is ``{"id", "class", "endpoint", "method", "parameter", "probe"}``:
+    a place recon, the scanner or a proven finding's siblings called worth
+    testing, with the check it suggests (``probe``, may be empty). Its runs are
+    the ones :func:`plan` and :func:`plan_state_changing` would make at that
+    endpoint (and parameter, when the lead names one) for that probe, or for
+    the probes of the lead's class when it suggests none that is planned here.
+    So a lead reaches the runs a budget left out, with the same bodies,
+    baselines and filled identifiers. A lead that names a query parameter
+    recon has no record of gets one run on it (:func:`_lead_query_step`).
+
+    ``done`` holds the :func:`step_key` of every run already planned: none is
+    planned twice. ``reads`` / ``writes`` switch the read-only and the
+    state-changing runs off (a budget of 0 for that side of the hunt).
+
+    Returns ``{"steps": [step + "leads": [lead id]], "left_out": n,
+    "covered": [lead id], "skipped": {lead id: reason}}``. ``covered`` are the
+    leads whose every run was already made; ``skipped`` the leads no run could
+    be planned for. The first run of every lead comes before any lead's second.
+    """
+    budget = max(0, min(int(budget), MAX_BUDGET))
+    known = {"reached": list(reached), "filled": list(filled)}
+    plans = [plan(records, budget=MAX_BUDGET, **known)] if reads else []
+    if writes:
+        plans.append(plan_state_changing(records, budget=MAX_BUDGET, identity=identity, **known))
+    pool = [step for planned in plans for step in planned["steps"]]
+    unresolved = [url for planned in plans for url in planned["unresolved"]]
+    planned_probes = {*(PRIORITY if reads else ()), *(STATE_PRIORITY if writes else ())}
+    bindings = _bindings([*known["reached"], *_known_urls(records)], known["filled"])
+    seen = set(done)
+    per_lead: list[list[dict[str, Any]]] = []
+    by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    covered: list[str] = []
+    skipped: dict[str, str] = {}
+    for lead in leads:
+        probe, route = str(lead.get("probe") or ""), _route(str(lead.get("endpoint") or ""))
+        name = str(lead.get("parameter") or "")
+        probes = (
+            {probe}
+            if probe in planned_probes
+            else {p for p in planned_probes if PROBE_CLASS.get(p) == lead.get("class")}
+        )
+        if probe == LEAD_MANUAL or not probes:
+            every = {*PRIORITY, *STATE_PRIORITY}
+            why = LEAD_NO_CHECK
+            if probe == LEAD_MANUAL:
+                pass
+            elif probe in every or any(PROBE_CLASS.get(p) == lead.get("class") for p in every):
+                why = LEAD_OFF
+            elif lead.get("class") == "access_control":
+                why = LEAD_BY_MATRIX
+            skipped[lead["id"]] = why
+            continue
+        matched = [
+            step
+            for step in pool
+            if step["probe"] in probes
+            and step_key(step)[1] == route
+            and (not name or step_key(step)[2] == name)
+        ]
+        # The lead's own method when a run has it; a sibling lead may not know the method.
+        method = str(lead.get("method") or "GET").upper()
+        same = [s for s in matched if str(s["params"].get("method") or "GET").upper() == method]
+        matched = same or matched
+        if not matched and name and reads:
+            made = _lead_query_step(
+                {**lead, "probe": probe, "parameter": name}, records.get("parameter", []), bindings
+            )
+            if isinstance(made, str):
+                skipped[lead["id"]] = made
+                continue
+            matched = [made]
+        if not matched:
+            templated = any(_route(url) == route for url in unresolved)
+            skipped[lead["id"]] = LEAD_NO_IDENTIFIER if templated else LEAD_NO_INPUT
+            continue
+        fresh: list[dict[str, Any]] = []
+        for step in matched:
+            key = step_key(step)
+            if key in by_key:
+                by_key[key]["leads"].append(lead["id"])
+            elif key not in seen:
+                by_key[key] = {**step, "leads": [lead["id"]]}
+                fresh.append(by_key[key])
+        if fresh:
+            per_lead.append(fresh)
+        elif not any(lead["id"] in step["leads"] for step in by_key.values()):
+            covered.append(lead["id"])
+    steps = [
+        step
+        for turn in range(max(map(len, per_lead), default=0))
+        for mine in per_lead
+        for step in mine[turn : turn + 1]
+    ]
+    return {
+        "steps": steps[:budget],
+        "left_out": max(0, len(steps) - budget),
+        "covered": covered,
+        "skipped": skipped,
+    }
+
+
 __all__ = [
     "CLASS_ORDER",
+    "DEFAULT_LEAD_BUDGET",
     "NO_AUTOMATIC_CHECK",
     "PROBE_CLASS",
     "PROBE_ORDER",
@@ -929,6 +1138,8 @@ __all__ = [
     "PRIORITY",
     "STATE_PRIORITY",
     "plan",
+    "plan_leads",
     "plan_state_changing",
     "probes_for",
+    "step_key",
 ]
