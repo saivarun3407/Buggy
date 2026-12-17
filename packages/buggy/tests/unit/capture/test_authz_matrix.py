@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from buggy.capture import authz_matrix
 from buggy.capture import mcp_server as capture_server
 from buggy.capture.authz_matrix import (
     ANONYMOUS,
@@ -1101,3 +1102,332 @@ class TestWorkbench:
     def test_owners_infer_is_a_registered_tool(self) -> None:
         assert {"authz_matrix_run", "owners_infer"} <= set(WORKBENCH_TOOL_NAMES)
         assert {"authz_matrix_run", "owners_infer"} <= set(capture_server.TOOL_NAMES)
+
+
+# ── objects named in the query string, and routes of privileged accounts ──
+
+ACCOUNT = {name: f"acct_{i}Xb3Vn5Qp1R{i}" for i, name in enumerate(USERS, 1)}
+LEDGER = f"{BASE}/api/ledger"  # ?account_id=: any signed-in user reads any account's ledger
+LEDGER_SAFE = f"{BASE}/api/ledger-safe"  # the same, and the server checks the owner
+FEES = f"{BASE}/api/fees"  # ?account_id=: one fee table, whatever valid account is named
+PREFS = f"{BASE}/api/prefs?ref=acct_1Xb3Vn5Qp1R1"  # the reference is ignored: the caller's own
+ADMIN_USERS = f"{BASE}/api/admin/users"  # every account, and the role is not checked
+ADMIN_AUDIT = f"{BASE}/api/admin/audit"  # the role is checked
+ADMIN_STATUS = f"{BASE}/api/admin/status"  # served without credentials too
+ADMIN_QUEUE = f"{BASE}/api/admin/queue"  # an empty list for every signed-in caller
+ADMIN_ME = f"{BASE}/api/admin/whoami"  # the caller's own record
+NEWS = f"{BASE}/api/release-notes"  # for every account; only the admin is shown the link
+DIRECTORY = f"{BASE}/api/people"  # every account's address; only the admin is shown the link
+
+
+def _query_routes(site: Site) -> None:
+    """An API that takes the object in the query string, behind a request-id envelope."""
+
+    def enveloped(build, *, checked: bool = False):
+        def route(headers, _body, owner: str = "") -> tuple[int, dict]:
+            who = site.who(headers)
+            if not who:
+                return 401, {"error": "login required"}
+            if checked and who != owner:
+                return 403, {"error": "forbidden"}
+            return 200, {"data": build(owner or who), "meta": {"request_id": f"req-{site.calls}"}}
+
+        return route
+
+    def ledger(owner: str) -> dict:
+        n = USERS.index(owner) + 1
+        return {"iban": f"DE89 3704 0044 0532 0130 0{n}", "balance": 1000 * n, "entries": [n] * 6}
+
+    fees = {"plan": "standard", "per_order": 35, "monthly": 4900, "tiers": [100, 1000, 10000]}
+    for name in USERS:
+        query = f"?account_id={ACCOUNT[name]}"
+        for url, route in (
+            (LEDGER, enveloped(ledger)),
+            (LEDGER_SAFE, enveloped(ledger, checked=True)),
+            (FEES, enveloped(lambda _owner: fees)),
+        ):
+            site.routes[("GET", url + query)] = lambda h, b, r=route, o=name: r(h, b, o)
+    prefs = enveloped(lambda _who: {"theme": "light", "locale": "en", "digest": "weekly"})
+    site.routes[("GET", PREFS)] = prefs
+    site.routes[("GET", authz_matrix._other_object(PREFS) or PREFS)] = prefs
+    site.routes[("GET", ME)] = lambda h, _b: (
+        (
+            200,
+            {
+                "id": USER_ID[site.who(h)],
+                "email": EMAIL[site.who(h)],
+                "account_id": ACCOUNT[site.who(h)],
+            },
+        )
+        if site.who(h)
+        else (401, {"error": "login required"})
+    )
+
+
+def _admin_routes(site: Site) -> None:
+    def signed_in(build, *, role: str = ""):
+        def route(headers, _body):
+            who = site.who(headers)
+            if not who:
+                return 401, {"error": "login required"}
+            if role and who != "carol":
+                return 403, {"error": "forbidden"}
+            return 200, {"data": build(who), "meta": {"request_id": f"req-{site.calls}"}}
+
+        return route
+
+    people = [{"id": USER_ID[name], "email": EMAIL[name], "plan": "team"} for name in USERS]
+    site.routes[("GET", ADMIN_USERS)] = signed_in(lambda _who: people)
+    site.routes[("GET", ADMIN_AUDIT)] = signed_in(lambda _who: people, role="admin")
+    site.routes[("GET", ADMIN_STATUS)] = (200, {"state": "operational", "regions": ["eu", "us"]})
+    site.routes[("GET", ADMIN_QUEUE)] = signed_in(lambda _who: [])
+    site.routes[("GET", ADMIN_ME)] = signed_in(
+        lambda who: {"id": USER_ID[who], "email": EMAIL[who]}
+    )
+    site.routes[("GET", NEWS)] = signed_in(
+        lambda _who: {"version": "4.18", "notes": ["a", "b", "c"]}
+    )
+    site.routes[("GET", DIRECTORY)] = signed_in(lambda _who: people)
+
+
+def _with_admin(roots: Roots, admin: str = "carol") -> None:
+    """The ``env`` identities with their addresses as markers; ``admin`` has the admin role."""
+    entries = [_static("alice"), _static("bob"), _static("carol")]
+    for entry in entries:
+        entry["markers"] = [EMAIL[entry["name"]]]
+        entry["role"] = "admin" if entry["name"] == admin else "user"
+    _write_identities(roots, entries)
+
+
+def _walk_me(gateway: CaptureGateway, *names: str) -> None:
+    for name in names:
+        gateway.send("acme", "GET", ME, identity=name, probe="user_walk")
+
+
+class TestQueryObjects:
+    def test_a_query_parameter_names_an_object_by_its_value(self) -> None:
+        view = f"{BASE}/api/receipts/view"
+        reached = {
+            "alice": [
+                f"{view}?ref=rcp_Aa11Bb22Cc33",  # an opaque identifier under a plain name
+                f"{view}?invoice=123e4567-e89b-12d3-a456-426614174000",
+                f"{view}?ref=20240117",  # a number under a plain name: a date, a page
+                f"{view}?access_token=eyJhbGciOiJIUzI1NiJ9",  # a credential
+                f"{view}?sig=a1b2c3d4e5f6a7b8",  # a signed link
+                f"{view}?cursor=b2Zmc2V0OjEyMw",  # a paging cursor
+                f"{view}?q=pallet40x48",  # a search term
+                f"{view}?utm_campaign=spring2024",
+            ]
+        }
+        assert sorted(infer_owners(reached)["owners"]) == [
+            f"{view}?invoice=123e4567-e89b-12d3-a456-426614174000",
+            f"{view}?ref=rcp_Aa11Bb22Cc33",
+        ]
+
+    def test_a_reference_the_server_ignores_is_not_broken_access(self, env) -> None:
+        # The control asks with another reference although the parameter is not called "id".
+        gateway, site, _roots = env
+        _query_routes(site)
+        result = _run(gateway, [PREFS], owners=_alice_owns(PREFS))
+        verdict = result["verdicts"][PREFS]
+        assert verdict["verdict"] == "inconclusive" and "another identifier" in verdict["reason"]
+        assert result["candidates"] == []
+
+    def test_query_parameters_are_filled_with_each_accounts_own_identifier(self, env) -> None:
+        gateway, site, roots = env
+        _query_routes(site)
+        _with_markers(roots, alice=[EMAIL["alice"]], bob=[EMAIL["bob"]])
+        _walk_me(gateway, "alice", "bob", "carol")
+        sent = len(site.seen)
+        parameters = [
+            {"url": LEDGER, "name": "account_id"},
+            {"url": f"{BASE}/api/limits", "name": "accountId"},  # the same field, spelt otherwise
+            {"url": f"{BASE}/api/profile", "name": "userId"},  # the record's own id
+            {"url": f"{BASE}/api/catalog/item", "name": "itemId"},  # nothing of the account's
+            {"url": f"{LEDGER}?page=2", "name": "account_id"},  # not a bare endpoint
+        ]
+        filled = authz_matrix.query_objects(gateway, "acme", parameters)
+        assert filled == {
+            name: [
+                f"{LEDGER}?account_id={ACCOUNT[name]}",
+                f"{BASE}/api/limits?accountId={ACCOUNT[name]}",
+                f"{BASE}/api/profile?userId={USER_ID[name]}",
+            ]
+            for name in ("alice", "bob")  # carol declares no marker: her record is not known
+        }
+        assert len(site.seen) == sent  # nothing is sent
+
+    def test_an_object_named_by_a_query_parameter_is_compared_and_re_proven(self, env) -> None:
+        gateway, site, roots = env
+        _query_routes(site)
+        _with_markers(roots, alice=[EMAIL["alice"]], bob=[EMAIL["bob"]])
+        _walk_me(gateway, "alice", "bob")
+        wb = Workbench(gateway, None, lambda engagement: engagement)
+        try:
+            parameters = [{"url": url, "name": "account_id"} for url in (LEDGER, LEDGER_SAFE, FEES)]
+            inferred = wb.owners_infer(
+                "acme", json.dumps({"alice": [], "bob": []}), parameters_json=json.dumps(parameters)
+            )
+            owners = inferred["owners"]
+            assert owners == inferred["owned"] and len(owners) == 6
+            assert owners[f"{LEDGER}?account_id={ACCOUNT['alice']}"] == "alice"
+            result = wb.authz_matrix_run(
+                "acme", json.dumps(list(owners)), owners_json=json.dumps(owners)
+            )
+            verdicts = {
+                url.removeprefix(BASE): (v["verdict"], v["exposed_to"])
+                for url, v in result["verdicts"].items()
+            }
+            a, b = ACCOUNT["alice"], ACCOUNT["bob"]
+            assert verdicts == {
+                f"/api/ledger?account_id={a}": ("broken_access", ["bob", "carol"]),
+                f"/api/ledger?account_id={b}": ("broken_access", ["alice", "carol"]),
+                # The twin that checks the owner.
+                f"/api/ledger-safe?account_id={a}": ("enforced", []),
+                f"/api/ledger-safe?account_id={b}": ("enforced", []),
+                # The same table for every account: bob's copy of "alice's" is nobody's.
+                f"/api/fees?account_id={a}": ("inconclusive", []),
+                f"/api/fees?account_id={b}": ("inconclusive", []),
+            }
+            reason = result["verdicts"][f"{FEES}?account_id={a}"]["reason"]
+            assert "bob gets the same content for its own object" in reason
+            (finding,) = result["queue"]["ids"]  # one endpoint, one finding
+            assert wb.finding_verify("acme", finding)["finding"]["status"] == "exploit_verified"
+        finally:
+            wb.close()
+
+    def test_an_account_two_identities_share_is_nobodys(self, env) -> None:
+        # alice and bob are members of one account: its ledger is theirs both.
+        gateway, site, roots = env
+        shared = {"account_id": ACCOUNT["alice"]}
+        site.routes[("GET", ME)] = lambda h, _b: (200, {"email": EMAIL[site.who(h)], **shared})
+        _with_markers(roots, alice=[EMAIL["alice"]], bob=[EMAIL["bob"]])
+        _walk_me(gateway, "alice", "bob")
+        wb = Workbench(gateway, None, lambda engagement: engagement)
+        try:
+            inferred = wb.owners_infer(
+                "acme",
+                json.dumps({"alice": [], "bob": []}),
+                parameters_json=json.dumps([{"url": LEDGER, "name": "account_id"}]),
+            )
+        finally:
+            wb.close()
+        assert inferred["owners"] == {} and inferred["owned"] == {}
+
+
+class TestPrivilegedRoles:
+    def test_routes_of_a_privileged_identity_are_picked(self) -> None:
+        roles = {"alice": "user", "bob": "", "carol": "admin"}
+        carol_order = f"{BASE}/api/orders/1003"
+        reached = {
+            "alice": [CATALOG, ADMIN_AUDIT, ORDER],  # the walk is seeded with the API's routes
+            "bob": [CATALOG],
+            "carol": [
+                CATALOG,
+                ADMIN_AUDIT,
+                ADMIN_USERS,
+                f"{BASE}/api/admin/users/41",
+                f"{BASE}/api/admin/users/42",  # one per template
+                NEWS,
+                carol_order,  # her own object: compared by owner, not here
+                f"{BASE}/static/admin/app.js",
+            ],
+        }
+        assert authz_matrix.privileged_functions(reached, roles) == {
+            ADMIN_AUDIT: "carol",  # named for admins, although alice was shown it too
+            ADMIN_USERS: "carol",
+            f"{BASE}/api/admin/users/41": "carol",
+            NEWS: "carol",  # no ordinary account was shown it
+        }
+        # Without both kinds of identity there is nothing to compare.
+        assert authz_matrix.privileged_functions(reached, dict.fromkeys(roles, "user")) == {}
+        assert authz_matrix.privileged_functions(reached, dict.fromkeys(roles, "admin")) == {}
+
+    def test_an_admin_route_open_to_an_ordinary_account_is_broken_access(self, env) -> None:
+        gateway, site, roots = env
+        _admin_routes(site)
+        _with_admin(roots)
+        urls = [ADMIN_USERS, ADMIN_AUDIT, ADMIN_STATUS, ADMIN_QUEUE, ADMIN_ME, NEWS, DIRECTORY]
+        result = _run(gateway, [], functions=dict.fromkeys(urls, "carol"))
+        verdicts = {url: v["verdict"] for url, v in result["verdicts"].items()}
+        assert verdicts == {
+            ADMIN_USERS: "broken_access",
+            ADMIN_AUDIT: "enforced",  # the role is checked: 403
+            ADMIN_STATUS: "public",  # under /admin/, and served to anybody
+            ADMIN_QUEUE: "inconclusive",  # the same empty list proves nothing
+            ADMIN_ME: "enforced",  # everybody gets its own record
+            NEWS: "inconclusive",  # the same for all, and nothing says it is the admin's
+            DIRECTORY: "broken_access",  # not named for admins, but it hands out the others
+        }
+        users = result["verdicts"][ADMIN_USERS]
+        assert users["kind"] == "function" and users["owner"] == "carol"
+        assert users["exposed_to"] == ["alice", "bob"]
+        assert "may be meant for everyone" in result["verdicts"][NEWS]["reason"]
+        assert sorted(c["endpoint"] for c in result["candidates"]) == [ADMIN_USERS, DIRECTORY]
+        candidate = next(c for c in result["candidates"] if c["endpoint"] == ADMIN_USERS)
+        assert candidate["cwe"] == "CWE-285"
+        assert candidate["title"].startswith("Privileged function open to an ordinary account")
+        assert candidate["title"].endswith("GET /api/admin/users")
+        assert [a["identity"] for a in candidate["assertions"]] == ["carol", "alice", "bob"]
+        assert {m for m, _u, _h, _b in site.seen} == {"GET"}
+
+    def test_a_route_needs_a_privileged_and_an_ordinary_identity(self, env) -> None:
+        gateway, site, roots = env
+        _admin_routes(site)
+        result = _run(gateway, [], functions={ADMIN_USERS: "carol"})  # carol's role is "user"
+        assert result["verdicts"] == {} and "privileged role" in result["skipped"][0]["reason"]
+        _with_admin(roots)
+        result = _run(gateway, [], functions={ADMIN_USERS: "carol"}, identities=["carol"])
+        assert result["verdicts"] == {} and result["candidates"] == [] and site.seen == []
+
+    def test_a_privileged_identity_is_not_asked_for_an_ordinary_accounts_object(self, env) -> None:
+        # An admin may read alice's invoice; that it can is not a finding.
+        gateway, site, roots = env
+        _with_admin(roots)
+        result = _run(gateway, [INVOICE], owners=_alice_owns(INVOICE))
+        assert result["verdicts"][INVOICE]["exposed_to"] == ["bob"]
+        assert sorted(result["matrix"][INVOICE]) == ["alice", "anonymous", "bob"]
+        result = _run(
+            gateway, [INVOICE], owners=_alice_owns(INVOICE), identities=["alice", "carol"]
+        )
+        assert result["candidates"] == []
+        # The admin's own object is still asked for as everybody else.
+        result = _run(gateway, [INVOICE], owners={INVOICE: "carol"})
+        assert sorted(result["matrix"][INVOICE]) == ["alice", "anonymous", "bob", "carol"]
+
+    def test_what_an_admin_was_answered_with_takes_no_identifier_from_an_account(self, env) -> None:
+        # The admin's walk lists every user. alice's id is still hers among ordinary accounts.
+        gateway, site, roots = env
+        _with_admin(roots)
+        site.routes[("GET", f"{BASE}/api/members")] = (200, {"ids": [USER_ID["alice"]]})
+        _walk_me(gateway, "alice", "bob")
+        gateway.send("acme", "GET", f"{BASE}/api/members", identity="carol", probe="user_walk")
+        result = _run(gateway, [RECEIPT], owners=_alice_owns(RECEIPT), require_marker_for=[RECEIPT])
+        verdict = result["verdicts"][RECEIPT]
+        assert verdict["verdict"] == "broken_access" and verdict["exposed_to"] == ["bob"]
+
+    def test_privileged_routes_through_the_workbench_are_queued_and_re_proven(self, env) -> None:
+        gateway, site, roots = env
+        _admin_routes(site)
+        _with_admin(roots)
+        wb = Workbench(gateway, None, lambda engagement: engagement)
+        try:
+            reached = {
+                "alice": [CATALOG],
+                "bob": [CATALOG],
+                "carol": [ADMIN_USERS, ADMIN_AUDIT, NEWS],
+            }
+            inferred = wb.owners_infer("acme", json.dumps(reached))
+            assert inferred["privileged"] == dict.fromkeys(
+                [ADMIN_AUDIT, ADMIN_USERS, NEWS], "carol"
+            )
+            result = wb.authz_matrix_run(
+                "acme", "[]", functions_json=json.dumps(inferred["privileged"])
+            )
+            assert [c["endpoint"] for c in result["candidates"]] == [ADMIN_USERS]
+            (finding,) = result["queue"]["ids"]
+            assert wb.finding_verify("acme", finding)["finding"]["status"] == "exploit_verified"
+            bad = wb.authz_matrix_run("acme", "[]", functions_json="[1]")
+            assert bad["code"] == "BAD_ARGUMENT"
+        finally:
+            wb.close()

@@ -52,6 +52,17 @@ and in the response of the one who should not have it; otherwise the verdict is
 ``inconclusive``. The owner's markers are then its declared ones plus the
 identifier of its own record, read from its user walk (:func:`_own_identifiers`).
 
+An object may be named in the query string instead of the path
+(``/statements?account_id=``): :func:`query_objects` fills such a parameter with
+each identity's own identifier, and a ``broken_access`` proved by likeness is
+withdrawn when another owner gets the same content for its own object.
+
+Roles: an identity whose declared ``role`` is privileged (an admin) is not asked
+for an ordinary account's object, since it may read it. Its own routes
+(:func:`privileged_functions`) are asked for as the ordinary identities instead:
+``broken_access`` when one of them gets the same content on a route that is for
+privileged accounts and is refused without credentials (``"kind": "function"``).
+
 Standard library only; no model or agent library is imported here.
 """
 
@@ -96,6 +107,11 @@ REMEDIATION = (
     "on identifiers being unguessable, and require authentication before any lookup."
 )
 
+REMEDIATION_FUNCTION = (
+    "Check the caller's role server-side on every privileged route; hiding the link from "
+    "ordinary accounts is not access control."
+)
+
 # Refusals that are about who is asking, not about the URL.
 _IDENTITY_REFUSALS = frozenset({"UNKNOWN_IDENTITY", "BAD_IDENTITIES", "LOGIN_FAILED"})
 _ID_SEGMENT = re.compile(
@@ -118,8 +134,32 @@ _STATIC = re.compile(
     r"\.(?:js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|bmp|avif|tiff?|woff2?|ttf|eot|otf)$",
     re.IGNORECASE,
 )
+# A query parameter also names an object when only its value says so
+# (``?ref=rcp_8fK2mQx71LpZ``, ``?invoice=<uuid>``): an opaque identifier, never a
+# plain number (``?page=2``), under a name that is not a credential, a signature,
+# a paging cursor, a cache buster or a search term.
+_NOT_AN_OBJECT = re.compile(
+    r"auth|session|sessid|token|secret|bearer|jwt|credential|csrf|xsrf|key|pass|signature|hmac"
+    r"|hash|nonce|state|code|otp|ticket|cursor|expire|policy|version|utm_"
+    r"|(?:^|[_-])(?:sid|sig)(?:$|[_-])"
+    r"|^(?:v|t|ts|_|cb|q|query|search|term|after|before|next|since|until|from|to|sort|lang)$",
+    re.IGNORECASE,
+)
+# A role that stands above an ordinary account. ``role`` in identities.json is the
+# operator's free text; any other role (user, member, viewer, none) is ordinary.
+_PRIVILEGED_ROLE = re.compile(r"admin|staff|super|root|owner|manager|moderator|support", re.I)
+# A path that says by its name that it is for privileged accounts.
+_PRIVILEGED_PATH = re.compile(
+    r"(?:^|[/._-])(?:admin\w*|staff|internal|back-?office|management|superuser|sudo|moderat\w+)"
+    r"(?:$|[/._-])",
+    re.IGNORECASE,
+)
 #: At most this many inferred owners are returned by :func:`infer_owners`.
 MAX_INFERRED = 60
+#: At most this many URLs are returned by :func:`privileged_functions`.
+MAX_FUNCTIONS = 15
+#: At most this many URLs per identity are returned by :func:`query_objects`.
+MAX_QUERY_OBJECTS = 20
 # How many shared (nobody's) URLs are listed back; the count is always given.
 MAX_SHARED = 200
 
@@ -346,32 +386,24 @@ _WALK_PROBE = "user_walk"  # journey.PROBE
 _WALK_CAPTURES = 500
 
 
-def _own_identifiers(
+def _own_records(
     gateway: CaptureGateway, engagement: str, markers: Mapping[str, tuple[str, ...]]
-) -> dict[str, tuple[str, ...]]:
-    """The identifier of each identity's own record, to mark its data with.
+) -> tuple[dict[str, list[str]], dict[str, list[dict[str, Any]]]]:
+    """What each identity was answered on its user walk: ``(bodies, own records)``.
 
-    Most private objects do not carry their owner's e-mail address; they carry
-    the owner's identifier (an invoice's ``customer_id``). It is read from what
-    the identity was answered on its user walk: a JSON object that holds one of
-    the identity's markers as a value is its own record, and that record's
-    ``id`` is the account's. Only an opaque one (a UUID, never a number, which
-    would match by chance) that no other identity was answered with on its own
-    walk is kept. Nothing is sent.
+    A JSON object that holds one of the identity's markers as a value is its own
+    record. Nothing is sent.
     """
     bodies: dict[str, list[str]] = {}
-    found: dict[str, set[str]] = {}
+    records: dict[str, list[dict[str, Any]]] = {}
 
-    def collect(node: Any, wanted: set[str], out: set[str]) -> None:
+    def collect(node: Any, wanted: set[str], out: list[dict[str, Any]]) -> None:
         if isinstance(node, list):
             for child in node:
                 collect(child, wanted, out)
         elif isinstance(node, dict):
             if any(isinstance(v, str) and v.strip().lower() in wanted for v in node.values()):
-                for key in _OWN_KEYS:
-                    value = node.get(key)
-                    if isinstance(value, str) and not value.isdigit() and _IDENTIFIER.match(value):
-                        out.add(value)
+                out.append(node)
             for child in node.values():
                 collect(child, wanted, out)
 
@@ -382,7 +414,36 @@ def _own_identifiers(
         bodies.setdefault(who, []).append(text(capture))
         wanted = {marker.lower() for marker in markers.get(who, ())}
         if wanted:
-            collect(json_of(capture), wanted, found.setdefault(who, set()))
+            collect(json_of(capture), wanted, records.setdefault(who, []))
+    return bodies, records
+
+
+def _own_identifiers(
+    gateway: CaptureGateway,
+    engagement: str,
+    markers: Mapping[str, tuple[str, ...]],
+    above: frozenset[str] = frozenset(),
+) -> dict[str, tuple[str, ...]]:
+    """The identifier of each identity's own record, to mark its data with.
+
+    Most private objects do not carry their owner's e-mail address; they carry
+    the owner's identifier (an invoice's ``customer_id``). It is read from the
+    identity's own records (:func:`_own_records`): such a record's ``id`` is the
+    account's. Only an opaque one (a UUID, never a number, which
+    would match by chance) that no other identity was answered with on its own
+    walk is kept. An identity in ``above`` (a privileged role) is shown every
+    account's identifier, so what it was answered with takes nothing from an
+    ordinary account. Nothing is sent.
+    """
+    bodies, records = _own_records(gateway, engagement, markers)
+    found: dict[str, set[str]] = {}
+    for who, mine in records.items():
+        ids = found.setdefault(who, set())
+        for record in mine:
+            for key in _OWN_KEYS:
+                value = record.get(key)
+                if isinstance(value, str) and not value.isdigit() and _IDENTIFIER.match(value):
+                    ids.add(value)
     return {
         who: tuple(
             sorted(
@@ -391,13 +452,70 @@ def _own_identifiers(
                 if not any(
                     value in body
                     for other, theirs in bodies.items()
-                    if other != who
+                    if other != who and (other not in above or who in above)
                     for body in theirs
                 )
             )
         )
         for who, ids in found.items()
     }
+
+
+# A query parameter by one of these names (compared without case and punctuation)
+# takes the account's own ``id``.
+_USER_NAMES = ("userid", "uid", "user")
+
+
+def _plain(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def query_objects(
+    gateway: CaptureGateway, engagement: str, parameters: Iterable[Any]
+) -> dict[str, list[str]]:
+    """Objects asked for by a query parameter, as each identity's own URL: ``{identity: [url]}``.
+
+    ``parameters`` lists ``{"url", "name"}``: a ``GET`` endpoint and an id-like
+    query parameter of it (recon's ``parameter`` records). An API that takes
+    the object in the query string (``/statements?account_id=``) is never linked
+    with the value filled in, so the user walk does not reach it. The value is
+    read from the identity's own records (:func:`_own_records`): the field of the
+    same name (``account_id``, ``accountId``), or the record's ``id`` for a
+    parameter that names the user. The result is what :func:`infer_owners` takes
+    as ``owned``. Nothing is sent.
+    """
+    if isinstance(parameters, (str, bytes, Mapping)):
+        raise TypeError("parameters must be a list of {url, name} objects")
+    wanted = [
+        (str(entry.get("url") or ""), str(entry.get("name") or ""))
+        for entry in parameters
+        if isinstance(entry, Mapping)
+    ]
+    try:
+        markers = gateway.identities.markers(engagement)
+    except IdentityError:
+        return {}
+    _bodies, records = _own_records(gateway, engagement, markers)
+    out: dict[str, list[str]] = {}
+    for who, mine in records.items():
+        own: dict[str, str] = {}
+        for record in mine:
+            for key, value in record.items():
+                if isinstance(value, bool) or not isinstance(value, (str, int)):
+                    continue
+                if _ID_NAME.match(str(key)) and _IDENTIFIER.match(str(value)):
+                    own.setdefault(_plain(str(key)), str(value))
+        if "id" in own:
+            for alias in _USER_NAMES:
+                own.setdefault(alias, own["id"])
+        urls = [
+            f"{url}?{urlencode({name: own[_plain(name)]})}"
+            for url, name in wanted
+            if url and name and _plain(name) in own and not urlsplit(url).query
+        ]
+        if urls:
+            out[who] = list(dict.fromkeys(urls))[:MAX_QUERY_OBJECTS]
+    return out
 
 
 # ── judging one URL ─────────────────────────────────────────────────
@@ -597,6 +715,74 @@ def _judge_unowned(
     return verdict
 
 
+def _substance(capture: Capture, noise: frozenset[str]) -> bool:
+    """Whether the answer says something: not an empty list inside an envelope."""
+    if isinstance(json_of(capture), (dict, list)):
+        return sum(_steady(capture, noise).values()) >= 3
+    return capture.response_bytes >= 64
+
+
+def _judge_function(
+    verdict: dict[str, Any],
+    target: _Target,
+    captures: dict[str, Capture],
+    markers: Mapping[str, tuple[str, ...]],
+) -> None:
+    """Decide a route of a privileged identity that :func:`_judge_owned` saw answered alike
+    to a less privileged one.
+
+    Likeness is not enough: plenty of pages are the same for every account. The
+    content must be refused to a request without credentials (else the page is
+    public), say something, and be for privileged accounts: the path says so, or
+    the answer hands the less privileged identity a marker of another account
+    (``markers``: every identity's strings) on a route it was never shown.
+    """
+    verdict["kind"] = "function"
+    owner = verdict["owner"]
+    if verdict["verdict"] == "enforced":
+        verdict["reason"] = f"no ordinary identity received what {owner} is answered with"
+    if verdict["verdict"] != "broken_access":
+        return
+    exposed = [who for who in verdict["exposed_to"] if who != ANONYMOUS]
+    nobody = captures.get(ANONYMOUS)
+    problem = ""
+    if ANONYMOUS in verdict["exposed_to"]:
+        verdict["verdict"] = "public"
+        problem = "it is served without credentials too, so it is not for privileged accounts"
+    elif nobody is None or not _answered(nobody):
+        problem = "a request without credentials got no answer to tell a public page by"
+    elif not _substance(captures[owner], frozenset(verdict["volatile"])):
+        problem = "the answer is as good as empty and shows nothing a privileged account gets"
+    elif not _PRIVILEGED_PATH.search(urlsplit(target.url).path):
+        exposed = [
+            who
+            for who in exposed
+            if any(_hits(captures[who], found) for name, found in markers.items() if name != who)
+        ]
+        if not exposed:
+            problem = (
+                "the path does not say it is for privileged accounts and the answer holds no "
+                "marker of another account, so it may be meant for everyone"
+            )
+    if problem:
+        if verdict["verdict"] != "public":
+            verdict["verdict"] = "inconclusive"
+        verdict["reason"] = f"the answer is the same as for {owner}, but {problem}"
+        verdict["exposed_to"] = []
+        return
+    verdict["exposed_to"] = exposed
+    verdict["reason"] = (
+        f"{', '.join(exposed)} received what the privileged identity {owner} is answered with"
+    )
+
+
+def _query_object(name: str, value: str) -> bool:
+    """Whether the query parameter ``name=value`` refers to an object."""
+    if not _IDENTIFIER.match(value):
+        return False
+    return bool(_ID_NAME.match(name)) or not (value.isdigit() or _NOT_AN_OBJECT.search(name))
+
+
 _OTHER_DIGITS = str.maketrans("0123456789", "5678901234")
 
 
@@ -617,7 +803,7 @@ def _other_object(url: str) -> str:
     query = parse_qsl(parts.query, keep_blank_values=True)
     for index in range(len(query) - 1, -1, -1):
         name, value = query[index]
-        if _ID_NAME.match(name) and _IDENTIFIER.match(value):
+        if _query_object(name, value):
             if value.translate(_OTHER_DIGITS) == value:
                 return ""
             query[index] = (name, value.translate(_OTHER_DIGITS))
@@ -692,8 +878,9 @@ def _recognised(asked: Mapping[str, Mapping[str, Capture]]) -> set[str]:
 def _object_template(url: str) -> str:
     """The URL's path template if it names an object (``""`` otherwise).
 
-    Identifier segments after a named collection become ``{id}``; id-like query
-    parameters with an identifier value are kept by name as ``name={id}``.
+    Identifier segments after a named collection become ``{id}``; query
+    parameters that name an object (:func:`_query_object`) are kept by name as
+    ``name={id}``.
     """
     try:
         parts = urlsplit(url)
@@ -717,7 +904,7 @@ def _object_template(url: str) -> str:
         {
             name
             for name, value in parse_qsl(parts.query, keep_blank_values=True)
-            if _ID_NAME.match(name) and _IDENTIFIER.match(value)
+            if _query_object(name, value)
         }
     )
     if not found and not query:
@@ -866,6 +1053,46 @@ def infer_owners(
     }
 
 
+def privileged_functions(
+    reached: Mapping[str, Iterable[str]], roles: Mapping[str, str]
+) -> dict[str, str]:
+    """Routes of privileged identities to ask for as the others: ``{url: identity}``.
+
+    ``roles`` maps an identity to its declared role. A URL a privileged identity
+    (an admin, staff: see ``_PRIVILEGED_ROLE``) reached is returned when its path
+    names a privileged area (``/admin/``, ``/internal/``), whoever else was shown
+    it, or when no ordinary identity was shown it and it is not an object URL
+    (those are compared by owner). Pass the result to :func:`run_matrix` as
+    ``functions``. A hint, not proof. At most ``MAX_FUNCTIONS``, one per path
+    template, the named ones first. Empty without both kinds of identity.
+    """
+    if not isinstance(reached, Mapping) or not isinstance(roles, Mapping):
+        return {}
+    names = [name for name in reached if isinstance(name, str) and name]
+    high = sorted(n for n in names if _PRIVILEGED_ROLE.search(str(roles.get(n) or "")))
+    ordinary = [name for name in names if name not in high]
+    if not high or not ordinary:
+        return {}
+    shown = {url for name in ordinary for url in _reached_urls(reached[name])}
+    named: dict[str, tuple[str, str]] = {}
+    alone: dict[str, tuple[str, str]] = {}
+    for name in high:
+        for url in sorted(_reached_urls(reached[name])):
+            try:
+                parts = urlsplit(url)
+            except ValueError:
+                continue
+            if parts.scheme not in ("http", "https") or _STATIC.search(parts.path):
+                continue
+            template = _object_template(url)
+            if _PRIVILEGED_PATH.search(parts.path):
+                named.setdefault(template or url, (url, name))
+            elif url not in shown and not template:
+                alone.setdefault(url, (url, name))
+    chosen = [*named.values(), *alone.values()][:MAX_FUNCTIONS]
+    return dict(chosen)
+
+
 # ── candidates ──────────────────────────────────────────────────────
 
 
@@ -914,7 +1141,9 @@ def _candidate(
     verdict: dict[str, Any],
     captures: dict[str, Capture],
     strings: tuple[str, ...],
+    function: bool = False,
 ) -> dict[str, Any]:
+    """``function``: the URL is a privileged identity's route, not somebody's object."""
     owner = verdict["owner"]
     mine = captures[owner]
     exposed: list[str] = verdict["exposed_to"]
@@ -946,22 +1175,33 @@ def _candidate(
         seen.append(f"{name} (HTTP {capture.status}, {proof}, {capture.id})")
     path = urlsplit(normalized_endpoint(target.url)).path or "/"
     now = time.time()
+    title = f"Broken access control on {target.method} {path}"
+    cwe = "CWE-862" if without_credentials else "CWE-639"
+    description = (
+        f"{target.method} {target.url} belongs to identity {owner!r} ({mine.id}, "
+        f"HTTP {mine.status}). The same object was returned to " + "; ".join(seen) + "."
+    )
+    if function:
+        title = f"Privileged function open to an ordinary account: {target.method} {path}"
+        cwe = "CWE-285"
+        description = (
+            f"{target.method} {target.url} is answered to the privileged identity {owner!r} "
+            f"({mine.id}, HTTP {mine.status}) and refused without credentials. The same "
+            "content was returned to " + "; ".join(seen) + ", whose role is not privileged."
+        )
     return {
         "id": finding_id(engagement, VULN_CLASS, target.url),
         "engagement": engagement,
-        "title": f"Broken access control on {target.method} {path}",
+        "title": title,
         "class": VULN_CLASS,
-        "cwe": "CWE-862" if without_credentials else "CWE-639",
+        "cwe": cwe,
         "severity": "high",
         "endpoint": target.url,
         "method": target.method,
         "parameter": "",
         "source": SOURCE,
-        "description": (
-            f"{target.method} {target.url} belongs to identity {owner!r} ({mine.id}, "
-            f"HTTP {mine.status}). The same object was returned to " + "; ".join(seen) + "."
-        ),
-        "remediation": REMEDIATION,
+        "description": description,
+        "remediation": REMEDIATION_FUNCTION if function else REMEDIATION,
         "assertions": assertions,
         "status": "candidate",
         "verification": {"at": 0.0, "replay_capture_ids": [], "reasons": []},
@@ -1005,6 +1245,7 @@ def run_matrix(
     markers: Mapping[str, Iterable[str]] | None = None,
     max_requests: int = 300,
     require_marker_for: Iterable[str] = (),
+    functions: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Ask for every URL as every identity and report who received whose data.
 
@@ -1022,6 +1263,16 @@ def run_matrix(
     the owner's markers in the owner's response and in the other response, and the
     verdict is ``inconclusive`` when the owner has none or its response lacks them.
 
+    An identity whose declared ``role`` is privileged (an admin, staff) is expected
+    to read an ordinary account's object: it is not asked for one, and what its
+    walk was answered with does not make an ordinary account's identifier shared.
+    ``functions`` maps a URL to the privileged identity that reached it (see
+    :func:`privileged_functions`). Such a URL is asked first, as that identity,
+    as every identity that is not privileged and without credentials:
+    ``broken_access`` when an ordinary identity gets the privileged one's content
+    on a route that is for privileged accounts (:func:`_judge_function`). Its
+    verdict carries ``"kind": "function"``.
+
     Each URL costs one request per identity, one more for its owner (asked twice
     to see that the page is stable) and one without credentials; a
     ``broken_access`` proved by likeness costs one more (the control). A login made to
@@ -1038,16 +1289,24 @@ def run_matrix(
     strings_for = {name: ident.markers for name, ident in usable.items() if ident.markers}
     strings_for.update(_markers(markers))
     inferred = {str(url).strip() for url in require_marker_for if str(url).strip()}
+    high = frozenset(n for n, ident in usable.items() if _PRIVILEGED_ROLE.search(ident.role))
     if inferred:
         known = {name: strings_for.get(name, ()) for name in usable}
-        for name, ids in _own_identifiers(gateway, engagement, known).items():
+        for name, ids in _own_identifiers(gateway, engagement, known, high).items():
             strings_for[name] = tuple(dict.fromkeys([*known[name], *ids]))
+    if functions is not None and not isinstance(functions, Mapping):
+        raise TypeError("functions must map a URL to the privileged identity that reached it")
+    actors = {str(url).strip(): str(who) for url, who in (functions or {}).items() if url}
+    targets = [
+        *(_Target(url, "GET", url) for url in actors),
+        *(target for target in targets if target.key not in actors),
+    ]
     run = _Run(gateway, sessions, engagement, max(0, int(max_requests)), unavailable=unavailable)
 
     matrix: dict[str, dict[str, dict[str, Any]]] = {}
     asked: dict[str, dict[str, Capture]] = {}
     verdicts: dict[str, dict[str, Any]] = {}
-    candidates: list[dict[str, Any]] = []
+    found: list[tuple[_Target, dict[str, Capture], tuple[str, ...]]] = []
     public: list[str] = []
 
     for target in targets:
@@ -1061,10 +1320,19 @@ def run_matrix(
                 }
             )
             continue
-        owner, problem = _owner(target, owners, usable)
+        actor = actors.get(target.key, "")
+        if not actor:
+            owner, problem = _owner(target, owners, usable)
+        elif actor not in high:
+            owner, problem = "", f"{actor!r} is not a usable identity with a privileged role"
+        elif len(high) == len(usable):
+            owner, problem = "", "no identity without a privileged role to ask as"
+        else:
+            owner, problem = actor, ""
         if problem:
             skipped.append({"url": target.url, "method": target.method, "reason": problem})
             continue
+        # A privileged identity's own marker on its route proves nothing: likeness decides.
         strings = tuple(
             dict.fromkeys(
                 [
@@ -1072,10 +1340,18 @@ def run_matrix(
                     *strings_for.get(target.url, ()),
                     *strings_for.get(target.key, ()),
                 ]
+                if not actor
+                else ()
             )
         )
         order = [owner] if owner else []
-        order += [name for name in usable if name != owner]
+        # Not asked: a privileged identity for an ordinary one's object (it may read
+        # it), nor another privileged identity for a privileged route.
+        order += [
+            name
+            for name in usable
+            if name != owner and (name not in high or (owner in high and not actor) or not owner)
+        ]
         if include_anonymous:
             order.append(ANONYMOUS)
 
@@ -1124,7 +1400,10 @@ def run_matrix(
             row[owner]["repeat_capture_id"] = repeat.id
         matrix[target.key] = row
         asked[target.key] = captures
-        if owner:
+        if actor:
+            verdict = _judge_owned(owner, captures, repeat, (), complete)
+            _judge_function(verdict, target, captures, {n: strings_for.get(n, ()) for n in usable})
+        elif owner:
             needs_marker = target.url in inferred or target.key in inferred
             verdict = _judge_owned(
                 owner,
@@ -1140,9 +1419,44 @@ def run_matrix(
         if verdict["verdict"] == "broken_access":
             _control(run, target, verdict, captures, strings)
         if verdict["verdict"] == "broken_access":
-            candidates.append(_candidate(engagement, target, verdict, captures, strings))
+            found.append((target, captures, strings))
         elif verdict["verdict"] == "public":
             public.append(target.key)
+
+    # Likeness to content that another owner gets for its own object of the same
+    # kind (every account's fee table, a page of defaults) shows no exposure:
+    # nothing in it is the owner's.
+    url_of = {target.key: target.url for target in targets}
+    candidates: list[dict[str, Any]] = []
+    for target, captures, strings in found:
+        verdict = verdicts[target.key]
+        owner = verdict["owner"]
+        function = verdict.get("kind") == "function"
+        peer = ""
+        if not function and not any(_hits(captures[who], strings) for who in verdict["exposed_to"]):
+            template = _object_template(target.url)
+            for key, other in verdicts.items() if template else ():
+                theirs = asked[key].get(other["owner"])
+                if (
+                    other["owner"] in ("", owner)
+                    or other.get("kind") == "function"
+                    or theirs is None
+                    or not ok(theirs)
+                    or _object_template(url_of[key]) != template
+                ):
+                    continue
+                noise = frozenset(verdict["volatile"]) | frozenset(other.get("volatile") or ())
+                if _like(captures[owner], theirs, noise) >= 1.0:
+                    peer = (
+                        f"{other['owner']} gets the same content for its own object ({theirs.id})"
+                    )
+                    break
+        if peer:
+            verdict["verdict"] = "inconclusive"
+            verdict["reason"] = f"{verdict['reason']}, but {peer}, so nothing in it is {owner}'s"
+            verdict["exposed_to"] = []
+        else:
+            candidates.append(_candidate(engagement, target, verdict, captures, strings, function))
 
     # A refusal shows enforcement only when the server knew who was asking: an
     # identity whose session has ended is refused like a request without credentials.
@@ -1187,8 +1501,11 @@ __all__ = [
     "SAME",
     "VERDICTS",
     "MAX_INFERRED",
+    "MAX_FUNCTIONS",
     "finding_id",
     "infer_owners",
     "normalized_endpoint",
+    "privileged_functions",
+    "query_objects",
     "run_matrix",
 ]

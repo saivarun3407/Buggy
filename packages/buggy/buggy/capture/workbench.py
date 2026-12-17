@@ -987,9 +987,12 @@ class Workbench:
         owners_json: str = "",
         max_requests: int = 120,
         inferred_json: str = "",
+        functions_json: str = "",
     ) -> dict[str, Any]:
         """``inferred_json`` lists the URLs whose owner in ``owners_json`` was inferred
-        (``owners_infer``), not declared: those need an owner marker to be reported."""
+        (``owners_infer``), not declared: those need an owner marker to be reported.
+        ``functions_json`` is ``{url: privileged identity}`` (``owners_infer``'s
+        ``privileged``): routes asked for as the identities without a privileged role."""
 
         def run() -> dict[str, Any]:
             name = self._engagement(engagement)
@@ -1009,6 +1012,7 @@ class Workbench:
                 owners=_json(owners_json, "owners_json", dict, None),
                 max_requests=max(1, min(int(max_requests), MAX_MATRIX_REQUESTS)),
                 require_marker_for=inferred,
+                functions=_json(functions_json, "functions_json", dict, None),
             )
             found = [c for c in result.get("candidates") or [] if isinstance(c, dict)]
             queued = candidates.enqueue(self.findings, found, "probe:authz_matrix") if found else {}
@@ -1017,12 +1021,15 @@ class Workbench:
         return self._guard(run)
 
     def owners_infer(
-        self, engagement: str, reached_json: str, owned_json: str = ""
+        self, engagement: str, reached_json: str, owned_json: str = "", parameters_json: str = ""
     ) -> dict[str, Any]:
         """Owners inferred from signed-in crawls. ``reached_json`` is ``{identity: [url]}``
         or the crawler's list of ``{"identity", "urls", "pages", "owned"}``. ``owned_json``
         is ``{identity: [url]}`` of objects each reached with its own identifier (the user
-        walk's ``owned``). No request is sent."""
+        walk's ``owned``). ``parameters_json`` lists ``{"url", "name"}`` id-like ``GET``
+        query parameters, filled with each identity's own identifier and owned as well
+        (:func:`authz_matrix.query_objects`). ``privileged`` in the result is
+        :func:`authz_matrix.privileged_functions`. No request is sent."""
 
         def run() -> dict[str, Any]:
             name = self._engagement(engagement)
@@ -1050,11 +1057,16 @@ class Workbench:
                             found.extend(entry[key])
                     if isinstance(entry.get("owned"), list):
                         owned.setdefault(entry["identity"], []).extend(entry["owned"])
+            parameters = _json(parameters_json, "parameters_json", list, [])
+            for who, urls in authz_matrix.query_objects(self.gateway, name, parameters).items():
+                owned.setdefault(who, []).extend(urls)
             markers = self.gateway.identities.markers(name)
             result = authz_matrix.infer_owners(reached, markers, owned)
+            roles = {row["name"]: row["role"] for row in self.gateway.identities.public(name)}
             return {
                 "ok": True,
                 **result,
+                "privileged": authz_matrix.privileged_functions(reached, roles),
                 "identities_without_markers": sorted(n for n, m in markers.items() if not m),
             }
 
@@ -1441,22 +1453,36 @@ def register_workbench(mcp: Any, bench: Workbench) -> None:
         owners_json: str = "",
         max_requests: int = 120,
         inferred_json: str = "",
+        functions_json: str = "",
     ) -> dict[str, Any]:
         """Request each URL (GET/HEAD only) as every identity and as nobody, and report
         which objects are readable by someone who does not own them. inferred_json lists
-        URLs whose owner in owners_json was inferred: those need an owner marker."""
+        URLs whose owner in owners_json was inferred: those need an owner marker.
+        functions_json is {url: privileged identity} (owners_infer's privileged): routes of
+        an admin-role identity, asked for as the ordinary identities."""
         return bench.authz_matrix_run(
-            engagement, urls_json, identities_json, owners_json, max_requests, inferred_json
+            engagement,
+            urls_json,
+            identities_json,
+            owners_json,
+            max_requests,
+            inferred_json,
+            functions_json,
         )
 
     @mcp.tool()
-    def owners_infer(engagement: str, reached_json: str, owned_json: str = "") -> dict[str, Any]:
+    def owners_infer(
+        engagement: str, reached_json: str, owned_json: str = "", parameters_json: str = ""
+    ) -> dict[str, Any]:
         """Owners of object URLs inferred from signed-in crawls: {identity: [url]} or the
         crawler's [{identity, urls, pages}]. A URL only one identity reached is a hint of
         ownership; pass those URLs as inferred_json to authz_matrix_run. owned_json is
         {identity: [url]} of objects each reached with its own id (returned under owned:
-        those need no marker). Sends nothing."""
-        return bench.owners_infer(engagement, reached_json, owned_json)
+        those need no marker). parameters_json lists [{url, name}] id-like GET query
+        parameters: each is filled with the identity's own id from its user walk and owned
+        too. privileged is {url: identity} of routes an admin-role identity reached, for
+        authz_matrix_run's functions_json. Sends nothing."""
+        return bench.owners_infer(engagement, reached_json, owned_json, parameters_json)
 
     @mcp.tool()
     def surface_crawl(
