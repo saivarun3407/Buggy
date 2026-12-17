@@ -86,7 +86,7 @@ from buggy.capture.identities import (
     SessionManager,
     UnknownIdentity,
 )
-from buggy.capture.probes.base import _leaves, json_of, ok, similarity, text
+from buggy.capture.probes.base import _leaves, json_of, ok, set_path, similarity, text
 from buggy.capture.store import Capture
 
 PROBE = "authz_matrix"
@@ -1053,6 +1053,11 @@ def infer_owners(
     }
 
 
+def is_privileged(role: str) -> bool:
+    """Whether a declared ``role`` stands above an ordinary account (an admin, staff)."""
+    return bool(_PRIVILEGED_ROLE.search(str(role or "")))
+
+
 def privileged_functions(
     reached: Mapping[str, Iterable[str]], roles: Mapping[str, str]
 ) -> dict[str, str]:
@@ -1091,6 +1096,196 @@ def privileged_functions(
                 alone.setdefault(url, (url, name))
     chosen = [*named.values(), *alone.values()][:MAX_FUNCTIONS]
     return dict(chosen)
+
+
+# ── probe runs on the same objects that are not a GET ───────────────
+
+#: Runs :func:`plan_access_probes` plans when the caller names no budget.
+ACCESS_PROBE_BUDGET = 6
+_PLACEHOLDER = re.compile(r"^(?:\{[^{}/]+\}|:[A-Za-z_]\w*|<[^<>/]+>)$")
+_WRITE_ORDER = ("PATCH", "PUT", "POST")
+# A text field whose value means nothing to the application: safe to overwrite and put back.
+_HARMLESS_FIELD = re.compile(
+    r"(?:^|[_-])(?:notes?|comments?|description|memo|remarks?|label|title|nickname|bio|summary)$",
+    re.IGNORECASE,
+)
+# A POST that reads: the path says so.
+_READ_PATH = re.compile(
+    r"(?:^|[/._-])(?:search|query|export|lookup|find|filter|reports?|list|fetch|view|download"
+    r"|preview|details?)(?:$|[/._-])",
+    re.IGNORECASE,
+)
+
+
+def _record_template(url: str) -> str:
+    """A recon URL with placeholders (``/orders/{orderId}``) as :func:`_object_template` writes it."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return ""
+    segments = ["{id}" if _PLACEHOLDER.match(seg) else seg for seg in parts.path.split("/")]
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{'/'.join(segments)}"
+
+
+def _references(url: str) -> dict[str, str]:
+    """What an object URL says the object is called: ``{"orderid": "ord_…", "order": "ord_…"}``.
+
+    From an id-like query parameter by its name, and from an identifier after a
+    named collection by the collection's singular (``/orders/ord_…``).
+    """
+    parts = urlsplit(url)
+    found: dict[str, str] = {}
+    for name, value in parse_qsl(parts.query, keep_blank_values=True):
+        if _query_object(name, value):
+            found.setdefault(_plain(name), value)
+    segments = parts.path.split("/")
+    for index in range(2, len(segments)):
+        if _COLLECTION.match(segments[index - 1]) and _IDENTIFIER.match(segments[index]):
+            stem = _plain(segments[index - 1])
+            stem = stem[:-1] if stem.endswith("s") else stem
+            found.setdefault(f"{stem}id", segments[index])
+            found.setdefault(stem, segments[index])
+    return found
+
+
+def plan_access_probes(
+    owners: Mapping[str, str],
+    parameters: Iterable[Any],
+    *,
+    privileged: Iterable[str] = (),
+    budget: int = ACCESS_PROBE_BUDGET,
+) -> dict[str, Any]:
+    """Probe runs that test the owned objects with something other than a ``GET``.
+
+    ``owners`` maps an object URL to its identity (:func:`infer_owners`);
+    ``parameters`` are recon's parameter attributes (``url``, ``method``,
+    ``name``, ``location``, ``kind``, ``hints``, ``example``); ``privileged``
+    names the identities that may be allowed anything. Planned, the writes first:
+
+    ``idor_write``
+        for a ``PATCH``/``PUT``/``POST`` operation on a templated URL that two
+        identities each own an object of, and that takes a harmless text field
+        (a note, a label): one identity changes the other's object.
+    ``idor_read_body``
+        for a ``POST`` whose path says it reads (search, export) and whose JSON
+        body takes an id-like field that two identities' objects give a value
+        for: one identity asks for the other's object.
+
+    Nothing is sent here. Both probes change state or use ``POST``, so the
+    gateway holds each run until the operator approves it. Returns
+    ``{"steps": [...], "left_out": n}`` as :mod:`buggy.pipeline.sweep` plans do.
+    """
+    above = {str(name) for name in privileged}
+    fields: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    for entry in parameters:
+        if isinstance(entry, Mapping) and entry.get("location") == "body" and entry.get("name"):
+            key = (str(entry.get("method") or "").upper(), str(entry.get("url") or ""))
+            fields.setdefault(key, []).append(entry)
+    owned = sorted((str(url), str(who)) for url, who in owners.items())
+
+    def pair(holders: dict[str, Any]) -> tuple[str, str] | None:
+        """``(owner, actor)``: the actor is never privileged; an ordinary owner comes first."""
+        actors = [who for who in holders if who not in above]
+        for owner in sorted(holders, key=lambda who: (who in above, who)):
+            rest = [who for who in actors if who != owner]
+            if rest:
+                return owner, rest[0]
+        return None
+
+    steps: list[dict[str, Any]] = []
+    written: set[str] = set()
+    for method in _WRITE_ORDER:
+        for (verb, url), entries in sorted(fields.items()):
+            template = _record_template(url)
+            if verb != method or "{id}" not in template or template in written:
+                continue
+            names = sorted(
+                str(e["name"])
+                for e in entries
+                if _HARMLESS_FIELD.search(str(e["name"]))
+                and str(e.get("kind") or "string") == "string"
+                and "." not in str(e["name"])
+                and "[" not in str(e["name"])
+            )
+            holders: dict[str, str] = {}
+            for object_url, who in owned:
+                if _object_template(object_url) == template:
+                    holders.setdefault(who, object_url)
+            chosen = pair(holders) if names else None
+            if chosen is None:
+                continue
+            owner, actor = chosen
+            written.add(template)
+            steps.append(
+                {
+                    "probe": "idor_write",
+                    "host": urlsplit(url).netloc.lower(),
+                    "params": {
+                        "url": holders[owner],
+                        "own_url": holders[actor],
+                        "owner": owner,
+                        "identity": actor,
+                        "method": method,
+                        "field": names[0],
+                    },
+                    "why": f"{method} {urlsplit(url).path}: one account's object, changed as another",
+                }
+            )
+    known: dict[str, dict[str, str]] = {}
+    for object_url, who in owned:
+        for name, value in _references(object_url).items():
+            known.setdefault(name, {}).setdefault(who, value)
+    for (verb, url), entries in sorted(fields.items()):
+        if (
+            verb != "POST"
+            or "{id}" in _record_template(url)
+            or not _READ_PATH.search(urlsplit(url).path)
+        ):
+            continue
+        for entry in sorted(entries, key=lambda e: str(e["name"])):
+            name = str(entry["name"])
+            values = known.get(_plain(name.rsplit(".", 1)[-1]), {})
+            chosen = (
+                pair(values)
+                if "id-like" in (entry.get("hints") or []) and "[" not in name
+                else None
+            )
+            if chosen is None:
+                continue
+            owner, actor = chosen
+            body: dict[str, Any] = {}
+            for other in entries:  # the other fields of the operation, as recon saw them
+                example = str(other.get("example") or "")
+                if (
+                    other is not entry
+                    and example
+                    and "<redacted>" not in example
+                    and "[" not in str(other["name"])
+                ):
+                    body = set_path(body, str(other["name"]), example)
+            numeric = str(entry.get("kind") or "") in ("integer", "number")
+            wanted, own = (
+                int(v) if numeric and v.isdigit() else v for v in (values[owner], values[actor])
+            )
+            steps.append(
+                {
+                    "probe": "idor_read_body",
+                    "host": urlsplit(url).netloc.lower(),
+                    "params": {
+                        "url": url,
+                        "method": "POST",
+                        "body": set_path(body, name, wanted),
+                        "field": name,
+                        "own_value": own,
+                        "owner": owner,
+                        "identity": actor,
+                    },
+                    "why": f"POST {urlsplit(url).path}: one account's object, named in the body by another",
+                }
+            )
+            break
+    kept = steps[: max(0, int(budget))]
+    return {"steps": kept, "left_out": len(steps) - len(kept)}
 
 
 # ── candidates ──────────────────────────────────────────────────────
@@ -1501,10 +1696,13 @@ __all__ = [
     "SAME",
     "VERDICTS",
     "MAX_INFERRED",
+    "ACCESS_PROBE_BUDGET",
     "MAX_FUNCTIONS",
     "finding_id",
     "infer_owners",
+    "is_privileged",
     "normalized_endpoint",
+    "plan_access_probes",
     "privileged_functions",
     "query_objects",
     "run_matrix",

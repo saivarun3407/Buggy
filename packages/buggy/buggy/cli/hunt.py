@@ -1541,6 +1541,10 @@ def run_signed_in(
     owned: dict[str, list[str]] = {}
     probe_budget = sweep.DEFAULT_BUDGET if budget is None else max(0, budget)
     write_budget = sweep.DEFAULT_STATE_BUDGET if state_budget is None else max(0, state_budget)
+    # A third of the write runs (at most ACCESS_PROBE_BUDGET of authz_matrix) is kept for
+    # the writes on another account's object, which are planned after every walk.
+    kept = min(6, (write_budget + 2) // 3) if len(names) >= 2 else 0
+    write_budget -= kept
     for name in names:
         crawl = _capture(
             "user_walk",
@@ -1613,9 +1617,20 @@ def run_signed_in(
         _add_counts(out["state"], _run_steps(engagement, writes, known_issues))
 
     if len(reached) >= 2:
+        # ── writes and POST reads on another account's object (authz_matrix) ──
+        # Planned on the objects just compared, sent like every state-changing run:
+        # each one waits for the operator's approval, and counts against that budget.
+        access: list[dict[str, Any]] = []
         _inferred_access(
-            engagement, reached, known_issues, out["inferred"], owned, records.get("parameter")
-        )
+            engagement, reached, known_issues, out["inferred"], owned, records.get("parameter"),
+            access if write_budget + kept else None, write_budget + kept,
+        )  # fmt: skip
+        for planned in access:
+            if defer:
+                out.setdefault("deferred", []).append(("state", planned))
+            else:
+                _add_counts(out["state"], _run_steps(engagement, planned, known_issues))
+        # ── end ──
     if out["browser"]["files"]:
         out["browser"]["rerun"] = _recon(
             "recon_request_rerun",
@@ -1663,6 +1678,8 @@ def _inferred_access(
     out: dict[str, Any],
     owned: dict[str, list[str]] | None = None,
     parameters: list[dict[str, Any]] | None = None,
+    access: list[dict[str, Any]] | None = None,
+    access_budget: int = 0,
 ) -> None:
     """Compare what the accounts reached: objects only one of them saw, asked for as the others.
 
@@ -1694,6 +1711,17 @@ def _inferred_access(
     out["without_markers"] = [str(n) for n in inferred.get("identities_without_markers") or []]
     if not isinstance(owners, dict) or not (owners or functions):
         return
+    if access is not None:  # the same objects, with a write and with the id in a POST body
+        from buggy.capture.authz_matrix import plan_access_probes  # noqa: PLC0415
+
+        access.append(
+            plan_access_probes(
+                owners,
+                [r.get("attrs") for r in parameters or [] if isinstance(r, dict)],
+                privileged=inferred.get("privileged_identities") or [],
+                budget=access_budget,
+            )
+        )
     # ── end ──
     raw_evidenced = inferred.get("owned")
     evidenced = {str(u) for u in raw_evidenced} if isinstance(raw_evidenced, dict) else set()

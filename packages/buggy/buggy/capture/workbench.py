@@ -1067,6 +1067,9 @@ class Workbench:
                 "ok": True,
                 **result,
                 "privileged": authz_matrix.privileged_functions(reached, roles),
+                "privileged_identities": sorted(
+                    who for who, role in roles.items() if authz_matrix.is_privileged(role)
+                ),
                 "identities_without_markers": sorted(n for n, m in markers.items() if not m),
             }
 

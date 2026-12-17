@@ -870,6 +870,8 @@ def plan_state_changing(
 #: The class every planned probe tests (the probe registry's own classes).
 PROBE_CLASS: dict[str, str] = {
     "idor": "access_control",
+    "idor_write": "access_control",  # planned by capture.authz_matrix.plan_access_probes
+    "idor_read_body": "access_control",  # likewise
     "sqli": "injection",
     "xss_reflected": "xss",
     "xss_stored": "xss",

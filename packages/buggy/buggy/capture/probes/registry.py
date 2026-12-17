@@ -7,6 +7,7 @@ from typing import Any
 from buggy.capture.canary import Canary
 from buggy.capture.gateway import SAFE_METHODS, CaptureGateway, GatewayRefusal
 from buggy.capture.probes import checks
+from buggy.capture.probes.access import idor_read_body, idor_write
 from buggy.capture.probes.base import Context, ProbeInputError, ProbeSpec
 from buggy.capture.probes.dom import xss_dom
 from buggy.capture.probes.execution import command_injection, ssti
@@ -339,6 +340,35 @@ REGISTRY: dict[str, ProbeSpec] = {
                 "otherwise)",
             },
             True, csrf, requires_identity=True,
+        ),
+        ProbeSpec(
+            "idor_write", "access_control", "CWE-639",
+            "Can one test account change a text field of another account's object? Sent as "
+            "identity: the change on its own object (control), on the owner's object and "
+            "without credentials, each read back by the object's owner, then undone. At most "
+            "11 requests; never DELETE.",
+            {
+                "url": "the object of the other account (owner)",
+                "own_url": "the same kind of object owned by identity (the control)",
+                "owner": "the declared test account that owns url",
+                "field": "a harmless text field of the object (a note, a label)",
+                "method": "PATCH (default), PUT or POST",
+            },
+            True, idor_write, requires_identity=True,
+        ),
+        ProbeSpec(
+            "idor_read_body", "access_control", "CWE-639",
+            "Does a read sent with POST (search, export, GraphQL) return another account's "
+            "object named in its JSON body? Sent as identity and without credentials; the "
+            "owner sends nothing. 4 requests.",
+            {
+                "url": "the endpoint",
+                "body": "a valid JSON body that holds the owner's identifier at field",
+                "field": "dotted path of the identifier in body (orderId, variables.id)",
+                "own_value": "identity's own identifier for the same field (the control)",
+                "owner": "the declared test account the identifier in body belongs to",
+            },
+            True, idor_read_body, requires_identity=True,
         ),
     )
 }  # fmt: skip

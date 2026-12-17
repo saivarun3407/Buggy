@@ -402,5 +402,6 @@ def test_registered_with_class_cwe_and_approval() -> None:
         spec = REGISTRY[name]
         assert (spec.vuln_class, spec.cwe, spec.state_changing) == (vuln_class, cwe, state_changing)
     rows = {row["probe"]: row for row in describe()}
-    assert [n for n, row in rows.items() if row["requires_identity"]] == ["csrf"]
-    assert list(REGISTRY)[-5:] == list(expected)
+    needs = [n for n, row in rows.items() if row["requires_identity"]]
+    assert needs == ["csrf", "idor_write", "idor_read_body"]
+    assert list(REGISTRY)[-7:-2] == list(expected)

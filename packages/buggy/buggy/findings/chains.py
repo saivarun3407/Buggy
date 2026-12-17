@@ -27,6 +27,8 @@ from buggy.findings.model import SEVERITIES, Status, severity_rank
 PROBE_INVARIANTS: dict[str, str] = {
     "idor": "a user can read only the objects they own",
     "authz_matrix": "a user can read only the objects they own",
+    "idor_write": "a user can change only the objects they own",
+    "idor_read_body": "a user can read only the objects they own",
     "jwt_alg_none": "the server accepts only tokens it signed itself",
     "sqli": "user input is never run as part of a database query",
     "command_injection": "user input is never run as part of a shell command",
@@ -121,6 +123,8 @@ _N = "needs"
 PROBE_EDGES: dict[str, dict[str, tuple[str, ...]]] = {
     "idor": {_G: ("other_user_data",), _N: ("user_session", "user_identifiers")},
     "authz_matrix": {_G: ("other_user_data",), _N: ("user_session", "user_identifiers")},
+    "idor_write": {_G: ("other_user_write",), _N: ("user_session", "user_identifiers")},
+    "idor_read_body": {_G: ("other_user_data",), _N: ("user_session", "user_identifiers")},
     "jwt_alg_none": {_G: ("other_user_session", "admin_role"), _N: ("user_session",)},
     "sqli": {_G: ("database_read",), _N: ()},
     "command_injection": {_G: ("code_execution",), _N: ()},

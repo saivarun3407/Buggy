@@ -95,6 +95,8 @@ PROBE_CLASSES = {
     "csrf": "csrf",
     "graphql_checks": "graphql",
     "idor": "access_control",
+    "idor_read_body": "access_control",
+    "idor_write": "access_control",
     "jwt_alg_none": "auth_session",
     "mass_assignment": "api",
     "numeric_boundary": "business_logic",
