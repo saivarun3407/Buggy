@@ -46,6 +46,16 @@ MEMBERS = f"{BASE}/api/members/handbook"  # every logged-in user gets the same p
 SUBMIT = f"{BASE}/api/orders"  # accepts POST only
 BOB_ORDER = f"{BASE}/api/orders/1002"  # bob's; the server checks the owner
 DAVE_FILE = f"{BASE}/api/files/dave"  # dave's (a login identity); no owner check
+# alice's, in an envelope with a request id and a time; only the second checks the owner
+STATEMENT = f"{BASE}/api/statements/5501"
+STATEMENT_SAFE = f"{BASE}/api/statements/5502"
+# The id is ignored: every signed-in caller gets its own settings, all defaults.
+SETTINGS = f"{BASE}/api/users/41/settings"
+ME = f"{BASE}/api/me"  # the caller's own record
+USER_ID = {name: f"0000000{i}-aaaa-4bbb-8ccc-00000000000{i}" for i, name in enumerate(USERS, 1)}
+# alice's, no owner check; names its owner by id only, never by address
+RECEIPT = f"{BASE}/api/receipts/6c1f7a0e-1111-4aaa-8bbb-000000000001"
+PLAN = f"{BASE}/api/plans/6c1f7a0e-2222-4aaa-8bbb-000000000002"  # the same for every member
 
 
 def _document(owner: str, kind: str, number: int) -> dict:
@@ -100,6 +110,14 @@ class Site:
         get[("POST", LOGIN_URL)] = self._login
         get[("HEAD", ORDER)] = self._head(checked=True)
         get[("HEAD", INVOICE)] = self._head(checked=False)
+        get[("GET", STATEMENT)] = self._enveloped(checked=False)
+        get[("GET", STATEMENT_SAFE)] = self._enveloped(checked=True)
+        settings = owned("", {"theme": "light", "locale": "en", "digest": "weekly"}, checked=False)
+        get[("GET", SETTINGS)] = get[("GET", f"{BASE}/api/users/96/settings")] = settings
+        get[("GET", ME)] = self._me
+        receipt = {"customer_id": USER_ID["alice"], "total": 1299, "card": "4242", "lines": [1, 2]}
+        get[("GET", RECEIPT)] = owned("alice", receipt, checked=False)
+        get[("GET", PLAN)] = owned("", {"name": "team", "seats": 5, "price": 49}, checked=False)
 
     def who(self, headers: dict[str, str]) -> str:
         return self.sessions.get(headers.get("authorization", "").removeprefix("Bearer "), "")
@@ -149,6 +167,25 @@ class Site:
             return (403, b"") if checked and who != "alice" else (200, b"")
 
         return route
+
+    def _enveloped(self, *, checked: bool):
+        def route(headers, _body):
+            meta = {"request_id": f"req-{self.calls}", "time": 1700000000 + self.calls}
+            who = self.who(headers)
+            if not who:
+                return 401, {"error": "login required", "meta": meta}
+            if checked and who != "alice":
+                return 403, {"error": "forbidden", "meta": meta}
+            data = {"account": "DE89 3704 0044 0532 0130 00", "holder": "A. Fixture", "balance": 5}
+            return 200, {"data": data, "meta": meta}
+
+        return route
+
+    def _me(self, headers, _body):
+        who = self.who(headers)
+        if not who:
+            return 401, {"error": "login required"}
+        return 200, {"id": USER_ID[who], "email": EMAIL[who], "plan_id": PLAN.rsplit("/", 1)[1]}
 
     def _login(self, _headers, body):
         data = json.loads(body)
@@ -437,6 +474,88 @@ class TestVerdicts:
         assert {method for method, _u, _h, _b in site.seen} == {"HEAD"}
 
 
+class TestRealWorldAnswers:
+    """Answers as real APIs give them: noise in every body, ids that select nothing,
+    sessions that end."""
+
+    def test_request_id_and_time_in_every_answer_do_not_hide_the_bug(self, env) -> None:
+        gateway, _site, _roots = env
+        urls = [STATEMENT, STATEMENT_SAFE]
+        result = _run(gateway, urls, owners=_alice_owns(*urls))
+        verdict = result["verdicts"][STATEMENT]
+        assert verdict["verdict"] == "broken_access" and verdict["exposed_to"] == ["bob", "carol"]
+        # Two of the five fields differ between the owner's own two answers.
+        assert verdict["owner_stability"] < SAME
+        assert verdict["volatile"] == ["/meta/request_id", "/meta/time"]
+        # The twin that checks the owner is not reported.
+        assert result["verdicts"][STATEMENT_SAFE]["verdict"] == "enforced"
+        (candidate,) = result["candidates"]
+        _owner, bob, _carol = candidate["assertions"]
+        # A replay cannot expect the same body, so it looks for the owner's values.
+        assert bob["expect"]["same_as"] == ""
+        assert bob["expect"]["body_contains"] == ["DE89 3704 0044 0532 0130 00", "A. Fixture"]
+
+    def test_answer_that_changes_in_most_fields_is_still_inconclusive(self, env) -> None:
+        gateway, site, _roots = env
+        site.routes[("GET", STATEMENT)] = lambda _h, _b: (
+            200,
+            {"account": "DE89", "a": site.calls, "b": site.calls * 2, "c": site.calls * 3},
+        )
+        result = _run(gateway, [STATEMENT], owners=_alice_owns(STATEMENT))
+        verdict = result["verdicts"][STATEMENT]
+        assert verdict["verdict"] == "inconclusive" and "unstable" in verdict["reason"]
+
+    def test_identifier_the_server_ignores_is_not_broken_access(self, env) -> None:
+        # Everybody gets its own settings whatever the id says, and two new accounts'
+        # settings are the same defaults: bob's copy looks like alice's and is not hers.
+        gateway, site, _roots = env
+        result = _run(gateway, [SETTINGS], owners=_alice_owns(SETTINGS))
+        verdict = result["verdicts"][SETTINGS]
+        assert verdict["verdict"] == "inconclusive" and result["candidates"] == []
+        assert "another identifier" in verdict["reason"] and verdict["exposed_to"] == []
+        assert site.count("GET", f"{BASE}/api/users/96/settings") == 1
+        control = gateway.store.get("acme", verdict["control_capture_id"])
+        assert control.identity == "bob" and control.method == "GET"
+
+    def test_identifier_that_selects_the_object_keeps_the_verdict(self, env) -> None:
+        gateway, site, _roots = env
+        result = _run(gateway, [INVOICE])
+        verdict = result["verdicts"][INVOICE]
+        assert verdict["verdict"] == "broken_access"
+        # The control asked for another invoice and got something else (404).
+        assert gateway.store.get("acme", verdict["control_capture_id"]).status == 404
+        assert site.count("GET", f"{BASE}/api/invoices/7556") == 1
+
+    def test_owner_marker_needs_no_control(self, env) -> None:
+        gateway, site, _roots = env
+        result = _run(gateway, [INVOICE], markers={"alice": [EMAIL["alice"]]})
+        assert result["verdicts"][INVOICE]["verdict"] == "broken_access"
+        assert site.count("GET", f"{BASE}/api/invoices/7556") == 0
+
+    def test_signed_out_identity_is_not_proof_of_enforcement(self, env) -> None:
+        # bob's token has expired: the server answers bob like anybody without
+        # credentials. That 401 says nothing about the owner check.
+        gateway, site, _roots = env
+        del site.sessions[TOKENS["bob"]]
+        result = _run(gateway, [ORDER, INVOICE], identities=["alice", "bob"])
+        verdict = result["verdicts"][ORDER]
+        assert verdict["verdict"] == "inconclusive" and "bob" in verdict["reason"]
+        assert result["verdicts"][INVOICE]["verdict"] == "inconclusive"
+        assert result["signed_out"] == ["bob"] and result["candidates"] == []
+
+    def test_refused_identity_the_server_recognised_is_enforcement(self, env) -> None:
+        gateway, site, _roots = env
+        del site.sessions[TOKENS["bob"]]
+        # carol is signed in (403, not the 401 of no credentials); bob is not.
+        result = _run(gateway, [ORDER], identities=["alice", "carol"])
+        assert result["verdicts"][ORDER]["verdict"] == "enforced" and result["signed_out"] == []
+        # One URL where the server knew bob is enough for the whole run.
+        site.sessions[TOKENS["bob"]] = "bob"
+        result = _run(gateway, [ORDER, BOB_ORDER], identities=["alice", "bob"])
+        assert result["verdicts"][ORDER]["verdict"] == "enforced"
+        assert result["verdicts"][BOB_ORDER]["verdict"] == "enforced"
+
+
 class TestOwners:
     def test_owner_of_prefix_pattern_names_the_owner(self, env) -> None:
         gateway, _site, _roots = env
@@ -494,12 +613,13 @@ class TestLimits:
 
     def test_exact_budget_is_not_truncated(self, env) -> None:
         gateway, site, _roots = env
-        result = _run(gateway, [INVOICE], max_requests=5)
-        assert result["truncated"] is False and result["requests"] == 5 == len(site.seen)
+        # Five requests for the row and one for the control with another identifier.
+        result = _run(gateway, [INVOICE], max_requests=6)
+        assert result["truncated"] is False and result["requests"] == 6 == len(site.seen)
         assert result["verdicts"][INVOICE]["verdict"] == "broken_access"
         nothing = _run(gateway, [INVOICE], max_requests=0)
         assert nothing["truncated"] is True and nothing["requests"] == 0
-        assert nothing["matrix"] == {} and len(site.seen) == 5
+        assert nothing["matrix"] == {} and len(site.seen) == 6
 
     def test_post_only_url_is_skipped_with_a_reason(self, env) -> None:
         gateway, site, _roots = env
@@ -532,7 +652,7 @@ class TestLimits:
         result = _run(gateway, ["https://other.example/api/orders/1", INVOICE])
         (skipped,) = result["skipped"]
         assert skipped["reason"].startswith("OUT_OF_SCOPE")
-        assert all(url == INVOICE for _m, url, _h, _b in site.seen)
+        assert all(url.startswith(BASE) for _m, url, _h, _b in site.seen)
         assert result["verdicts"][INVOICE]["verdict"] == "broken_access"
 
     def test_unknown_identity_is_reported_and_the_rest_still_run(self, env) -> None:
@@ -689,6 +809,25 @@ class TestInferOwners:
         ]
         assert set(owners.values()) == {"alice"}
 
+    def test_opaque_identifiers_name_objects_too(self) -> None:
+        reached = {
+            "alice": [
+                f"{BASE}/api/shipments/01HZX3K9Q4T7M2N8P5R6S0V1WA",  # a ULID
+                f"{BASE}/api/documents/doc_8fK2mQx71LpZ",  # a prefixed id
+                f"{BASE}/api/v2/orgs/org_7Hq2LmXc9aKd/files/Xw3Tn6Vb0HcR",  # a hashid
+                f"{BASE}/api/view?fileId=dGVzdC0xMjM0NTY3OA==",  # base64
+                f"{BASE}/docs/getting-started",  # a slug
+                f"{BASE}/api/reports/quarterly",  # a word
+                f"{BASE}/api/keys/v2",  # too short to be an identifier
+            ]
+        }
+        assert sorted(infer_owners(reached)["owners"]) == [
+            f"{BASE}/api/documents/doc_8fK2mQx71LpZ",
+            f"{BASE}/api/shipments/01HZX3K9Q4T7M2N8P5R6S0V1WA",
+            f"{BASE}/api/v2/orgs/org_7Hq2LmXc9aKd/files/Xw3Tn6Vb0HcR",
+            f"{BASE}/api/view?fileId=dGVzdC0xMjM0NTY3OA==",
+        ]
+
     def test_crawler_pages_count_only_when_they_were_read(self) -> None:
         pages: list[Any] = [
             {"url": ORDER, "status": 200, "content_type": "application/json", "capture_id": "c1"},
@@ -829,6 +968,42 @@ class TestInferredOwnersNeedAMarker:
         assert result["verdicts"][SUMMARY]["verdict"] == "enforced"
         assert result["candidates"] == []
 
+    def _walked(self, gateway: CaptureGateway, *names: str) -> None:
+        """What the user walk leaves in the store: each account asked for its own record."""
+        for name in names:
+            gateway.send("acme", "GET", ME, identity=name, probe="user_walk")
+
+    def test_the_owners_identifier_marks_an_object_without_its_address(self, env) -> None:
+        # The receipt names its owner by id only. alice's id was learnt from her own
+        # record (the object that holds her declared marker), so bob's copy is proof.
+        gateway, _site, roots = env
+        _with_markers(roots, alice=[EMAIL["alice"]], bob=[EMAIL["bob"]])
+        self._walked(gateway, "alice", "bob")
+        urls = [RECEIPT, PLAN]
+        result = _run(gateway, urls, owners=_alice_owns(*urls), require_marker_for=urls)
+        verdict = result["verdicts"][RECEIPT]
+        assert verdict["verdict"] == "broken_access" and verdict["exposed_to"] == ["bob", "carol"]
+        assert result["matrix"][RECEIPT]["bob"]["markers_found"] == [USER_ID["alice"]]
+        # Shared reference data only alice reached holds nothing of hers: not reported.
+        assert result["verdicts"][PLAN]["verdict"] == "inconclusive"
+        assert [c["endpoint"] for c in result["candidates"]] == [RECEIPT]
+
+    def test_without_the_walk_the_object_is_inconclusive(self, env) -> None:
+        gateway, _site, roots = env
+        _with_markers(roots, alice=[EMAIL["alice"]])
+        result = _run(gateway, [RECEIPT], owners=_alice_owns(RECEIPT), require_marker_for=[RECEIPT])
+        assert result["verdicts"][RECEIPT]["verdict"] == "inconclusive"
+
+    def test_an_identifier_another_account_was_given_marks_nothing(self, env) -> None:
+        # bob's own walk was answered with alice's id (a member list): it is not hers alone.
+        gateway, site, roots = env
+        _with_markers(roots, alice=[EMAIL["alice"]])
+        site.routes[("GET", f"{BASE}/api/members")] = (200, {"ids": [USER_ID["alice"]]})
+        self._walked(gateway, "alice", "bob")
+        gateway.send("acme", "GET", f"{BASE}/api/members", identity="bob", probe="user_walk")
+        result = _run(gateway, [RECEIPT], owners=_alice_owns(RECEIPT), require_marker_for=[RECEIPT])
+        assert result["verdicts"][RECEIPT]["verdict"] == "inconclusive"
+
     def test_a_declared_owner_is_judged_as_before(self, env) -> None:
         gateway, _site, roots = env
         urls = [INVOICE, ORDER, NOTE, CATALOG, EXPORT]
@@ -836,6 +1011,8 @@ class TestInferredOwnersNeedAMarker:
         before = _run(gateway, urls, owners=owners)
         _with_markers(roots, bob=["Bob Fixture-Admin"])  # markers of another account
         after = _run(gateway, urls, owners=owners, require_marker_for=[f"{BASE}/elsewhere/1"])
+        for verdict in (*before["verdicts"].values(), *after["verdicts"].values()):
+            verdict.pop("control_capture_id", None)  # a capture id of its own in each run
         assert after["verdicts"] == before["verdicts"]
         assert [c["endpoint"] for c in after["candidates"]] == [
             c["endpoint"] for c in before["candidates"]
@@ -864,6 +1041,15 @@ class TestWorkbench:
         assert verdicts == {INVOICE: "broken_access", CATALOG: "inconclusive", ORDER: "enforced"}
         assert result["queue"]["queued"] == 1
         assert [c["endpoint"] for c in result["candidates"]] == [INVOICE]
+
+    def test_finding_behind_volatile_fields_is_re_proven(self, bench) -> None:
+        wb, _gateway, _site, _roots = bench
+        result = wb.authz_matrix_run(
+            "acme", json.dumps([STATEMENT]), owners_json=json.dumps(_alice_owns(STATEMENT))
+        )
+        (finding_id_,) = result["queue"]["ids"]
+        verified = wb.finding_verify("acme", finding_id_)
+        assert verified["finding"]["status"] == "exploit_verified"
 
     def test_inferred_json_must_be_a_list_of_urls(self, bench) -> None:
         wb, _gateway, site, _roots = bench

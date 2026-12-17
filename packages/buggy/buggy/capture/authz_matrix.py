@@ -20,16 +20,24 @@ Verdict per URL:
     unauthenticated request also got 2xx with the owner's content: similarity
     to the owner's response of at least ``SAME``, or one of the owner's marker
     strings in the body. A candidate finding is emitted.
+    When the proof is likeness alone and the URL carries an identifier, the
+    non-owner first asks once more with another identifier (the control): the
+    same content again means the identifier selects nothing (every caller gets
+    its own record), and the verdict is ``inconclusive``.
 ``enforced``
     every non-owner was answered 401/403/404, or with something clearly
-    different (similarity below ``DIFFERENT``), and no marker appeared.
+    different (similarity below ``DIFFERENT``), and no marker appeared. An
+    identity the server answered like a request without credentials on every
+    URL of the run (an expired session) proves nothing: ``inconclusive``, and
+    the identity is listed under ``signed_out``.
 ``public``
     nobody is known to own the URL, no marker is defined for it, and the
     unauthenticated request got the same content as every identity. Not a
     finding; listed separately.
 ``inconclusive``
     anything else: the owner could not read it, the owner's two responses
-    differ (a volatile page cannot be compared), a response was only partly
+    differ (a volatile page cannot be compared; a JSON answer of which at least
+    half holds still is compared on the fields that did), a response was only partly
     similar, a request got no usable answer (transport error, 429, 5xx), the
     request budget ran out, or nobody is known to own the URL and it is not
     public. Never reported as a pass or a fail.
@@ -41,7 +49,8 @@ public page only one account happened to crawl looks the same. For a URL in
 ``require_marker_for``, ``broken_access`` therefore also needs one of the
 owner's markers (``markers`` in ``identities.json``) in the owner's own response
 and in the response of the one who should not have it; otherwise the verdict is
-``inconclusive``.
+``inconclusive``. The owner's markers are then its declared ones plus the
+identifier of its own record, read from its user walk (:func:`_own_identifiers`).
 
 Standard library only; no model or agent library is imported here.
 """
@@ -49,12 +58,14 @@ Standard library only; no model or agent library is imported here.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import time
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from buggy.capture.gateway import CaptureGateway, GatewayRefusal
 from buggy.capture.identities import (
@@ -64,7 +75,7 @@ from buggy.capture.identities import (
     SessionManager,
     UnknownIdentity,
 )
-from buggy.capture.probes.base import ok, similarity, text
+from buggy.capture.probes.base import _leaves, json_of, ok, similarity, text
 from buggy.capture.store import Capture
 
 PROBE = "authz_matrix"
@@ -93,8 +104,12 @@ _ID_SEGMENT = re.compile(
 # Copied from buggy.pipeline.tools.params (_IDENTIFIER, _COLLECTION, _ID_NAME and
 # _STATIC): an object reference is an identifier after a named collection
 # (/orders/123), or an id-like query parameter with an identifier value.
+# Beyond that copy, an opaque token is an identifier too: a ULID, a prefixed id
+# (``inv_8fK2mQx71LpZ``), a hashid, a base64url key. Eight or more URL-safe
+# characters with a digit and a letter among them; a word or a plain slug is not.
 _IDENTIFIER = re.compile(
-    r"^(?:[0-9]+|[0-9a-f]{24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+    r"^(?:[0-9]+|[0-9a-f]{24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|(?=[\w~-]*[0-9])(?=[\w~-]*[a-z])[\w~-]{8,}=*)$",
     re.IGNORECASE,
 )
 _COLLECTION = re.compile(r"^[a-z][\w-]*$", re.IGNORECASE)
@@ -324,6 +339,67 @@ def _owner(
     return (holders[0] if holders else ""), ""
 
 
+# The key a record's own identifier sits under, and how many of the walk's
+# latest answers are read for it.
+_OWN_KEYS = ("id", "uuid", "guid", "_id")
+_WALK_PROBE = "user_walk"  # journey.PROBE
+_WALK_CAPTURES = 500
+
+
+def _own_identifiers(
+    gateway: CaptureGateway, engagement: str, markers: Mapping[str, tuple[str, ...]]
+) -> dict[str, tuple[str, ...]]:
+    """The identifier of each identity's own record, to mark its data with.
+
+    Most private objects do not carry their owner's e-mail address; they carry
+    the owner's identifier (an invoice's ``customer_id``). It is read from what
+    the identity was answered on its user walk: a JSON object that holds one of
+    the identity's markers as a value is its own record, and that record's
+    ``id`` is the account's. Only an opaque one (a UUID, never a number, which
+    would match by chance) that no other identity was answered with on its own
+    walk is kept. Nothing is sent.
+    """
+    bodies: dict[str, list[str]] = {}
+    found: dict[str, set[str]] = {}
+
+    def collect(node: Any, wanted: set[str], out: set[str]) -> None:
+        if isinstance(node, list):
+            for child in node:
+                collect(child, wanted, out)
+        elif isinstance(node, dict):
+            if any(isinstance(v, str) and v.strip().lower() in wanted for v in node.values()):
+                for key in _OWN_KEYS:
+                    value = node.get(key)
+                    if isinstance(value, str) and not value.isdigit() and _IDENTIFIER.match(value):
+                        out.add(value)
+            for child in node.values():
+                collect(child, wanted, out)
+
+    for capture in gateway.store.list(engagement, probe=_WALK_PROBE, limit=_WALK_CAPTURES):
+        who = capture.identity
+        if not who or not ok(capture):
+            continue
+        bodies.setdefault(who, []).append(text(capture))
+        wanted = {marker.lower() for marker in markers.get(who, ())}
+        if wanted:
+            collect(json_of(capture), wanted, found.setdefault(who, set()))
+    return {
+        who: tuple(
+            sorted(
+                value
+                for value in ids
+                if not any(
+                    value in body
+                    for other, theirs in bodies.items()
+                    if other != who
+                    for body in theirs
+                )
+            )
+        )
+        for who, ids in found.items()
+    }
+
+
 # ── judging one URL ─────────────────────────────────────────────────
 
 
@@ -346,6 +422,32 @@ def _describe(who: str, capture: Capture) -> str:
     return f"{who} got HTTP {capture.status}"
 
 
+def _volatile(mine: Capture, repeat: Capture) -> frozenset[str] | None:
+    """The JSON leaf paths the owner's two answers disagree on: a request id, a
+    server time, a signed link. ``None`` when the two are not JSON documents."""
+    first, second = json_of(mine), json_of(repeat)
+    if not isinstance(first, (dict, list)) or not isinstance(second, (dict, list)):
+        return None
+    a, b = Counter(_leaves(first)), Counter(_leaves(second))
+    return frozenset(path for path, _value in (a - b) + (b - a))
+
+
+def _steady(capture: Capture, noise: frozenset[str]) -> Counter[tuple[str, str]]:
+    document = json_of(capture)
+    if not isinstance(document, (dict, list)):
+        return Counter()
+    return Counter(leaf for leaf in _leaves(document) if leaf[0] not in noise)
+
+
+def _like(mine: Capture, other: Capture, noise: frozenset[str]) -> float:
+    """``similarity`` of ``other`` to the owner's answer, leaving out the ``noise`` paths."""
+    if not noise:
+        return similarity(mine, other)
+    a, b = _steady(mine, noise), _steady(other, noise)
+    total = max(sum(a.values()), sum(b.values()))
+    return round(sum((a & b).values()) / total, 3) if total else 0.0
+
+
 def _judge_owned(
     owner: str,
     captures: dict[str, Capture],
@@ -362,6 +464,7 @@ def _judge_owned(
         "reason": "",
         "exposed_to": [],
         "owner_stability": None,
+        "volatile": [],
     }
     mine = captures.get(owner)
     if mine is None:
@@ -375,7 +478,13 @@ def _judge_owned(
         return verdict
     stability = similarity(mine, repeat) if ok(repeat) and repeat.status == mine.status else 0.0
     verdict["owner_stability"] = stability
-    if stability < SAME:
+    # A JSON answer that differs only in some fields (a request id, a timestamp) is
+    # compared on the fields that held still, when those are at least half of it.
+    noise: frozenset[str] = frozenset()
+    if DIFFERENT <= stability < SAME:
+        noise = _volatile(mine, repeat) or frozenset()
+        verdict["volatile"] = sorted(noise)
+    if stability < SAME and not noise:
         verdict["reason"] = (
             "the page is unstable: the owner asked twice and got different answers "
             f"(similarity {stability}), so no other response can be compared with it"
@@ -409,7 +518,7 @@ def _judge_owned(
         if not _answered(capture):
             unclear.append(f"{_describe(who, capture)}, which says nothing about access")
             continue
-        score = similarity(mine, capture)
+        score = _like(mine, capture, noise)
         hits = _hits(capture, strings)
         proof = _hits(capture, needed) if inferred else hits
         if ok(capture) and (proof or (not inferred and comparable and score >= SAME)):
@@ -486,6 +595,95 @@ def _judge_unowned(
     else:
         verdict["reason"] = "nobody is known to own this URL, so there is nothing to compare with"
     return verdict
+
+
+_OTHER_DIGITS = str.maketrans("0123456789", "5678901234")
+
+
+def _other_object(url: str) -> str:
+    """``url`` with its last identifier replaced by another of the same shape.
+
+    ``""`` when the URL names no object (see :func:`_object_template`).
+    """
+    parts = urlsplit(url)
+    segments = parts.path.split("/")
+    for index in range(len(segments) - 1, 1, -1):
+        segment = segments[index]
+        if _COLLECTION.match(segments[index - 1]) and _IDENTIFIER.match(segment):
+            segments[index] = segment.translate(_OTHER_DIGITS)
+            if segments[index] == segment:  # no digit to change: no other identifier
+                return ""
+            return urlunsplit(parts._replace(path="/".join(segments)))
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    for index in range(len(query) - 1, -1, -1):
+        name, value = query[index]
+        if _ID_NAME.match(name) and _IDENTIFIER.match(value):
+            if value.translate(_OTHER_DIGITS) == value:
+                return ""
+            query[index] = (name, value.translate(_OTHER_DIGITS))
+            return urlunsplit(parts._replace(query=urlencode(query)))
+    return ""
+
+
+def _control(
+    run: _Run,
+    target: _Target,
+    verdict: dict[str, Any],
+    captures: dict[str, Capture],
+    strings: tuple[str, ...],
+) -> None:
+    """Withdraw a ``broken_access`` that rests on likeness alone when the identifier
+    does not select the answer.
+
+    An endpoint that ignores the identifier and serves every caller its own
+    record (two new accounts' settings are the same defaults) gives the
+    non-owner a look-alike, not the owner's object. So the non-owner asks once
+    more with another identifier: the same content again means the verdict
+    cannot stand. A marker of the owner in the body needs no such control.
+    """
+    exposed: list[str] = verdict["exposed_to"]
+    other = _other_object(target.url)
+    if not other or any(_hits(captures[who], strings) for who in exposed):
+        return
+    who = exposed[0]
+    try:
+        capture = run.ask(
+            _Target(target.key, target.method, other), who, "control: another identifier"
+        )
+    except (_BudgetSpent, _Skip):
+        capture = None
+    if capture is None:
+        problem = "the control request with another identifier could not be sent"
+    elif ok(capture) and _like(captures[who], capture, frozenset(verdict["volatile"])) >= SAME:
+        verdict["control_capture_id"] = capture.id
+        problem = (
+            f"{who} gets the same content for another identifier ({capture.id}), so the "
+            f"answer does not depend on whose object is asked for"
+        )
+    else:
+        verdict["control_capture_id"] = capture.id
+        return
+    verdict["verdict"] = "inconclusive"
+    verdict["reason"] = f"{verdict['reason']}, but {problem}"
+    verdict["exposed_to"] = []
+
+
+def _recognised(asked: Mapping[str, Mapping[str, Capture]]) -> set[str]:
+    """The identities the server answered differently from a request without
+    credentials at least once: another status, or other content with a 2xx."""
+    known: set[str] = set()
+    for captures in asked.values():
+        nobody = captures.get(ANONYMOUS)
+        if nobody is None or not _answered(nobody):
+            continue
+        for who, capture in captures.items():
+            if who == ANONYMOUS or not _answered(capture):
+                continue
+            if capture.status != nobody.status or (
+                ok(capture) and similarity(capture, nobody) < DIFFERENT
+            ):
+                known.add(who)
+    return known
 
 
 # ── owners inferred from what each identity reached ─────────────────
@@ -700,6 +898,16 @@ def _assertion(
     }
 
 
+def _steady_values(mine: Capture, other: Capture, noise: frozenset[str]) -> list[str]:
+    """Up to five values of the owner's steady fields that ``other`` repeats verbatim:
+    what a replay can look for when a volatile field rules ``same_as`` out."""
+    body = text(other)
+    shared = _steady(mine, noise) & _steady(other, noise)
+    values = {json.loads(value) for _path, value in shared if value.startswith('"')}
+    found = [v for v in values if len(v) >= 6 and v in body]
+    return sorted(found, key=lambda v: (-len(v), v))[:5]
+
+
 def _candidate(
     engagement: str,
     target: _Target,
@@ -710,21 +918,29 @@ def _candidate(
     owner = verdict["owner"]
     mine = captures[owner]
     exposed: list[str] = verdict["exposed_to"]
+    noise = frozenset(verdict.get("volatile") or ())
     without_credentials = ANONYMOUS in exposed
     assertions = [_assertion(mine, owner, _hits(mine, strings))]
     seen: list[str] = []
     for who in exposed:
         capture = captures[who]
-        score = similarity(mine, capture)
-        alike = mine.response_bytes > 0 and score >= SAME
+        score = _like(mine, capture, noise)
+        # A replay compares whole bodies: same_as only holds without volatile fields.
+        alike = mine.response_bytes > 0 and similarity(mine, capture) >= SAME
         hits = _hits(capture, strings)
+        contains = hits if alike or not noise else [*hits, *_steady_values(mine, capture, noise)]
         assertions.append(
             _assertion(
-                capture, "" if who == ANONYMOUS else who, hits, same_as=mine.id if alike else ""
+                capture,
+                "" if who == ANONYMOUS else who,
+                list(dict.fromkeys(contains)),
+                same_as=mine.id if alike else "",
             )
         )
         name = "a request without credentials" if who == ANONYMOUS else f"identity {who!r}"
         proof = f"similarity {score} to the owner's response"
+        if noise:
+            proof += f" outside {len(noise)} field(s) that change on every request"
         if hits:
             proof += f", {len(hits)} owner marker(s) in the body"
         seen.append(f"{name} (HTTP {capture.status}, {proof}, {capture.id})")
@@ -807,7 +1023,8 @@ def run_matrix(
     verdict is ``inconclusive`` when the owner has none or its response lacks them.
 
     Each URL costs one request per identity, one more for its owner (asked twice
-    to see that the page is stable) and one without credentials. A login made to
+    to see that the page is stable) and one without credentials; a
+    ``broken_access`` proved by likeness costs one more (the control). A login made to
     open a session counts as a request; a renewal the gateway performs itself after
     a 401 is not seen here. At ``max_requests`` nothing more is sent and
     ``truncated`` is set.
@@ -821,9 +1038,14 @@ def run_matrix(
     strings_for = {name: ident.markers for name, ident in usable.items() if ident.markers}
     strings_for.update(_markers(markers))
     inferred = {str(url).strip() for url in require_marker_for if str(url).strip()}
+    if inferred:
+        known = {name: strings_for.get(name, ()) for name in usable}
+        for name, ids in _own_identifiers(gateway, engagement, known).items():
+            strings_for[name] = tuple(dict.fromkeys([*known[name], *ids]))
     run = _Run(gateway, sessions, engagement, max(0, int(max_requests)), unavailable=unavailable)
 
     matrix: dict[str, dict[str, dict[str, Any]]] = {}
+    asked: dict[str, dict[str, Capture]] = {}
     verdicts: dict[str, dict[str, Any]] = {}
     candidates: list[dict[str, Any]] = []
     public: list[str] = []
@@ -901,6 +1123,7 @@ def run_matrix(
         if owner and repeat is not None:
             row[owner]["repeat_capture_id"] = repeat.id
         matrix[target.key] = row
+        asked[target.key] = captures
         if owner:
             needs_marker = target.url in inferred or target.key in inferred
             verdict = _judge_owned(
@@ -915,9 +1138,31 @@ def run_matrix(
             verdict = _judge_unowned(captures, strings, complete)
         verdicts[target.key] = verdict
         if verdict["verdict"] == "broken_access":
+            _control(run, target, verdict, captures, strings)
+        if verdict["verdict"] == "broken_access":
             candidates.append(_candidate(engagement, target, verdict, captures, strings))
         elif verdict["verdict"] == "public":
             public.append(target.key)
+
+    # A refusal shows enforcement only when the server knew who was asking: an
+    # identity whose session has ended is refused like a request without credentials.
+    signed_out: list[str] = []
+    if include_anonymous:
+        recognised = _recognised(asked)
+        for key, verdict in verdicts.items():
+            unknown = [
+                who
+                for who in asked[key]
+                if who not in (verdict["owner"], ANONYMOUS) and who not in recognised
+            ]
+            signed_out += [who for who in unknown if who not in signed_out]
+            if verdict["verdict"] == "enforced" and unknown:
+                verdict["verdict"] = "inconclusive"
+                verdict["reason"] = (
+                    f"{', '.join(unknown)} was answered like a request without credentials on "
+                    "every URL of this run: nothing shows its session was accepted (signed out "
+                    "or expired?), so its refusals prove nothing"
+                )
 
     return {
         "engagement": engagement,
@@ -928,6 +1173,7 @@ def run_matrix(
         "public": public,
         "skipped": skipped,
         "skipped_identities": dict(run.unavailable),
+        "signed_out": signed_out,
         "requests": run.requests,
         "truncated": run.truncated,
     }
